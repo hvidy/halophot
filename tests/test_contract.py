@@ -538,6 +538,7 @@ def test_hpc_sbatch_and_apptainer_nt_contracts(monkeypatch: pytest.MonkeyPatch) 
     assert "halophot_ref=v2.0.1" in def_text
     assert "--build-arg mundey_ref=" in def_text
     assert "UV_SYSTEM_PYTHON=1" in def_text
+    assert "mkdir -p /fred /aphid/scratch-3month" in def_text
     assert '"jax[cuda12]>=0.4.35"' in def_text
     assert "uv pip install -U" not in def_text
     assert "/etc/halo-sif-freeze.txt" in def_text
@@ -555,9 +556,56 @@ def test_hpc_sbatch_and_apptainer_nt_contracts(monkeypatch: pytest.MonkeyPatch) 
     assert '--bind "$APPTAINER_TMPDIR:/tmp"' in build_text
     assert 'ln -sfn "$SIF" "$MYFRED/containers/halo.sif"' in build_text
     assert ".sha256" in build_text
-    # Smoke checks must run against $PART on $SCRATCH BEFORE mv -f "$PART" "$SIF"
-    assert build_text.index('apptainer exec "$PART" python') < build_text.index('mv -f "$PART" "$SIF"')
-    assert build_text.index('apptainer exec "$PART" halo --help') < build_text.index('mv -f "$PART" "$SIF"')
+    # Do not bind host paths during root-mapped `apptainer build --fakeroot`
+    build_active_lines = [
+        ln.strip()
+        for ln in build_text.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    assert all("APPTAINER_BIND=" not in ln for ln in build_active_lines)
+    unset_idx = next(
+        i
+        for i, ln in enumerate(build_active_lines)
+        if ln == "unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH"
+    )
+    build_cmd_idx = next(
+        i for i, ln in enumerate(build_active_lines) if "apptainer build " in ln
+    )
+    assert unset_idx < build_cmd_idx
+    assert 'SMOKE_SIF="$OUTDIR/halo-smoke-${SLURM_JOB_ID:-$$}.sif"' in build_text
+    assert 'rm -f "${SMOKE_SIF:-}"' in build_text
+    # Swinburne NT restricts `apptainer exec` to allowed dirs (/fred, /apps), rejecting /aphid/scratch-3month:
+    # stage $PART onto $SMOKE_SIF under $OUTDIR (/fred), run smoke checks, then atomically promote to $SIF.
+    stage_idx = build_text.index('mv -f "$PART" "$SMOKE_SIF"')
+    promote_idx = build_text.index('mv -f "$SMOKE_SIF" "$SIF"')
+    assert (
+        stage_idx
+        < build_text.index(
+            'apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" python'
+        )
+        < promote_idx
+    )
+    assert (
+        stage_idx
+        < build_text.index(
+            'apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" halo --help'
+        )
+        < promote_idx
+    )
+    assert (
+        stage_idx
+        < build_text.index(
+            'apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" tessbkgd --help'
+        )
+        < promote_idx
+    )
+    assert (
+        stage_idx
+        < build_text.index(
+            'apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" mundey --help'
+        )
+        < promote_idx
+    )
 
     # Execute the build_halo_sif.sbatch JAX/CUDA ABI parity heredoc under both lockstep and drift
     import importlib.metadata as std_md
