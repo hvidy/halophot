@@ -16,6 +16,10 @@ From: python:3.12.7-bookworm
 %post
   set -eu
   export UV_LINK_MODE=copy
+  # Pre-create Swinburne NT bind-mount targets inside the image rootfs so runtime
+  # `--bind /fred,/aphid/scratch-3month` never relies on host underlay creation.
+  mkdir -p /fred /aphid/scratch-3month
+
   # No OS package installer: python:3.12.7-bookworm already ships git, ca-certificates,
   # and build tools, and OzSTAR/NT builds run in a root-mapped user namespace (no /etc/subuid),
   # where sandbox users and cross-UID chown fail.
