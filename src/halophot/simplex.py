@@ -38,15 +38,20 @@ def logits_to_weights(logits: jax.Array | np.ndarray) -> jax.Array:
 def weights_to_logits(
     weights: jax.Array | np.ndarray,
     *,
-    floor: float = 1e-15,
+    floor: float = 1e-300,
 ) -> jax.Array:
     """Map physical simplex weights ``w in Delta^{M-1}`` to zero-mean logits."""
     w = jnp.asarray(weights)
     if w.ndim < 1 or w.shape[-1] < 1:
         raise ValueError(f"weights must have shape (..., M) with M >= 1, got {w.shape}.")
     w_pos = jnp.maximum(w, 0.0)
-    w_norm = w_pos / jnp.maximum(jnp.sum(w_pos, axis=-1, keepdims=True), jnp.finfo(w.dtype).tiny)
-    log_w = jnp.log(jnp.maximum(w_norm, floor))
+    w_norm = w_pos / jnp.maximum(
+        jnp.sum(w_pos, axis=-1, keepdims=True), jnp.finfo(w_pos.dtype).tiny
+    )
+    eff_floor = jnp.maximum(
+        jnp.asarray(floor, dtype=w_norm.dtype), jnp.finfo(w_norm.dtype).tiny
+    )
+    log_w = jnp.log(jnp.maximum(w_norm, eff_floor))
     return log_w - jnp.mean(log_w, axis=-1, keepdims=True)
 
 

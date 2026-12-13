@@ -1079,19 +1079,15 @@ def build_halo_masks(
         else:
             sat_mask = sat_raw
     else:
-        already_flagged = pixel_quality is not None and np.any(
-            (np.asarray(pixel_quality, dtype=np.uint16) & np.uint16(PixelQuality.SAT_BLEED)) != 0
-        )
         if auto_sat_level is not None:
             resolved_sat = float(auto_sat_level)
-            apply_auto_sat = resolved_sat > 0.0
         else:
             resolved_sat = (
                 KEPLER_SAT_RATE_E_PER_S
                 if str(mission or "").upper() in ("KEPLER", "K2")
                 else TESS_SAT_RATE_E_PER_S
             )
-            apply_auto_sat = (not already_flagged) and (resolved_sat > 0.0)
+        apply_auto_sat = resolved_sat > 0.0
 
         if apply_auto_sat:
             p99_img = _strip_p99_unsub(
