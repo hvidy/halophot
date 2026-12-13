@@ -821,7 +821,8 @@ def _compute_segment_ref_fluxes(
     clean_idx = np.flatnonzero(clean_cad)
 
     if mask_cfg.auto_sat_level is not None:
-        sat_cut = float(mask_cfg.auto_sat_level)
+        lvl = float(mask_cfg.auto_sat_level)
+        sat_cut = lvl if lvl > 0.0 else np.inf
     elif mask_cfg.thresh < 0.0:
         m_up = str(getattr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
         sat_cut = KEPLER_SAT_RATE_E_PER_S if m_up in ("KEPLER", "K2") else TESS_SAT_RATE_E_PER_S
@@ -1495,7 +1496,14 @@ def plot_diagnostics(
         pos_w = np.isfinite(wmap_2d) & (wmap_2d > 0.0)
         log_w = np.where(pos_w, np.log10(np.where(pos_w, wmap_2d, 1.0)), np.nan)
         cmap_w = mpl.colormaps["viridis"].with_extremes(bad="0.15")
-        im_w = ax_wmap.imshow(log_w, origin="lower", cmap=cmap_w, aspect="auto")
+        vmin_w: float | None = None
+        vmax_w: float | None = None
+        if np.any(pos_w):
+            vmax_w = float(np.nanmax(log_w))
+            vmin_w = max(float(np.nanmin(log_w)), vmax_w - 6.0)
+        im_w = ax_wmap.imshow(
+            log_w, origin="lower", cmap=cmap_w, aspect="auto", vmin=vmin_w, vmax=vmax_w
+        )
         fig.colorbar(im_w, ax=ax_wmap, label=r"$\log_{10}$ Weight")
         title_w = "Halo Weightmap" if n_splits == 1 else f"Mean Halo Weightmap ({n_splits} splits)"
         ax_wmap.set_title(title_w)

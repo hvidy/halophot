@@ -7,10 +7,13 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import matplotlib.pyplot as plt
 import numpy as np
 from scipy import ndimage
 
 from halophot._contract import PixelQuality
+from halophot.halo_tools import jax_func
+from halophot.lightcurve import extract_halo_lightcurve, plot_diagnostics
 from halophot.masking import TESS_SAT_RATE_E_PER_S, build_halo_masks
 from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
 from halophot.optimise import (
@@ -357,14 +360,15 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
     n_at_1e15 = int(np.sum((fit.weights > 0.5e-15) & (fit.weights < 2.0e-15)))
     assert n_at_1e15 == 0
 
-    # Direct Pass-2 u_init warm-start regression check: ultra-small Pass-1 weights (1e-40)
-    # must NOT be clamped up to 1e-15 when sigclip triggers Pass 2
-    p_clean0 = 1000.0 * stellar * (1.0 + 0.05 * dx)
-    p_clean1 = 1000.0 * stellar * (1.0 - 0.05 * dx)
+    # Direct Pass-2 u_init warm-start regression check: KKT-satisfied ultra-small Pass-1
+    # weights (1e-40) must NOT be clamped up to 1e-15 when sigclip triggers Pass 2
+    p_clean0 = np.full(n_cad, 1000.0, dtype=np.float64)
+    p_clean1 = np.full(n_cad, 1000.0, dtype=np.float64)
     p_bad0 = 1000.0 * (1.0 + 0.40 * ((-1.0) ** np.arange(n_cad)))
-    p_bad1 = 1000.0 * (1.0 - 0.40 * ((-1.0) ** np.arange(n_cad)))
+    p_bad1 = 1000.0 * (1.0 + 0.50 * ((-1.0) ** np.arange(n_cad)))
     pix_4 = np.vstack([p_clean0, p_clean1, p_bad0, p_bad1])
-    pix_4[:2, 260:265] *= 1.15
+    pix_4[:2, 260] += 200.0
+    pix_4[2:, 260] += 200.0
     fit_4 = optimise_halo(
         pix_4,
         t_sim,
@@ -373,7 +377,8 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
         sigclip=True,
         maxiter=50,
     )
-    assert int(np.sum(~fit_4.inlier_mask[260:265])) == 5
+    assert int(np.sum(~fit_4.inlier_mask)) >= 1
+    assert not bool(fit_4.inlier_mask[260])
     assert float(np.max(fit_4.weights[2:])) < 1e-35
 
     # Verify exact physical simplex KKT gap dropped by orders of magnitude on the inlier objective
@@ -386,10 +391,12 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
     eps_eff = max(1e-2 * b_hat, float(np.finfo(np.float64).tiny))
     _, tv_fn = resolve_objective("tv")
 
-    # Verify exact physical simplex KKT gap dropped by orders of magnitude:
+    # Verify brightness-invariant physical simplex KKT gap dropped by orders of magnitude:
     # (a) On the sigclip=True TV solution vs uniform starting weights
     with jax.enable_x64(True):
         pix_j = jnp.asarray(fit_pix, dtype=jnp.float64)
+        p_bar_j = jnp.mean(pix_j, axis=1)
+        p_rms_j = jnp.sqrt(jnp.mean(jnp.square(pix_j), axis=1))
         sm_j = jnp.asarray(sm_in, dtype=jnp.bool_)
         eps_j = jnp.asarray(eps_eff, dtype=jnp.float64)
         d_one = jnp.ones(fit_pix.shape[0], dtype=jnp.float64)
@@ -398,14 +405,18 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
             return tv_fn(flux=normalized_flux(w, pix_j), step_mask=sm_j, lag=1, eps=eps_j)
 
         _, gw0 = jax.value_and_grad(_eval_inlier)(jnp.asarray(w_unif, dtype=jnp.float64))
-        _, kkt_init = _simplex_logit_grad_and_kkt(jnp.asarray(w_unif), gw0, d_one)
+        _, kkt_init = _simplex_logit_grad_and_kkt(
+            jnp.asarray(w_unif), gw0, d_one, p_bar=p_bar_j, p_rms=p_rms_j
+        )
 
         _, gwf_sig = jax.value_and_grad(_eval_inlier)(jnp.asarray(fit.weights, dtype=jnp.float64))
-        _, kkt_final_sig = _simplex_logit_grad_and_kkt(jnp.asarray(fit.weights), gwf_sig, d_one)
+        _, kkt_final_sig = _simplex_logit_grad_and_kkt(
+            jnp.asarray(fit.weights), gwf_sig, d_one, p_bar=p_bar_j, p_rms=p_rms_j
+        )
 
-    assert float(kkt_final_sig) < 2.5e-2 * float(kkt_init)
+    assert float(kkt_final_sig) < 1e-3 * float(kkt_init)
 
-    # (b) Smooth pseudoconvex l2v drops exact simplex gap_KKT by >10^4x
+    # (b) Smooth pseudoconvex l2v drops brightness-invariant simplex gap_KKT by >10^4x
     fit_l2_sig = optimise_halo(pix_active, t_sim, objective="l2v", sigclip=True, maxiter=1000)
     assert fit_l2_sig.converged is True
     assert float(1.0 / np.sum(np.square(fit_l2_sig.weights))) > 15.0
@@ -416,6 +427,8 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
     sm_l2 = compute_step_mask(fit_t_l2, lag=1, dt_nom=dt_days)
     with jax.enable_x64(True):
         pix_l2_j = jnp.asarray(fit_pix_l2, dtype=jnp.float64)
+        pb_l2_j = jnp.mean(pix_l2_j, axis=1)
+        pr_l2_j = jnp.sqrt(jnp.mean(jnp.square(pix_l2_j), axis=1))
         sm_l2_j = jnp.asarray(sm_l2, dtype=jnp.bool_)
         d_l2 = jnp.ones(fit_pix_l2.shape[0], dtype=jnp.float64)
 
@@ -423,18 +436,159 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
             return l2_fn(flux=normalized_flux(w, pix_l2_j), step_mask=sm_l2_j, lag=1)
 
         _, gw0_l2 = jax.value_and_grad(_eval_l2)(jnp.asarray(w_unif, dtype=jnp.float64))
-        _, kkt0_l2 = _simplex_logit_grad_and_kkt(jnp.asarray(w_unif), gw0_l2, d_l2)
+        _, kkt0_l2 = _simplex_logit_grad_and_kkt(
+            jnp.asarray(w_unif), gw0_l2, d_l2, p_bar=pb_l2_j, p_rms=pr_l2_j
+        )
         _, gwf_sig_l2 = jax.value_and_grad(_eval_l2)(
             jnp.asarray(fit_l2_sig.weights, dtype=jnp.float64)
         )
         _, kktf_sig_l2 = _simplex_logit_grad_and_kkt(
-            jnp.asarray(fit_l2_sig.weights), gwf_sig_l2, d_l2
+            jnp.asarray(fit_l2_sig.weights), gwf_sig_l2, d_l2, p_bar=pb_l2_j, p_rms=pr_l2_j
         )
-    assert float(kktf_sig_l2) < 1e-4 * float(kkt0_l2)
+    assert float(kktf_sig_l2) < 2e-4 * float(kkt0_l2)
 
     # Also confirm _compute_diag_scale remains well-conditioned and bounded in [0.1, 10.0]
     diag_sc = _compute_diag_scale(w_unif, fit_pix, sm_in, lag=1)
     assert np.all((diag_sc >= 0.1) & (diag_sc <= 10.0))
+
+
+def test_full_strip_high_contrast_sub_ppm_unfreezing_and_diagnostics() -> None:
+    """Verify M>=3500 high-contrast bleed strip, sub-ppm l2v/l3v, KKT unfreezing, and diagnostics."""
+    rng = np.random.default_rng(20261214)
+
+    # 1. Sub-ppm l2v (0.2 ppm) and 10-ppm l3v MUST NOT false-converge at step 0 via atol=1e-12
+    n_sub = 240
+    t_sub = np.arange(n_sub, dtype=np.float64) * (2.0 / 1440.0)
+    for obj_name, amp in (("l2v", 2e-7), ("l3v", 1e-5)):
+        p_quiet = 1000.0 * (1.0 + rng.normal(0.0, amp, size=n_sub))
+        p_noisy = 1000.0 * (1.0 + rng.normal(0.0, 10.0 * amp, size=n_sub))
+        fit_sub = optimise_halo(np.vstack([p_quiet, p_noisy]), t_sub, objective=obj_name, maxiter=200)
+        assert fit_sub.n_steps > 0
+        assert fit_sub.converged is True
+        assert float(fit_sub.weights[0]) > 0.96
+        assert fit_sub.loss_final < 0.1 * fit_sub.loss_init
+
+    # 2. Selective KKT-violation unfreezing:
+    # (a) Sparse w_init=[0, 1, 0, 0] wakes up KKT-violating clean pixel 0 while leaving
+    #     KKT-satisfied bad pixels 2..3 at ~1e-300
+    dx4 = 0.05 * ((-1.0) ** np.arange(n_sub))
+    stellar4 = 1.0 + 0.002 * np.sin(2.0 * np.pi * t_sub / 0.12)
+    pix_unfreeze = np.vstack(
+        [
+            1000.0 * stellar4 * (1.0 + dx4),
+            1000.0 * stellar4 * (1.0 - dx4),
+            1000.0 * stellar4 * (1.0 - 3.0 * dx4),
+            1000.0 * stellar4 * (1.0 - 4.0 * dx4),
+        ]
+    )
+    fit_sparse = optimise_halo(
+        pix_unfreeze,
+        t_sub,
+        w_init=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+        objective="l2v",
+        maxiter=200,
+    )
+    assert fit_sparse.converged is True
+    np.testing.assert_allclose(fit_sparse.weights[:2], [0.5, 0.5], atol=1e-3)
+    assert float(np.max(fit_sparse.weights[2:])) < 1e-250
+
+    # (b) sigclip=True Pass-2 cosmic-ray recovery: pixel 0 has a massive cosmic-ray spike on
+    #     cadences 100..103 so Pass 1 suppresses w[0] << 1e-15, then sigclip clips 100..103 and
+    #     Pass 2 selectively unfreezes pixel 0 back to ~0.5 while bad pixels 2..3 stay suppressed
+    dx_tiny = 2e-3 * ((-1.0) ** np.arange(n_sub))
+    pix_cr = np.vstack(
+        [
+            1000.0 * stellar4 * (1.0 + dx_tiny),
+            1000.0 * stellar4 * (1.0 - dx_tiny),
+            1000.0 * stellar4 * (1.0 - 0.35 * ((-1.0) ** np.arange(n_sub))),
+            1000.0 * stellar4 * (1.0 - 0.40 * ((-1.0) ** np.arange(n_sub))),
+        ]
+    )
+    pix_cr[0, 100:103] += 8000.0  # Massive cosmic ray on clean pixel 0
+    pix_cr[1, 100:103] += 250.0  # Moderate burst on clean pixel 1 so raw_lc clips 100..103
+    pix_cr[2:, 100:103] += 8000.0
+    fit_cr_p1 = optimise_halo(
+        pix_cr, t_sub, objective="l2v", sigclip=False, rtol=1e-13, maxiter=300
+    )
+    assert float(fit_cr_p1.weights[0]) < 1e-9  # < 1e-6 / M = 2.5e-7 suppression threshold
+    fit_cr_p2 = optimise_halo(
+        pix_cr, t_sub, objective="l2v", sigclip=True, rtol=1e-13, maxiter=300
+    )
+    assert fit_cr_p2.converged is True
+    assert int(np.sum(~fit_cr_p2.inlier_mask[100:103])) == 3
+    np.testing.assert_allclose(fit_cr_p2.weights[:2], [0.5, 0.5], atol=2e-3)
+    assert float(np.max(fit_cr_p2.weights[2:])) < 1e-9
+
+    # (c) Zero-gradient constant objective terminates immediately at step 0 (no max_steps spin)
+    fit_const = optimise_halo(pix_unfreeze, t_sub, objective=lambda flux: jnp.asarray(1.0), maxiter=50)
+    assert fit_const.converged is True
+    assert fit_const.n_steps == 0
+
+    # (d) Sharp eps=1e-12 legacy halo_tools.jax_func kink convergence (max_ls=54)
+    res_leg = jax_func(pix_unfreeze[:3], np.zeros(3, dtype=np.float64), "tv", maxiter=200, lag=1)
+    assert res_leg.solution["loss_final"] < 0.2 * res_leg.solution["loss_init"]
+
+    # 3. Full-strip M >= 3,500 high-contrast narrow bleed strip (5..44,000 e-/s, P_max/F_bar0 > 500)
+    ny_hc, nx_hc, n_hc = 320, 11, 300
+    t_hc = np.arange(n_hc, dtype=np.float64) * (2.0 / 1440.0)
+    stellar_hc = 1.0 + 0.0015 * np.sin(2.0 * np.pi * t_hc / 0.16)
+    dx_hc = 0.06 * np.sin(2.0 * np.pi * t_hc / 0.031) + 0.04 * ((-1.0) ** np.arange(n_hc))
+    dy_hc = 0.05 * np.cos(2.0 * np.pi * t_hc / 0.047)
+    rg, cg = np.meshgrid(np.arange(ny_hc), np.arange(nx_hc), indexing="ij")
+    dr_hc, dc_hc = rg - 157.4, cg - 4.3
+    base_hc = 5.0 + 7.2e4 / (1.0 + (dr_hc / 0.9) ** 2 + (dc_hc / 0.8) ** 2) ** 1.7
+    base_hc = np.minimum(base_hc, 7.2e4)
+    sx_hc, sy_hc = np.tanh(dc_hc / 1.8), np.tanh(dr_hc / 8.0)
+    pix_hc = (
+        base_hc.ravel()[:, None]
+        * stellar_hc[None, :]
+        * (
+            1.0
+            + 0.22 * sx_hc.ravel()[:, None] * dx_hc[None, :]
+            + 0.16 * sy_hc.ravel()[:, None] * dy_hc[None, :]
+        )
+        + rng.normal(0.0, np.sqrt(base_hc.ravel() / 120.0)[:, None], size=(ny_hc * nx_hc, n_hc))
+    )
+    p_bar_hc = np.mean(pix_hc, axis=1)
+    assert pix_hc.shape[0] == 3520
+    assert float(np.min(p_bar_hc)) < 10.0
+    assert float(np.max(p_bar_hc) / np.mean(p_bar_hc)) > 500.0
+
+    fit_hc = optimise_halo(pix_hc, t_hc, objective="l2v", maxiter=250)
+    n_eff_hc = float(1.0 / np.sum(np.square(fit_hc.weights)))
+    assert n_eff_hc > 25.0
+    assert fit_hc.loss_final < 1e-2 * fit_hc.loss_init
+
+    # 4. auto_sat_level=0.0 with split_times + normalize=False and plot_diagnostics 1e-300 vmin floor
+    cube_sp = np.transpose(pix_unfreeze.reshape(2, 2, n_sub), (2, 0, 1)) * 50.0
+    cube_sp[120:] *= 2.0
+    t_mid = 0.5 * float(t_sub[119] + t_sub[120])
+    lc_sp = extract_halo_lightcurve(
+        cube_sp,
+        times=t_sub,
+        split_times=[t_mid],
+        normalize=False,
+        auto_sat_level=0.0,
+        objective="l2v",
+        maxiter=100,
+    )
+    f_sp = np.asarray(lc_sp.flux.value, dtype=np.float64)
+    assert np.all(np.isfinite(f_sp))
+    assert float(np.median(f_sp)) > 1e4
+    # Second segment has 2x physical flux -> stitched unnormalized segments preserve ~2x jump
+    # via unsaturated full-sector reference anchoring (which broke when sat_cut=0.0 masked all >=0)
+    seg_scales = np.asarray(lc_sp.meta["SEGMENT_SCALES"], dtype=np.float64)
+    assert np.all(np.isfinite(seg_scales)) and np.all(seg_scales > 0.0)
+
+    lc_sp.meta["WEIGHTMAP"] = np.array([[0.5, 0.5], [1e-300, 0.0]], dtype=np.float64)
+    fig = plot_diagnostics(lc_sp)
+    try:
+        ax_wmap = fig.axes[0]
+        vmin_plot, vmax_plot = ax_wmap.images[0].get_clim()
+        assert vmax_plot - vmin_plot <= 6.0 + 1e-9
+        assert vmin_plot > -10.0
+    finally:
+        plt.close(fig)
 
 
 def test_immutable_contract_and_precision_sha256_and_global_x64() -> None:

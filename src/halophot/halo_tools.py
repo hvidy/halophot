@@ -451,8 +451,17 @@ def _get_cached_minimiser(objective: str, lag: int):
                 return weight_callable(w, lag, pvec)
 
         u_start = w0 - jnp.mean(w0)
+        p_bar = jnp.mean(pvec, axis=1)
+        p_rms = jnp.sqrt(jnp.mean(jnp.square(pvec), axis=1))
         u_final, _, v0, best_v, conv, n_steps = _run_simplex_lbfgs_loop(
-            _eval_w, u_start, jnp.ones_like(u_start), max_steps, 1e-7, 1e-12
+            _eval_w,
+            u_start,
+            jnp.ones_like(u_start),
+            max_steps,
+            1e-7,
+            1e-12,
+            p_bar=p_bar,
+            p_rms=p_rms,
         )
         return u_final, v0, best_v, conv, n_steps
 

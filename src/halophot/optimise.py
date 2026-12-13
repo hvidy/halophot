@@ -238,24 +238,60 @@ def _compute_diag_scale(
     return np.clip(d_raw / d_med, 0.1, 10.0)
 
 
+def _simplex_kkt_weights(
+    w: jax.Array,
+    p_bar: jax.Array | None,
+    p_rms: jax.Array | None,
+    *,
+    clamp_min_one: bool,
+) -> jax.Array:
+    """Return per-coordinate brightness scaling factors for simplex KKT violations."""
+    if p_bar is None:
+        return jnp.ones_like(w)
+    r_bar = jnp.dot(w, p_bar)
+    p_floor = 1e-2 * p_rms if p_rms is not None else jnp.full_like(p_bar, 1e-30)
+    p_denom = jnp.maximum(p_bar, jnp.maximum(p_floor, 1e-30))
+    ratio = r_bar / p_denom
+    scaled = jnp.maximum(1.0, ratio) if clamp_min_one else ratio
+    return jnp.where((r_bar > 0.0) & (p_bar > 0.0), scaled, 1.0)
+
+
 def _simplex_logit_grad_and_kkt(
     w: jax.Array,
     gw: jax.Array,
     scale: jax.Array,
+    *,
+    p_bar: jax.Array | None = None,
+    p_rms: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute preconditioned softmax-logit gradient and exact physical simplex KKT gap.
+    """Compute preconditioned softmax-logit gradient and brightness-invariant simplex KKT gap.
 
     For ``u = u_start + scale * xi`` and ``w = logits_to_weights(u)``, subtracting
     ``mean(u)`` inside ``logits_to_weights`` is translation-invariant, so the
-    softmax chain rule gives ``g_xi = scale * w * (g_w - <w, g_w>)``. From the
-    same weight gradient ``g_w``, ``gap_KKT(w) = max_i (<w, g_w> - g_{w,i}) >= 0``
-    measures exact Frank-Wolfe / KKT stationarity on ``Delta^{M-1}`` and never
-    vanishes falsely on a suboptimal simplex vertex.
+    softmax chain rule gives ``g_xi = scale * w * (g_w - <w, g_w>)``. Weighting
+    positive-flux coordinate violations ``<w, g_w> - g_{w,i}`` by
+    ``max(1, R_bar(w) / P_bar_i)`` makes ``gap_KKT(w)`` brightness-scale invariant
+    on faint complementary PSF-wing pixels while preserving the exact simplex KKT
+    zero set on ``Delta^{M-1}``.
     """
     w_dot_gw = jnp.dot(w, gw)
     g_xi = scale * w * (gw - w_dot_gw)
-    kkt_gap = jnp.maximum(jnp.max(w_dot_gw - gw), 0.0)
+    viol = w_dot_gw - gw
+    kkt_weight = _simplex_kkt_weights(w, p_bar, p_rms, clamp_min_one=True)
+    kkt_gap = jnp.maximum(jnp.max(kkt_weight * viol), 0.0)
     return g_xi, kkt_gap
+
+
+def _simplex_ref_kkt0(
+    w0: jax.Array,
+    gw0: jax.Array,
+    p_bar: jax.Array | None,
+    p_rms: jax.Array | None,
+) -> jax.Array:
+    """Compute flux-share-invariant initial simplex KKT reference scale at ``w0``."""
+    viol0 = jnp.dot(w0, gw0) - gw0
+    ref_weight0 = _simplex_kkt_weights(w0, p_bar, p_rms, clamp_min_one=False)
+    return jnp.maximum(jnp.max(ref_weight0 * viol0), 0.0)
 
 
 def _lbfgs_two_loop_direction(
@@ -310,20 +346,51 @@ def _run_simplex_lbfgs_loop(
     atol: float,
     *,
     du_max: float = 1.5,
+    p_bar: jax.Array | None = None,
+    p_rms: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run trust-capped two-loop L-BFGS with Armijo backtracking and simplex KKT stopping.
 
     Caps each initial trial step to ``||Delta u||_inf <= du_max`` so high-contrast
     PSF-wing gradients never jump onto a single-pixel simplex vertex in one step,
-    while certifying optimality via the exact physical simplex KKT gap.
+    selectively unfreezes KKT-violating deeply suppressed warm-start coordinates,
+    and certifies optimality via the brightness-invariant simplex KKT gap.
     """
     memory_size = 20
     c1 = 1e-4
-    max_ls = 30
+    max_ls = 54
     vg_w = jax.value_and_grad(eval_weights)
+    m_float = float(max(u_start.shape[0], 1))
+    tiny_val = jnp.finfo(u_start.dtype).tiny
+
+    u_init_c = u_start - jnp.mean(u_start)
+    w_raw = logits_to_weights(u_init_c)
+    v_raw, gw_raw = vg_w(w_raw)
+    kkt_ref_raw = _simplex_ref_kkt0(w_raw, gw_raw, p_bar, p_rms)
+    scale_raw = jnp.maximum(jnp.abs(v_raw), kkt_ref_raw)
+    tol_raw = jnp.maximum(rtol * scale_raw + atol * jnp.minimum(1.0, scale_raw), tiny_val)
+    w_kkt_raw = _simplex_kkt_weights(w_raw, p_bar, p_rms, clamp_min_one=True)
+    eff_viol_raw = w_kkt_raw * (jnp.dot(w_raw, gw_raw) - gw_raw)
+    violating = (w_raw < (1e-6 / m_float)) & (eff_viol_raw > tol_raw)
+
+    def _lift_violating(_):
+        log_z = jax.scipy.special.logsumexp(u_init_c)
+        u_lift_val = log_z + jnp.log(1e-2 / m_float)
+        u_lifted = jnp.where(violating, jnp.maximum(u_init_c, u_lift_val), u_init_c)
+        u_lifted = u_lifted - jnp.mean(u_lifted)
+        w_l = logits_to_weights(u_lifted)
+        v_l, gw_l = vg_w(w_l)
+        return u_lifted, w_l, v_l, gw_l
+
+    def _keep_raw(_):
+        return u_init_c, w_raw, v_raw, gw_raw
+
+    u_base, w0, v0, gw0 = jax.lax.cond(
+        jnp.any(violating), _lift_violating, _keep_raw, operand=None
+    )
 
     def _u_from_xi(xi: jax.Array) -> jax.Array:
-        return u_start + scale * xi
+        return u_base + scale * xi
 
     def _w_from_xi(xi: jax.Array) -> jax.Array:
         return logits_to_weights(_u_from_xi(xi))
@@ -334,42 +401,47 @@ def _run_simplex_lbfgs_loop(
         p: jax.Array,
         slope: jax.Array,
         alpha0: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         xi_try0 = xi + alpha0 * p
         v_try0 = eval_weights(_w_from_xi(xi_try0))
         ok0 = (alpha0 > 0.0) & jnp.isfinite(v_try0) & (v_try0 <= v_curr + c1 * alpha0 * slope)
 
         def _ls_cond(ls_carry):
-            _, _, ok, halvings = ls_carry
-            return (~ok) & (halvings < max_ls)
+            alpha, _, ok, halvings = ls_carry
+            return (alpha > 0.0) & (~ok) & (halvings < max_ls)
 
         def _ls_body(ls_carry):
             alpha, _, _, halvings = ls_carry
             alpha_next = 0.5 * alpha
             xi_try = xi + alpha_next * p
             v_try = eval_weights(_w_from_xi(xi_try))
-            ok_next = jnp.isfinite(v_try) & (v_try <= v_curr + c1 * alpha_next * slope)
+            ok_next = (
+                (alpha_next > 0.0)
+                & jnp.isfinite(v_try)
+                & (v_try <= v_curr + c1 * alpha_next * slope)
+            )
             return alpha_next, xi_try, ok_next, halvings + 1
 
-        alpha_out, xi_out, ok_out, _ = jax.lax.while_loop(
+        return jax.lax.while_loop(
             _ls_cond, _ls_body, (alpha0, xi_try0, ok0, jnp.int32(0))
         )
-        return alpha_out, xi_out, ok_out
 
-    xi0 = jnp.zeros_like(u_start)
-    w0 = _w_from_xi(xi0)
-    v0, gw0 = vg_w(w0)
-    g0, kkt0 = _simplex_logit_grad_and_kkt(w0, gw0, scale)
-
-    kkt_tol = atol + rtol * jnp.maximum(jnp.abs(v0), kkt0)
+    xi0 = jnp.zeros_like(u_base)
+    g0, kkt0 = _simplex_logit_grad_and_kkt(w0, gw0, scale, p_bar=p_bar, p_rms=p_rms)
+    kkt_ref0 = _simplex_ref_kkt0(w0, gw0, p_bar, p_rms)
+    kkt_scale0 = jnp.maximum(jnp.abs(v0), kkt_ref0)
+    kkt_tol = jnp.maximum(
+        rtol * kkt_scale0 + atol * jnp.minimum(1.0, kkt_scale0),
+        tiny_val,
+    )
     finite0 = jnp.isfinite(v0) & jnp.all(jnp.isfinite(gw0)) & jnp.all(jnp.isfinite(g0))
-    conv0 = finite0 & (kkt0 <= kkt_tol)
+    conv0 = finite0 & ((kkt0 == 0.0) | (kkt0 <= rtol * kkt_scale0))
     failed0 = ~finite0
 
-    n_dim = u_start.shape[0]
-    s_buf0 = jnp.zeros((memory_size, n_dim), dtype=u_start.dtype)
-    y_buf0 = jnp.zeros((memory_size, n_dim), dtype=u_start.dtype)
-    rho_buf0 = jnp.zeros(memory_size, dtype=u_start.dtype)
+    n_dim = u_base.shape[0]
+    s_buf0 = jnp.zeros((memory_size, n_dim), dtype=u_base.dtype)
+    y_buf0 = jnp.zeros((memory_size, n_dim), dtype=u_base.dtype)
+    rho_buf0 = jnp.zeros(memory_size, dtype=u_base.dtype)
 
     init_carry = (
         xi0,
@@ -381,6 +453,8 @@ def _run_simplex_lbfgs_loop(
         y_buf0,
         rho_buf0,
         jnp.int32(0),
+        jnp.int32(0),
+        jnp.asarray(du_max, dtype=u_base.dtype),
         jnp.int32(0),
         xi0,
         v0,
@@ -406,6 +480,8 @@ def _run_simplex_lbfgs_loop(
             rho_buf,
             head,
             count,
+            prev_du,
+            n_lifts,
             best_xi,
             best_v,
             consec,
@@ -418,44 +494,94 @@ def _run_simplex_lbfgs_loop(
         slope_qn = jnp.dot(g_curr, p_qn)
         use_qn = (count > 0) & jnp.all(jnp.isfinite(p_qn)) & (slope_qn < 0.0)
 
-        p_sd = -g_curr
-        slope_sd = -jnp.dot(g_curr, g_curr)
-        p_init = jnp.where(use_qn, p_qn, p_sd)
-        slope_init = jnp.where(use_qn, slope_qn, slope_sd)
-        du_inf = jnp.max(jnp.abs(scale * p_init))
-        raw_cap = du_max / jnp.maximum(du_inf, 1e-30)
-        alpha0 = jnp.where(
-            slope_init < 0.0,
-            jnp.where(use_qn, jnp.minimum(1.0, raw_cap), raw_cap),
+        g_inf = jnp.max(jnp.abs(g_curr))
+        has_grad = g_inf > 0.0
+        g_unit = jnp.where(has_grad, g_curr / jnp.where(has_grad, g_inf, 1.0), 0.0)
+        p_sd = -g_unit
+        slope_sd = -g_inf * jnp.dot(g_unit, g_unit)
+        du_sd = jnp.max(jnp.abs(scale * p_sd))
+        grad_du = jnp.max(jnp.abs(scale * g_curr))
+        target_du_sd = jnp.where(
+            step == 0,
+            du_max,
+            jnp.minimum(du_max, jnp.maximum(jnp.maximum(prev_du, grad_du), 1e-12)),
+        )
+        alpha0_sd = jnp.where(
+            has_grad & (slope_sd < 0.0),
+            target_du_sd / jnp.maximum(du_sd, 1e-30),
             0.0,
         )
 
-        _, xi_first, ok_first = _armijo_backtrack(xi, v_curr, p_init, slope_init, alpha0)
+        du_qn = jnp.max(jnp.abs(scale * p_qn))
+        alpha0_qn = jnp.where(
+            slope_qn < 0.0,
+            jnp.minimum(1.0, du_max / jnp.maximum(du_qn, 1e-30)),
+            0.0,
+        )
+
+        p_init = jnp.where(use_qn, p_qn, p_sd)
+        slope_init = jnp.where(use_qn, slope_qn, slope_sd)
+        alpha0 = jnp.where(use_qn, alpha0_qn, alpha0_sd)
+
+        _, xi_first, ok_first, halv_first = _armijo_backtrack(
+            xi, v_curr, p_init, slope_init, alpha0
+        )
 
         def _retry_steepest_descent(_):
-            du_sd = jnp.max(jnp.abs(scale * p_sd))
-            a0_sd = jnp.where(slope_sd < 0.0, du_max / jnp.maximum(du_sd, 1e-30), 0.0)
-            _, xi_sd, ok_sd = _armijo_backtrack(xi, v_curr, p_sd, slope_sd, a0_sd)
-            return xi_sd, ok_sd, jnp.bool_(False), jnp.int32(0), jnp.int32(0)
+            _, xi_sd, ok_sd, halv_sd = _armijo_backtrack(
+                xi, v_curr, p_sd, slope_sd, alpha0_sd
+            )
+            return xi_sd, ok_sd, halv_sd, jnp.bool_(False), jnp.int32(0), jnp.int32(0)
 
         def _keep_initial(_):
             eff_head = jnp.where(use_qn, head, jnp.int32(0))
             eff_count = jnp.where(use_qn, count, jnp.int32(0))
-            return xi_first, ok_first, use_qn, eff_head, eff_count
+            return xi_first, ok_first, halv_first, use_qn, eff_head, eff_count
 
-        xi_cand, ls_ok, used_qn, head_base, count_base = jax.lax.cond(
+        xi_ls, ls_ok, halv_fin, used_qn, head_base, count_base = jax.lax.cond(
             (~ok_first) & use_qn,
             _retry_steepest_descent,
             _keep_initial,
             operand=None,
         )
-        was_capped = (~used_qn) | (du_inf > du_max)
+
+        # If line search stalls on the active subspace while deeply suppressed coordinates
+        # now violate KKT stationarity, selectively lift those coordinates (up to 3 times).
+        w_kkt_curr = _simplex_kkt_weights(w_curr, p_bar, p_rms, clamp_min_one=True)
+        viol_curr = (w_curr < (1e-6 / m_float)) & (
+            w_kkt_curr * (jnp.dot(w_curr, gw_curr) - gw_curr) > kkt_tol
+        )
+        do_mid_lift = (~ls_ok) & (n_lifts < 3) & jnp.any(viol_curr)
+
+        def _apply_mid_lift(_):
+            u_curr = _u_from_xi(xi)
+            u_curr_c = u_curr - jnp.mean(u_curr)
+            log_z_c = jax.scipy.special.logsumexp(u_curr_c)
+            u_lift_c = log_z_c + jnp.log(1e-2 / m_float)
+            u_new = jnp.where(viol_curr, jnp.maximum(u_curr_c, u_lift_c), u_curr_c)
+            u_new = u_new - jnp.mean(u_new)
+            xi_new = (u_new - u_base) / jnp.maximum(scale, 1e-30)
+            return xi_new, jnp.bool_(True), jnp.bool_(False), jnp.int32(0), jnp.int32(0), n_lifts + 1
+
+        def _no_mid_lift(_):
+            return xi_ls, ls_ok, used_qn, head_base, count_base, n_lifts
+
+        xi_cand, step_ok, used_qn_eff, head_eff, count_eff, n_lifts_next = jax.lax.cond(
+            do_mid_lift, _apply_mid_lift, _no_mid_lift, operand=None
+        )
+        was_capped = do_mid_lift | jnp.where(
+            used_qn_eff,
+            (du_qn > du_max) & (halv_fin == 0),
+            (target_du_sd >= du_max) & (halv_fin == 0),
+        )
 
         w_cand = _w_from_xi(xi_cand)
         v_cand, gw_cand = vg_w(w_cand)
-        g_cand, _ = _simplex_logit_grad_and_kkt(w_cand, gw_cand, scale)
+        g_cand, _ = _simplex_logit_grad_and_kkt(
+            w_cand, gw_cand, scale, p_bar=p_bar, p_rms=p_rms
+        )
         finite_step = (
-            ls_ok
+            step_ok
             & jnp.all(jnp.isfinite(xi_cand))
             & jnp.isfinite(v_cand)
             & jnp.all(jnp.isfinite(gw_cand))
@@ -469,24 +595,38 @@ def _run_simplex_lbfgs_loop(
         g_next = jnp.where(finite_step, g_cand, g_curr)
 
         s_k = xi_next - xi
+        step_du = jnp.max(jnp.abs(scale * s_k))
+        prev_du_next = jnp.where(
+            do_mid_lift,
+            jnp.asarray(du_max, dtype=u_base.dtype),
+            jnp.where(finite_step & (step_du > 0.0), step_du, prev_du),
+        )
+
         y_k = g_next - g_curr
         sy = jnp.dot(s_k, y_k)
         s_norm = jnp.linalg.norm(s_k)
         y_norm = jnp.linalg.norm(y_k)
-        curv_ok = finite_step & (sy > 1e-12 * s_norm * y_norm) & (sy > jnp.finfo(xi.dtype).tiny)
+        curv_ok = (
+            finite_step
+            & (~do_mid_lift)
+            & (sy > 1e-12 * s_norm * y_norm)
+            & (sy > tiny_val)
+        )
         rho_k = 1.0 / jnp.where(curv_ok, sy, 1.0)
 
-        s_buf_next = jnp.where(curv_ok, s_buf.at[head_base].set(s_k), s_buf)
-        y_buf_next = jnp.where(curv_ok, y_buf.at[head_base].set(y_k), y_buf)
-        rho_buf_next = jnp.where(curv_ok, rho_buf.at[head_base].set(rho_k), rho_buf)
-        head_next = jnp.where(curv_ok, jnp.mod(head_base + 1, memory_size), head_base)
-        count_next = jnp.where(curv_ok, jnp.minimum(count_base + 1, memory_size), count_base)
+        s_buf_next = jnp.where(curv_ok, s_buf.at[head_eff].set(s_k), s_buf)
+        y_buf_next = jnp.where(curv_ok, y_buf.at[head_eff].set(y_k), y_buf)
+        rho_buf_next = jnp.where(curv_ok, rho_buf.at[head_eff].set(rho_k), rho_buf)
+        head_next = jnp.where(curv_ok, jnp.mod(head_eff + 1, memory_size), head_eff)
+        count_next = jnp.where(curv_ok, jnp.minimum(count_eff + 1, memory_size), count_eff)
 
         improved = finite_step & (v_next < best_v)
         next_best_xi = jnp.where(improved, xi_next, best_xi)
         next_best_v = jnp.where(improved, v_next, best_v)
 
-        _, kkt_next = _simplex_logit_grad_and_kkt(w_next, gw_next, scale)
+        _, kkt_next = _simplex_logit_grad_and_kkt(
+            w_next, gw_next, scale, p_bar=p_bar, p_rms=p_rms
+        )
         v_scale = jnp.maximum(jnp.maximum(jnp.abs(v_curr), 1e-3 * jnp.abs(v0)), 1e-30)
         kkt_ok = (
             finite_step
@@ -517,6 +657,8 @@ def _run_simplex_lbfgs_loop(
             rho_buf_next,
             head_next,
             count_next,
+            prev_du_next,
+            n_lifts_next,
             next_best_xi,
             next_best_v,
             consec_next,
@@ -526,7 +668,7 @@ def _run_simplex_lbfgs_loop(
         )
 
     final_carry = jax.lax.while_loop(_cond, _body, init_carry)
-    _, _, _, _, _, _, _, _, _, _, best_xi, best_v, _, n_steps, converged, _ = final_carry
+    *_, best_xi, best_v, _, n_steps, converged, _ = final_carry
     use_best = jnp.isfinite(best_v) & (best_v <= v0)
     final_xi = jnp.where(use_best, best_xi, xi0)
     final_v = jnp.where(use_best, best_v, v0)
@@ -599,22 +741,31 @@ def _solve_single_pass(
     """Run one trust-capped simplex L-BFGS pass in locally scoped float64 precision."""
     m_pix = pix_np.shape[0]
     step_mask_np = compute_step_mask(t_np, lag=lag, dt_nom=dt_nom, gap_tol=gap_tol)
+    p_bar_np = np.mean(pix_np, axis=1)
+    p_rms_np = np.sqrt(np.mean(np.square(pix_np), axis=1))
+    u_ref = initial_logits(p_bar_np, w_init=None)
+    w_ref_np = np.asarray(logits_to_weights(u_ref), dtype=np.float64)
     if u_init is not None:
         u_arr = np.asarray(u_init, dtype=np.float64)
         if u_arr.shape != (m_pix,) or not np.all(np.isfinite(u_arr)):
             raise ValueError(f"u_init must be finite with shape ({m_pix},), got {u_arr.shape}.")
         u0 = jnp.asarray(u_arr - float(np.mean(u_arr)), dtype=jnp.float64)
+    elif w_init is not None:
+        u0 = initial_logits(p_bar_np, w_init=w_init)
     else:
-        u0 = initial_logits(np.mean(pix_np, axis=1), w_init=w_init)
-    w0_np = np.asarray(logits_to_weights(u0), dtype=np.float64)
+        u0 = u_ref
 
-    raw0 = w0_np @ pix_np
-    mean0 = float(np.mean(raw0))
-    f0_np = raw0 / (mean0 if abs(mean0) > 1e-30 else 1.0)
-    b_hat = _estimate_initial_scale(f0_np, step_mask_np, obj_name=obj_name, lag=lag)
+    # Anchor Charbonnier scale b_hat strictly to cold-start reference weights so the
+    # objective function stays invariant to w_init / u_init across Pass 2 and jackknife folds.
+    raw_ref = w_ref_np @ pix_np
+    mean_ref = float(np.mean(raw_ref))
+    f_ref_np = raw_ref / (mean_ref if abs(mean_ref) > 1e-30 else 1.0)
+    b_hat = _estimate_initial_scale(f_ref_np, step_mask_np, obj_name=obj_name, lag=lag)
     eps_eff = max(float(epsilon) * b_hat, float(np.finfo(np.float64).tiny))
 
     pix_j = jnp.asarray(pix_np, dtype=jnp.float64)
+    p_bar_j = jnp.asarray(p_bar_np, dtype=jnp.float64)
+    p_rms_j = jnp.asarray(p_rms_np, dtype=jnp.float64)
     t_j = jnp.asarray(t_np, dtype=jnp.float64)
     mask_j = jnp.asarray(step_mask_np, dtype=jnp.bool_)
     dt_j = jnp.asarray(dt_nom, dtype=jnp.float64)
@@ -648,7 +799,7 @@ def _solve_single_pass(
         )
 
     d_scale = (
-        jnp.asarray(_compute_diag_scale(w0_np, pix_np, step_mask_np, lag), dtype=jnp.float64)
+        jnp.asarray(_compute_diag_scale(w_ref_np, pix_np, step_mask_np, lag), dtype=jnp.float64)
         if precondition
         else jnp.ones(m_pix, dtype=jnp.float64)
     )
@@ -656,7 +807,14 @@ def _solve_single_pass(
     @jax.jit
     def _run_jit(u_start: jax.Array, scale: jax.Array):
         return _run_simplex_lbfgs_loop(
-            _eval_weights, u_start, scale, maxiter, rtol, atol
+            _eval_weights,
+            u_start,
+            scale,
+            maxiter,
+            rtol,
+            atol,
+            p_bar=p_bar_j,
+            p_rms=p_rms_j,
         )
 
     u_final, w_opt, v0, v_final, conv, n_steps = _run_jit(u0, d_scale)
