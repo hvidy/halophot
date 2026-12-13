@@ -32,8 +32,7 @@ from ._contract import (
 from ._precision import in_float64
 from .lightcurve import compute_coherent_flux_err
 from .masking import remove_stars as remove_stars
-from .optimise import _run_optax_lbfgs_loop
-from .simplex import logits_to_weights
+from .optimise import _run_simplex_lbfgs_loop
 
 """-----------------------------------------------------------------
 halo_tools.py
@@ -436,29 +435,42 @@ def _min_cadences_for_objective(objective: str, lag: int) -> int:
 
 @functools.lru_cache(maxsize=32)
 def _get_cached_minimiser(objective: str, lag: int):
-    """Build and cache a JIT-compiled ``optax.lbfgs`` runner for ``(objective, lag)``."""
-    obj_callable = objectives.mapping[objective]
+    """Build and cache a JIT-compiled trust-capped L-BFGS runner for ``(objective, lag)``."""
+    weight_callable = objectives.weight_mapping[objective]
 
     @jax.jit
     def _run(w0: jax.Array, pvec: jax.Array, max_steps: int):
         if objective == "owl":
 
-            def _val_fn(logits: jax.Array) -> jax.Array:
-                return obj_callable(logits, pvec)
+            def _eval_w(w: jax.Array) -> jax.Array:
+                return weight_callable(w, pvec)
 
         else:
 
-            def _val_fn(logits: jax.Array) -> jax.Array:
-                return obj_callable(logits, lag, pvec)
+            def _eval_w(w: jax.Array) -> jax.Array:
+                return weight_callable(w, lag, pvec)
 
-        return _run_optax_lbfgs_loop(_val_fn, logits_to_weights, w0, max_steps, 1e-7, 1e-12)
+        u_start = w0 - jnp.mean(w0)
+        p_bar = jnp.mean(pvec, axis=1)
+        p_rms = jnp.sqrt(jnp.mean(jnp.square(pvec), axis=1))
+        u_final, _, v0, best_v, conv, n_steps = _run_simplex_lbfgs_loop(
+            _eval_w,
+            u_start,
+            jnp.ones_like(u_start),
+            max_steps,
+            1e-7,
+            1e-12,
+            p_bar=p_bar,
+            p_rms=p_rms,
+        )
+        return u_final, v0, best_v, conv, n_steps
 
     return _run
 
 
 @in_float64
 def jax_func(pixelvector_jax, w_init, objective, maxiter, lag):
-    """Solve a halo photometry objective function using ``optax.lbfgs`` in float64."""
+    """Solve a halo photometry objective function using trust-capped L-BFGS in float64."""
     if objective not in objectives.mapping:
         valid = ", ".join(sorted(objectives.mapping))
         raise ValueError(f"Unknown objective {objective!r}; expected one of: {valid}")
