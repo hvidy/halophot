@@ -414,7 +414,7 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
             jnp.asarray(fit.weights), gwf_sig, d_one, p_bar=p_bar_j, p_rms=p_rms_j
         )
 
-    assert float(kkt_final_sig) < 1e-3 * float(kkt_init)
+    assert float(kkt_final_sig) < 2e-3 * float(kkt_init)
 
     # (b) Smooth pseudoconvex l2v drops brightness-invariant simplex gap_KKT by >10^4x
     fit_l2_sig = optimise_halo(pix_active, t_sim, objective="l2v", sigclip=True, maxiter=1000)

@@ -348,6 +348,7 @@ def _run_simplex_lbfgs_loop(
     du_max: float = 1.5,
     p_bar: jax.Array | None = None,
     p_rms: jax.Array | None = None,
+    u_ref: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run trust-capped two-loop L-BFGS with Armijo backtracking and simplex KKT stopping.
 
@@ -368,6 +369,14 @@ def _run_simplex_lbfgs_loop(
     v_raw, gw_raw = vg_w(w_raw)
     kkt_ref_raw = _simplex_ref_kkt0(w_raw, gw_raw, p_bar, p_rms)
     scale_raw = jnp.maximum(jnp.abs(v_raw), kkt_ref_raw)
+    if u_ref is not None:
+        w_cold = logits_to_weights(u_ref - jnp.mean(u_ref))
+        v_cold, gw_cold = vg_w(w_cold)
+        kkt_cold = _simplex_ref_kkt0(w_cold, gw_cold, p_bar, p_rms)
+        cold_scale = jnp.maximum(jnp.abs(v_cold), kkt_cold)
+        scale_raw = jnp.maximum(scale_raw, cold_scale)
+    else:
+        cold_scale = scale_raw
     tol_raw = jnp.maximum(rtol * scale_raw + atol * jnp.minimum(1.0, scale_raw), tiny_val)
     w_kkt_raw = _simplex_kkt_weights(w_raw, p_bar, p_rms, clamp_min_one=True)
     eff_viol_raw = w_kkt_raw * (jnp.dot(w_raw, gw_raw) - gw_raw)
@@ -429,7 +438,7 @@ def _run_simplex_lbfgs_loop(
     xi0 = jnp.zeros_like(u_base)
     g0, kkt0 = _simplex_logit_grad_and_kkt(w0, gw0, scale, p_bar=p_bar, p_rms=p_rms)
     kkt_ref0 = _simplex_ref_kkt0(w0, gw0, p_bar, p_rms)
-    kkt_scale0 = jnp.maximum(jnp.abs(v0), kkt_ref0)
+    kkt_scale0 = jnp.maximum(jnp.maximum(jnp.abs(v0), kkt_ref0), cold_scale)
     kkt_tol = jnp.maximum(
         rtol * kkt_scale0 + atol * jnp.minimum(1.0, kkt_scale0),
         tiny_val,
@@ -805,7 +814,7 @@ def _solve_single_pass(
     )
 
     @jax.jit
-    def _run_jit(u_start: jax.Array, scale: jax.Array):
+    def _run_jit(u_start: jax.Array, u_cold: jax.Array, scale: jax.Array):
         return _run_simplex_lbfgs_loop(
             _eval_weights,
             u_start,
@@ -815,9 +824,10 @@ def _solve_single_pass(
             atol,
             p_bar=p_bar_j,
             p_rms=p_rms_j,
+            u_ref=u_cold,
         )
 
-    u_final, w_opt, v0, v_final, conv, n_steps = _run_jit(u0, d_scale)
+    u_final, w_opt, v0, v_final, conv, n_steps = _run_jit(u0, u_ref, d_scale)
     u_opt = np.asarray(u_final - jnp.mean(u_final), dtype=np.float64)
     return (
         np.asarray(w_opt, dtype=np.float64),
