@@ -182,9 +182,15 @@ def _compute_bg_irls_weights(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Reconstruct Tukey M-estimator score-derivative ``rho''`` and secant ``psi`` weights."""
     valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
+    fe_bg_sq = np.square(fe_bg)
+    ulp_bg = np.where(
+        (bkg_bg_sq_clean > 0.0) & np.isfinite(fe_bg_sq) & (fe_bg_sq > 0.0),
+        0.5 * _F32_EPS * fe_bg_sq,
+        0.0,
+    )
     u_var_bg = np.maximum(
-        np.square(fe_bg) - bkg_bg_sq_clean,
-        np.maximum(se_bg_sq_clean, 1e-12),
+        fe_bg_sq - bkg_bg_sq_clean,
+        np.maximum(se_bg_sq_clean, np.maximum(ulp_bg, 1e-12)),
     )
     w_raw = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
     psi = np.ones_like(w_raw)

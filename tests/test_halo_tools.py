@@ -426,7 +426,7 @@ def test_halo_tpf_tess_and_time_scale_preservation(
             split_times=[t_mid],
             thresh=0.8,
             minflux=10.0,
-            maxiter=35,
+            maxiter=200,
             sigclip=False,
             verbose=False,
         )

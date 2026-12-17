@@ -1073,6 +1073,38 @@ _LAG1_GAUSS_MAD_SCALE = 0.95387255  # sqrt(2) * Phi^-1(3/4) for i.i.d. Gaussian 
 _MAX_SKY_EQ_2MIN_CADENCES = 900.0  # 900 * 2 min = 30 h cap against static sub-e-/s sky pedestals
 
 
+def _safe_col_nanmedian(arr: np.ndarray) -> np.ndarray:
+    """Column-wise ``nanmedian`` returning ``NaN`` on empty/all-``NaN`` columns without warnings."""
+    out = np.full(arr.shape[1], np.nan, dtype=np.float64)
+    if arr.shape[0] == 0:
+        return out
+    fin = np.any(np.isfinite(arr), axis=0)
+    if np.any(fin):
+        out[fin] = np.nanmedian(arr[:, fin], axis=0)
+    return out
+
+
+def _eval_sky_cols(
+    sub: np.ndarray,
+    diffs: np.ndarray,
+    n_fin: np.ndarray,
+    *,
+    scale_2min: float,
+    pedestal_factor: float,
+) -> np.ndarray:
+    """Classify zero-mean background-subtracted sky columns from ``sub`` and lag-1 ``diffs``."""
+    q50 = _safe_col_nanmedian(sub)
+    med_diff = _safe_col_nanmedian(diffs)
+    mad_diff = _safe_col_nanmedian(np.abs(diffs - med_diff))
+    sigma_white_2min = (mad_diff / _LAG1_GAUSS_MAD_SCALE) * scale_2min
+    mad_lvl = _safe_col_nanmedian(np.abs(sub - q50)) / 0.67448975
+    sigma_ref = np.where(sigma_white_2min > 0.0, sigma_white_2min, mad_lvl * scale_2min)
+    se_q50 = np.sqrt(np.pi / (2.0 * np.maximum(n_fin, 1))) * (sigma_ref / scale_2min)
+    sky_cut = np.maximum(3.5 * se_q50, pedestal_factor * sigma_ref)
+    no_sig = np.where(sigma_ref > 0.0, q50 < sky_cut, q50 <= 0.0)
+    return (n_fin > 0) & np.isfinite(q50) & no_sig
+
+
 def _zero_mean_sky_mask(
     flux_arr: np.ndarray,
     good_idx: np.ndarray,
@@ -1117,6 +1149,8 @@ def _zero_mean_sky_mask(
     scale_2min = math.sqrt(dt_eff / 120.0)
     pedestal_factor = 3.5 * math.sqrt(math.pi / (2.0 * _MAX_SKY_EQ_2MIN_CADENCES))
 
+    subsampled = good_idx.size > 2 * max_pairs
+    sparse_cap = min(128, good_idx.size)
     for p0 in range(0, cand_r.size, 512):
         p1 = min(p0 + 512, cand_r.size)
         rr, cc = cand_r[p0:p1], cand_c[p0:p1]
@@ -1124,18 +1158,72 @@ def _zero_mean_sky_mask(
         if flux_scale != 1.0:
             sub = sub * flux_scale
         n_fin = np.sum(np.isfinite(sub), axis=0)
-        q50 = np.nanmedian(sub, axis=0)
         pair_diffs = np.diff(sub, axis=0) if pos_a is None else (sub[pos_b] - sub[pos_a])
         diffs = pair_diffs[contig] if has_contig else pair_diffs
-        mad_diff = np.nanmedian(np.abs(diffs - np.nanmedian(diffs, axis=0)), axis=0)
-        sigma_white_2min = (mad_diff / _LAG1_GAUSS_MAD_SCALE) * scale_2min
-        mad_lvl = np.nanmedian(np.abs(sub - q50), axis=0) / 0.67448975
-        sigma_ref = np.where(sigma_white_2min > 0.0, sigma_white_2min, mad_lvl * scale_2min)
-        se_q50 = np.sqrt(np.pi / (2.0 * np.maximum(n_fin, 1))) * (sigma_ref / scale_2min)
-        sky_cut = np.maximum(3.5 * se_q50, pedestal_factor * sigma_ref)
-        no_sig = np.where(sigma_ref > 0.0, q50 < sky_cut, q50 <= 0.0)
-        out[rr, cc] = (n_fin > 0) & np.isfinite(q50) & no_sig
+        chunk_sky = _eval_sky_cols(
+            sub, diffs, n_fin, scale_2min=scale_2min, pedestal_factor=pedestal_factor
+        )
+        if subsampled and np.any(n_fin < sparse_cap):
+            sp_cols = np.flatnonzero(n_fin < sparse_cap)
+            for s0 in range(0, sp_cols.size, 32):
+                sc_b = sp_cols[s0 : s0 + 32]
+                full_b = np.asarray(flux_arr[good_idx][:, rr[sc_b], cc[sc_b]], dtype=np.float64)
+                if flux_scale != 1.0:
+                    full_b = full_b * flux_scale
+                for m_idx, col_j in enumerate(sc_b):
+                    f_pos = np.flatnonzero(np.isfinite(full_b[:, m_idx]))[: 2 * max_pairs]
+                    if f_pos.size == 0:
+                        chunk_sky[col_j] = False
+                        continue
+                    vals = full_b[f_pos, m_idx : m_idx + 1]
+                    raw_d = vals[1:] - vals[:-1]
+                    adj = (good_idx[f_pos[1:]] - good_idx[f_pos[:-1]]) == 1
+                    d_col = raw_d[adj] if np.any(adj) else raw_d
+                    chunk_sky[col_j] = bool(
+                        _eval_sky_cols(
+                            vals,
+                            d_col,
+                            np.array([f_pos.size]),
+                            scale_2min=scale_2min,
+                            pedestal_factor=pedestal_factor,
+                        )[0]
+                    )
+        out[rr, cc] = chunk_sky
     return out
+
+
+def _prune_disjoint_glitch_pixels(
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    cand_pix: np.ndarray,
+    *,
+    flux_scale: float,
+    min_thresh: float,
+) -> np.ndarray:
+    """Prune disjoint multi-glitch pixels without blaming clean wings for stamp-wide bad frames."""
+    cand_r, cand_c = np.where(cand_pix)
+    n_cand = cand_r.size
+    if n_cand <= 2:
+        return cand_pix
+    pix_low = np.zeros(n_cand, dtype=np.int64)
+    wide_cut = max(2, int(math.ceil(0.20 * n_cand)))
+    for start in range(0, good_idx.size, _MASK_CHUNK_CADENCES):
+        stop = min(start + _MASK_CHUNK_CADENCES, good_idx.size)
+        sub = np.asarray(flux_arr[good_idx[start:stop]][:, cand_r, cand_c], dtype=np.float64)
+        if flux_scale != 1.0:
+            sub = sub * flux_scale
+        low_sub = np.isfinite(sub) & (sub < min_thresh)
+        non_wide = np.sum(low_sub, axis=1) < wide_cut
+        if np.any(non_wide):
+            pix_low += np.sum(low_sub[non_wide], axis=0)
+    keep_vec = pix_low == 0
+    if int(np.sum(keep_vec)) < 2:
+        keep_idx = np.argsort(pix_low, kind="stable")[: max(2, int(np.sum(pix_low <= 1)))]
+        keep_vec = np.zeros(n_cand, dtype=bool)
+        keep_vec[keep_idx] = True
+    pruned = np.zeros_like(cand_pix)
+    pruned[cand_r[keep_vec], cand_c[keep_vec]] = True
+    return pruned
 
 
 def _scan_candidate_cadences(
@@ -1458,9 +1546,11 @@ def build_halo_masks(
     )
     n_all_fin = int(np.sum(all_cand_finite))
     if n_all_fin > 0 and int(np.sum(all_cand_finite & ~no_cand_glitch)) > 0.10 * n_all_fin:
-        glitch_free_pix = cand_pix & (low_counts == 0)
-        if np.any(glitch_free_pix):
-            cand_pix = glitch_free_pix
+        pruned_pix = _prune_disjoint_glitch_pixels(
+            flux_arr, good_idx, cand_pix, flux_scale=flux_scale, min_thresh=min_thresh
+        )
+        if np.any(pruned_pix) and not np.array_equal(pruned_pix, cand_pix):
+            cand_pix = pruned_pix
             cand_r, cand_c = np.where(cand_pix)
             all_cand_finite, no_cand_glitch = _scan_candidate_cadences(
                 flux_arr, good_idx, cand_r, cand_c, flux_scale=flux_scale, min_thresh=min_thresh

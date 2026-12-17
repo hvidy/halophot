@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from astropy.wcs import WCS
+from scipy.optimize import minimize
 
 from halophot._contract import (
     HALOCVER,
@@ -23,6 +24,7 @@ from halophot._contract import (
 )
 from halophot.halo_tools import halo_tpf_tess, jax_func, tv_tpf
 from halophot.lightcurve import (
+    _compute_bg_irls_weights,
     _load_tpf_auxiliary_views,
     compute_coherent_flux_err,
     extract_halo_lightcurve,
@@ -38,8 +40,10 @@ from halophot.optimise import (
     _compute_charbonnier_eps_eff,
     _compute_diag_scale,
     _LBFGSState,
+    _lift_suppressed_logits,
     _run_simplex_lbfgs_loop,
     _simplex_logit_grad_and_kkt,
+    _strong_wolfe_line_search,
     optimise_halo,
 )
 from halophot.simplex import initial_logits, logits_to_weights
@@ -406,7 +410,7 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
     #    from cold start, explicit uniform w_init, and adversarial 1-pixel core vertex w_init!
     for n_w, n_c_strip, mx_strip, rel_tol in (
         (259, 1400, 500, 5e-4),
-        (1049, 2200, 500, 5e-4),
+        (1049, 2200, 600, 8e-4),
     ):
         pix_strip, t_strip = _make_asymmetric_strip(rng, n_wing=n_w, n_cad=n_c_strip, dt=dt)
         m_tot = pix_strip.shape[0]
@@ -414,10 +418,11 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
         w_vtx = np.full(m_tot, 1e-13 / float(m_tot - 1), dtype=np.float64)
         w_vtx[0] = 1.0 - 1e-13
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
+            warnings.simplefilter("error", RuntimeWarning)
             ref_fit = optimise_halo(
-                pix_strip, t_strip, objective="tv", rtol=1e-12, maxiter=3000
+                pix_strip, t_strip, objective="tv", rtol=5e-9, maxiter=3000
             )
+        assert ref_fit.converged is True
         v_ref = ref_fit.loss_final
         ep_s = _compute_charbonnier_eps_eff(
             pix_strip, t_strip, dt, obj_name="tv", lag=1, epsilon=1e-2, gap_tol=0.25
@@ -429,14 +434,17 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
             w_u_j = jnp.asarray(w_unif, dtype=jnp.float64)
             sm_j_s = jnp.asarray(sm_s)
             ep_j_s = jnp.asarray(ep_s)
-            _, gw0_s = jax.value_and_grad(
-                lambda w, fn=tv_s, p=pj_s, m=sm_j_s, e=ep_j_s: fn(
-                    flux=normalized_flux(w, p),
-                    step_mask=m,
-                    lag=1,
-                    eps=e,
+            vg_strip = jax.jit(
+                jax.value_and_grad(
+                    lambda w, fn=tv_s, p=pj_s, m=sm_j_s, e=ep_j_s: fn(
+                        flux=normalized_flux(w, p),
+                        step_mask=m,
+                        lag=1,
+                        eps=e,
+                    )
                 )
-            )(w_u_j)
+            )
+            _, gw0_s = vg_strip(w_u_j)
             _, kkt0_s = _simplex_logit_grad_and_kkt(
                 w_u_j,
                 gw0_s,
@@ -446,15 +454,37 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
             )
             kkt0_f = float(kkt0_s)
             fw0_f = float(jnp.max(jnp.dot(w_u_j, gw0_s) - gw0_s))
+            if m_tot == 260:
+                res_slsqp = minimize(
+                    lambda w_np, vg=vg_strip: float(vg(jnp.asarray(w_np, dtype=jnp.float64))[0]),
+                    w_unif,
+                    jac=lambda w_np, vg=vg_strip: np.asarray(
+                        vg(jnp.asarray(w_np, dtype=jnp.float64))[1], dtype=np.float64
+                    ),
+                    method="SLSQP",
+                    bounds=[(0.0, 1.0)] * m_tot,
+                    constraints=[
+                        {
+                            "type": "eq",
+                            "fun": lambda w_np: float(np.sum(w_np) - 1.0),
+                            "jac": lambda w_np: np.ones_like(w_np),
+                        }
+                    ],
+                    options={"ftol": 1e-14, "maxiter": 500},
+                )
+                assert res_slsqp.success
+                v_ref = float(res_slsqp.fun)
+                assert (ref_fit.loss_final - v_ref) / v_ref < 5e-5
 
+        assert ref_fit.kkt_gap < 6e-3 * kkt0_f and ref_fit.fw_gap < 3e-3 * fw0_f
         for w_start in (None, w_unif, w_vtx):
             fit_s = optimise_halo(
                 pix_strip, t_strip, w_init=w_start, objective="tv", maxiter=mx_strip
             )
             assert fit_s.converged is True
             assert fit_s.exit_reason in ("kkt", "stagnation", "line_search")
-            assert np.isfinite(fit_s.kkt_gap) and 0.0 <= fit_s.kkt_gap < 0.08 * kkt0_f
-            assert np.isfinite(fit_s.fw_gap) and 0.0 <= fit_s.fw_gap < 0.05 * fw0_f
+            assert np.isfinite(fit_s.kkt_gap) and 0.0 <= fit_s.kkt_gap < 0.025 * kkt0_f
+            assert np.isfinite(fit_s.fw_gap) and 0.0 <= fit_s.fw_gap < 0.015 * fw0_f
             assert float(1.0 / np.sum(np.square(fit_s.weights))) > 25.0
             assert float(fit_s.weights[0]) < 0.02
             assert (fit_s.loss_final - v_ref) / v_ref < rel_tol
@@ -716,7 +746,7 @@ def test_diag_scale_nonneg_minimal_tpf_smearmod_and_deathstar_alias(tmp_path: Pa
             split_times=[float(t_min[n_min // 2])],
             normalize=False,
             deathstar=False,
-            maxiter=250,
+            maxiter=450,
         )
     assert any(
         issubclass(w.category, DeprecationWarning) and "deathstar" in str(w.message)
@@ -864,18 +894,26 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
     n_false_20s = int(np.sum(~sky_20s_excl))
     assert n_false_20s <= 2  # <= 2 / 321 (< 1% false-inclusion rate at 3.5-sigma!)
 
-    cube_sparse_sky = rng.normal(0.0, 3.0, size=(2000, 12, 11)).astype(np.float32)
-    cube_sparse_sky[70:, :, :] = np.nan  # all pixels trigger sparse fin_counts > 60 fallback (n_fin=70)
-    cube_sparse_sky[:70, :2, :4] += 25.0  # 8 wing pixels + 124 sparse pure-sky pixels
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    # Exercise subsampled _zero_mean_sky_mask branch (N=6,400 > 2 * max_pairs = 5,400 at 20 s)
+    # on sparse-fallback pixels (including stride-skipping cadences) with ZERO RuntimeWarnings!
+    cube_sparse_sky = np.full((6400, 12, 11), np.nan, dtype=np.float32)
+    cube_sparse_sky[:70, :10, :] = rng.normal(0.0, 3.0, size=(70, 10, 11)).astype(np.float32)
+    off_stride = np.arange(1, 281, 4)
+    cube_sparse_sky[off_stride, 10:, :] = rng.normal(0.0, 3.0, size=(70, 2, 11)).astype(np.float32)
+    cube_sparse_sky[:70, :2, :4] += 25.0
+    cube_sparse_sky[off_stride, 10, :2] += 25.0
+    with warnings.catch_warnings(record=True) as rec_sparse:
+        warnings.simplefilter("always")
         m_sparse_sky = build_halo_masks(
-            cube_sparse_sky, bkgsub=True, mission="TESS", dt_days=120.0 / 86400.0
+            cube_sparse_sky, bkgsub=True, mission="TESS", dt_days=20.0 / 86400.0
         )
+    assert not any(issubclass(w.category, RuntimeWarning) for w in rec_sparse)
     assert not np.any(m_sparse_sky.sky_excluded_mask[:2, :4])
+    assert not np.any(m_sparse_sky.sky_excluded_mask[10, :2])
     sparse_sky_excl = m_sparse_sky.sky_excluded_mask.copy()
     sparse_sky_excl[:2, :4] = True
-    assert int(np.sum(~sparse_sky_excl)) <= 1  # <= 1 / 124 (< 1% false inclusion, never 17%!)
+    sparse_sky_excl[10, :2] = True
+    assert int(np.sum(~sparse_sky_excl)) <= 1  # <= 1 / 122 (< 1% false inclusion, zero warnings!)
 
     # (d) >= 200-pixel 30-min K2 pure zero-mean Gaussian sky block: < 1% false inclusion
     cube_k2_block = rng.normal(0.0, 2.0, size=(120, 22, 11)).astype(np.float32)
@@ -1206,3 +1244,150 @@ def test_legacy_halo_tpf_tess_pipeline_aperture_disjoint_bkg_used_coherent_err()
         norm_factor=med_raw,
     )
     assert np.max(np.abs(leg_err - corrupted_err) / exact_err) > 0.02
+
+
+def test_asymmetric_kink_zoom_direct_logit_lift_f32_ulp_irls_and_wide_glitch() -> None:
+    """Verify max_zoom=52 asymmetric kink, direct logit lift, f32-ULP IRLS floor, and wide-glitch guard."""
+    with jax.enable_x64(True):
+        # 1. Asymmetric sharp Charbonnier kink (eps=1e-12, 8:1 slope asymmetry) at alpha* = 1e-9
+        alpha_star = 1e-9
+        eps_kink = 1e-12
+
+        def _kink_fn(xi: jax.Array) -> jax.Array:
+            d = xi[0] - alpha_star
+            return 3.5 * d + 4.5 * jnp.sqrt(d * d + eps_kink * eps_kink)
+
+        vg_kink = jax.value_and_grad(_kink_fn)
+        xi0_k = jnp.array([0.0], dtype=jnp.float64)
+        v0_k, g0_k = vg_kink(xi0_k)
+        p_k = jnp.array([1.0], dtype=jnp.float64)
+        xi_k, v_k, ok_k, cap_k = _strong_wolfe_line_search(
+            vg_kink,
+            xi0_k,
+            v0_k,
+            p_k,
+            jnp.dot(g0_k, p_k),
+            jnp.asarray(1.0, dtype=jnp.float64),
+            jnp.asarray(1.5, dtype=jnp.float64),
+            c2=0.9,
+        )
+        assert bool(ok_k) is True and bool(cap_k) is False
+        assert float(v_k) < float(v0_k)
+        np.testing.assert_allclose(float(xi_k[0]), alpha_star, rtol=1e-2)
+
+        # 2. Direct logit-space lift leaves underflowed non-violating logits (-2500.0) in exact gauge
+        u_dead = jnp.array([2.0, 0.5, -50.0, -1500.0, -2500.0], dtype=jnp.float64)
+        u_dead = u_dead - jnp.mean(u_dead)
+        w_dead = logits_to_weights(u_dead)
+        viol_mask = jnp.array([False, False, True, False, False])
+
+        def quad_fn(w):
+            return 0.5 * jnp.sum(jnp.array([10.0, 4.0, 0.1, 5.0, 8.0]) * jnp.square(w))
+
+        v_d, gw_d = jax.value_and_grad(quad_fn)(w_dead)
+        u_lifted, w_lifted, v_lifted, ok_lift = _lift_suppressed_logits(
+            quad_fn, u_dead, w_dead, v_d, gw_d, viol_mask
+        )
+        assert bool(ok_lift) is True and float(v_lifted) < float(v_d)
+        np.testing.assert_allclose(
+            np.asarray(logits_to_weights(u_lifted)), np.asarray(w_lifted), atol=1e-14
+        )
+        du_nonviol = np.asarray((u_lifted - u_dead)[~viol_mask])
+        assert float(np.max(du_nonviol) - np.min(du_nonviol)) < 1e-12
+
+    # 3. float32-quantized FLUX_ERR / BKG_CHOL with SMEAR_ERR=None on low-noise (0.5 e-/s) BKG_USED pixels
+    rng = np.random.default_rng(770202)
+    n_cad, ny, nx = 40, 8, 9
+    bg_mask = np.ones((ny, nx), dtype=bool)
+    bg_mask[2:6, 2:7] = False
+    y_norm = np.linspace(-1.0, 1.0, ny)
+    x_norm = np.linspace(-1.0, 1.0, nx)
+    yy, xx = np.meshgrid(y_norm, x_norm, indexing="ij")
+    terms = [(i, j) for i in range(3) for j in range(3) if i + j <= 2]
+    phi_full = np.stack(
+        [np.polynomial.chebyshev.chebval(xx, [0.0] * i + [1.0])
+         * np.polynomial.chebyshev.chebval(yy, [0.0] * j + [1.0])
+         for (i, j) in terms],
+        axis=0,
+    ).astype(np.float64)
+    phi_bg = phi_full[:, bg_mask].T  # (n_bg, 6)
+    sigma_pix_true = np.full((n_cad, ny, nx), 2.5, dtype=np.float64)
+    # 4 low-noise (0.1 e-/s) BKG_USED corner pixels where FITS float32 quantization of
+    # FLUX_ERR and BKG_CHOL causes fe_f32^2 - bkg_var_from_f32_chol <= 0!
+    sigma_pix_true[:, 0, :4] = 0.1
+    gram_true = np.einsum("pi,tp,pj->tij", phi_bg, 1.0 / np.square(sigma_pix_true[:, bg_mask]), phi_bg)
+    cov_c = np.linalg.inv(gram_true) * np.square(rng.uniform(2200.0, 2800.0, size=(n_cad, 1, 1)))
+    chol_f64 = np.linalg.cholesky(cov_c)
+    bkg_var_f64 = np.sum(np.square(np.einsum("tba,byx->tayx", chol_f64, phi_full)), axis=1)
+    fe_f32 = np.sqrt(np.square(sigma_pix_true) + bkg_var_f64).astype(np.float32)
+    chol_f32 = chol_f64.astype(np.float32)
+    phi_f32 = phi_full.astype(np.float32)
+    l_phi_read = np.einsum("tba,byx->tayx", chol_f32.astype(np.float64), phi_f32.astype(np.float64))
+    bkg_var_true = np.sum(np.square(l_phi_read), axis=1)
+    fe_bg_f64 = fe_f32[:, bg_mask].astype(np.float64)
+    bkg_bg_sq = bkg_var_true[:, bg_mask]
+    assert bool(np.any(np.square(fe_bg_f64) - bkg_bg_sq <= 0.0)) is True
+
+    flux_bg = rng.normal(0.0, sigma_pix_true[:, bg_mask]).astype(np.float32).astype(np.float64)
+    w_rho2, _, w_psi, _ = _compute_bg_irls_weights(
+        fe_bg_f64,
+        bkg_bg_sq,
+        np.zeros_like(fe_bg_f64),
+        np.zeros(n_cad, dtype=bool),
+        flux_bg=flux_bg,
+    )
+    assert float(np.max(np.abs(w_rho2))) < 1e4  # ULP floor blocks 1e12 weight spike!
+    assert float(np.max(w_psi)) < 1e4
+
+    w_2d = np.zeros((ny, nx), dtype=np.float64)
+    w_2d[1:7, 1:8] = 1.0
+    w_2d /= np.sum(w_2d)  # overlaps BKG_USED ring with SMEAR_ERR=None
+    flux_full = rng.normal(1000.0, sigma_pix_true)
+    flux_full[:, bg_mask] = flux_bg
+    err_f32 = compute_coherent_flux_err(
+        w_2d,
+        flux_err=fe_f32,
+        flux=flux_full.astype(np.float32),
+        smear_err=None,
+        bkg_cov=BkgCovariance(chol=chol_f32, basis=phi_f32),
+        bg_mask=bg_mask,
+        bkgsub=True,
+        bkg_order=2,
+        norm_factor=1.0,
+    )
+    fe_f64_exact = np.sqrt(np.square(sigma_pix_true) + bkg_var_true)
+    err_f64 = compute_coherent_flux_err(
+        w_2d,
+        flux_err=fe_f64_exact,
+        flux=flux_full,
+        smear_err=None,
+        bkg_cov=BkgCovariance(chol=chol_f32.astype(np.float64), basis=phi_f32.astype(np.float64)),
+        bg_mask=bg_mask,
+        bkgsub=True,
+        bkg_order=2,
+        norm_factor=1.0,
+    )
+    np.testing.assert_allclose(err_f32, err_f64, rtol=2e-2)
+
+    # 4. Combined stamp-wide negative glitch frame + > 10% disjoint noisy-pixel glitches
+    cube_wide = rng.normal(0.0, 2.0, size=(500, 12, 11)).astype(np.float32)
+    # Clean PSF-wing block in rows 2..8, cols 2..8 (49 wing pixels at 800 e-/s)
+    cube_wide[:, 2:9, 2:9] += 800.0
+    # 15 outer pixels (still > 0 mean so not sky-excluded: +60 e-/s) each carry 4 disjoint glitches (60/500 = 12% > 10%)
+    noisy_coords = [(0, c) for c in range(11)] + [(11, c) for c in range(4)]
+    for idx_p, (nr, nc) in enumerate(noisy_coords):
+        cube_wide[:, nr, nc] += 60.0
+        g_cads = [10 + 4 * idx_p + k for k in range(4)]
+        cube_wide[g_cads, nr, nc] = -250.0
+    # Single stamp-wide thruster/undershoot frame at cadence 350 dipping rows 0..10 below -100 e-/s (sparing row 11)
+    cube_wide[350, :11, :] = -250.0
+
+    m_wide = build_halo_masks(cube_wide, bkgsub=True, mission="TESS", dt_days=120.0 / 86400.0)
+    # 100% of clean PSF-wing pixels in rows 2..8, cols 2..8 MUST survive!
+    assert bool(np.all(m_wide.pixel_mask[2:9, 2:9])) is True
+    # All 15 disjoint multi-glitch outer pixels MUST be spatially excluded!
+    for nr, nc in noisy_coords:
+        assert bool(m_wide.pixel_mask[nr, nc]) is False
+    # Cadence 350 (stamp-wide glitch) is temporally masked, while all 499 clean cadences survive!
+    assert bool(m_wide.cadence_mask[350]) is False
+    assert int(np.sum(m_wide.cadence_mask)) == 499

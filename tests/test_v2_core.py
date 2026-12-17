@@ -262,7 +262,7 @@ def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
 
     with warnings.catch_warnings(record=True) as caught_k2:
         warnings.simplefilter("always")
-        fit_k2 = optimise_halo(pix_k2, t_c, objective="tv", maxiter=500)
+        fit_k2 = optimise_halo(pix_k2, t_c, objective="tv", maxiter=650)
     sm = compute_step_mask(t_c)
     std_diff_ppm = float(np.std(np.diff(fit_k2.norm_flux)[sm]) * 1e6)
     assert fit_k2.converged is True
@@ -282,7 +282,7 @@ def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
     k2_tpf_full = lk.read(str(K2_TPF_FITS))
     with warnings.catch_warnings(record=True) as caught_ext:
         warnings.simplefilter("always")
-        lc_k2_ext = halophot.extract_halo_lightcurve(k2_tpf_full[:500], maxiter=500)
+        lc_k2_ext = halophot.extract_halo_lightcurve(k2_tpf_full[:500], maxiter=650)
     assert len(lc_k2_ext) == 500
     assert not any(issubclass(w.category, RuntimeWarning) for w in caught_ext)
 

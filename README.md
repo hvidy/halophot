@@ -110,12 +110,15 @@ import halophot
 
 
 def my_obj(flux, *, step_mask):
-    diffs = jnp.where(step_mask, flux[1:] - flux[:-1], 0.0)
-    return jnp.sum(jnp.sqrt(diffs**2 + 1e-10)) / jnp.maximum(jnp.sum(step_mask), 1)
+    diffs = flux[1:] - flux[:-1]
+    step_loss = jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)
+    return jnp.sum(step_loss) / jnp.maximum(jnp.sum(step_mask), 1)
 
 
 lc = halophot.extract_halo_lightcurve(tpf, objective=my_obj, remove_contaminants=True, sigclip=True)
 ```
+
+Structured configuration dataclasses expose masking and solver controls directly: `halophot.MaskConfig(exclude_zero_mean_sky=True, ...)` (set `exclude_zero_mean_sky=False` to retain sky-dominated pixels on faint *K2* stamps) and `halophot.OptimConfig(du_max=1.5, memory_size=20, max_lifts=6, ...)` (logit step trust cap, L-BFGS secant history depth, and monotone Frank–Wolfe coordinate-lifting budget). Direct `halophot.optimise_halo(...)` calls return a `HaloFitResult` including `kkt_gap`, `fw_gap`, and `exit_reason` (`"kkt"`, `"stagnation"`, `"line_search"`, `"maxiter"`, or `"failed"`).
 
 ### Key features
 
