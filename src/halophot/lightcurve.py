@@ -172,9 +172,43 @@ def _finite_smear_cols(se_arr: np.ndarray) -> np.ndarray:
     return np.any(np.isfinite(se_arr), axis=0)
 
 
+def _compute_bg_irls_weights(
+    fe_bg: np.ndarray,
+    bkg_bg_sq_clean: np.ndarray,
+    se_bg_sq_clean: np.ndarray,
+    nan_chol: np.ndarray,
+    *,
+    flux_bg: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct per-cadence Tukey-biweight IRLS background weights ``(w_bg, psi)``."""
+    valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
+    u_var_bg = np.maximum(
+        np.square(fe_bg) - bkg_bg_sq_clean,
+        np.maximum(se_bg_sq_clean, 1e-12),
+    )
+    w_raw = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
+    psi = np.ones_like(w_raw)
+    if flux_bg is not None:
+        fin_f = valid_bg & np.isfinite(flux_bg)
+        z_abs = np.where(fin_f, np.abs(flux_bg) / np.sqrt(u_var_bg), np.nan)
+        has_z = np.any(np.isfinite(z_abs), axis=1)
+        tau = np.ones((fe_bg.shape[0], 1), dtype=np.float64)
+        if np.any(has_z):
+            q25 = np.nanpercentile(z_abs[has_z], 25.0, axis=1)
+            tau[has_z, 0] = np.clip(3.138 * q25, 1.0, 3.0)
+        u_tukey = np.where(fin_f, z_abs / (4.685 * tau), 0.0)
+        psi = np.where(
+            fin_f,
+            np.square(np.maximum(0.0, 1.0 - np.square(u_tukey))),
+            np.where(~np.isfinite(flux_bg), 0.0, 1.0),
+        )
+    return w_raw * psi, psi
+
+
 def _compute_bkg_overlap_crosscov(
     *,
     fe_view: np.ndarray,
+    flux_view: np.ndarray | None,
     se_arr: np.ndarray | None,
     sv_arr: np.ndarray | None,
     chol_arr: np.ndarray,
@@ -185,9 +219,12 @@ def _compute_bkg_overlap_crosscov(
     w_star: np.ndarray,
     phi_halo: np.ndarray,
     phi_w: np.ndarray,
+    pix_var: np.ndarray,
+    bkg_coh: np.ndarray,
+    flux_scale: float,
     flux_err_scale: float,
 ) -> np.ndarray:
-    """Return ``2 * sum_{i in Omega_halo cap Omega_bg} w_i sigma_pix^2 w_bg (phi_i^T G_t^{-1} phi_w)``."""
+    """Return Cauchy-Schwarz-bounded ``2 * sum_{i in Omega_halo cap Omega_bg} w_i sigma_pix^2 w_bg (phi_i^T G_t^{-1} phi_w)``."""
     n_cad = chol_arr.shape[0]
     ny, nx = bg_bool.shape
     bg_rows, bg_cols = np.where(bg_bool)
@@ -207,9 +244,9 @@ def _compute_bkg_overlap_crosscov(
     ols_max = float(ols_ev[-1]) if ols_ev.size > 0 else 0.0
     if ols_max > 0.0 and int(np.sum(ols_ev > 1e-12 * ols_max)) == n_basis:
         u_ols = ols_vec @ ((ols_vec.T @ phi_w) / ols_ev)
-        ols_cross = float((u_ols @ phi_ov) @ w_ov)
+        ols_proj_ov: np.ndarray | None = u_ols @ phi_ov
     else:
-        ols_cross = 0.0
+        ols_proj_ov = None
 
     cross_two = np.zeros(n_cad, dtype=np.float64)
     for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
@@ -219,6 +256,11 @@ def _compute_bkg_overlap_crosscov(
         fe_bg = np.asarray(fe_view[start:stop, bg_rows, bg_cols], dtype=np.float64)
         if flux_err_scale != 1.0:
             fe_bg = fe_bg * flux_err_scale
+        flux_bg = (
+            np.asarray(flux_view[start:stop, bg_rows, bg_cols], dtype=np.float64) * flux_scale
+            if flux_view is not None
+            else None
+        )
         se_bg_sq = (
             np.square(se_arr[start:stop][:, bg_cols])
             if se_arr is not None
@@ -228,12 +270,9 @@ def _compute_bkg_overlap_crosscov(
         lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
         bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
         bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-        valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
-        u_var_bg = np.maximum(
-            np.square(fe_bg) - bkg_bg_sq_clean,
-            np.maximum(se_bg_sq_clean, 1e-12),
+        w_bg, psi_bg = _compute_bg_irls_weights(
+            fe_bg, bkg_bg_sq_clean, se_bg_sq_clean, nan_chol, flux_bg=flux_bg
         )
-        w_bg = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
 
         gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
         evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
@@ -274,10 +313,23 @@ def _compute_bkg_overlap_crosscov(
             w_ov[None, :] * sigma_pix_ov_sq * w_bg[:, ov_b] * proj_ov,
             axis=1,
         )
+        if ols_proj_ov is not None:
+            ols_cross = np.sum(
+                w_ov[None, :] * sigma_pix_ov_sq * psi_bg[:, ov_b] * ols_proj_ov[None, :],
+                axis=1,
+            )
+        else:
+            ols_cross = np.zeros(stop - start, dtype=np.float64)
         cross_chunk = np.where(full_rank, wls_cross, ols_cross)
         cross_chunk[nan_chol] = 0.0
         cross_two[start:stop] = 2.0 * cross_chunk
-    return cross_two
+
+    cs_bound = 2.0 * np.sqrt(np.maximum(pix_var, 0.0) * np.maximum(bkg_coh, 0.0))
+    return np.where(
+        np.isfinite(cs_bound),
+        np.clip(cross_two, 0.0, cs_bound),
+        np.maximum(cross_two, 0.0),
+    )
 
 
 @in_float64
@@ -285,6 +337,7 @@ def compute_coherent_flux_err(
     weightmap_2d: np.ndarray,
     *,
     flux_err: np.ndarray | None,
+    flux: np.ndarray | None = None,
     smear_err: np.ndarray | None = None,
     bkg_cov: BkgCovariance | None = None,
     flux_bkg_err: np.ndarray | None = None,
@@ -293,6 +346,7 @@ def compute_coherent_flux_err(
     bkgsub: bool = True,
     bkg_order: int | None = None,
     norm_factor: float = 1.0,
+    flux_scale: float = 1.0,
     flux_err_scale: float = 1.0,
     flux_bkg_err_scale: float = 1.0,
 ) -> np.ndarray:
@@ -336,6 +390,13 @@ def compute_coherent_flux_err(
         if fe_view.shape != (n_cad, ny, nx):
             raise ValueError(f"flux_err shape {fe_view.shape} does not match {(n_cad, ny, nx)}.")
 
+    fl_view: np.ndarray | None = None
+    if flux is not None and bkgsub:
+        fl_cand = np.asarray(flux)
+        if fl_cand.shape != (n_cad, ny, nx):
+            raise ValueError(f"flux shape {fl_cand.shape} does not match {(n_cad, ny, nx)}.")
+        fl_view = fl_cand
+
     se_arr: np.ndarray | None = None
     if smear_err is not None:
         se_arr = np.asarray(smear_err, dtype=np.float64)
@@ -377,6 +438,7 @@ def compute_coherent_flux_err(
 
     w_sq = np.square(w_star)
     var_total = np.zeros(n_cad, dtype=np.float64)
+    pix_var_total = np.zeros(n_cad, dtype=np.float64)
 
     # 1. Uncorrelated pixel-noise term in bounded chunks.
     if fe_view is not None:
@@ -431,6 +493,7 @@ def compute_coherent_flux_err(
                 bad_cad |= np.any(~np.isfinite(bkg_pix_sq), axis=1)
             pix_term = sigma_pix_sq @ w_sq
             pix_term[bad_cad] = np.nan
+            pix_var_total[start:stop] = pix_term
             var_total[start:stop] += pix_term
 
     # 2. Column-coherent smear term.
@@ -479,15 +542,18 @@ def compute_coherent_flux_err(
                     fe_bg = np.asarray(fe_view[start:stop, bg_rows, bg_cols], dtype=np.float64)
                     if flux_err_scale != 1.0:
                         fe_bg = fe_bg * flux_err_scale
+                    flux_bg = (
+                        np.asarray(fl_view[start:stop, bg_rows, bg_cols], dtype=np.float64)
+                        * flux_scale
+                        if fl_view is not None
+                        else None
+                    )
                     lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
                     bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
                     bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-                    valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
-                    u_var_bg = np.maximum(
-                        np.square(fe_bg) - bkg_bg_sq_clean,
-                        np.maximum(se_bg_sq_clean, 1e-12),
+                    w_bg, _ = _compute_bg_irls_weights(
+                        fe_bg, bkg_bg_sq_clean, se_bg_sq_clean, nan_chol, flux_bg=flux_bg
                     )
-                    w_bg = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
 
                     gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
                     evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
@@ -539,6 +605,7 @@ def compute_coherent_flux_err(
             assert fe_view is not None and basis_arr is not None and bg_bool is not None
             var_total -= _compute_bkg_overlap_crosscov(
                 fe_view=fe_view,
+                flux_view=fl_view,
                 se_arr=se_arr,
                 sv_arr=sv_arr,
                 chol_arr=chol_arr,
@@ -549,6 +616,9 @@ def compute_coherent_flux_err(
                 w_star=w_star,
                 phi_halo=phi_halo,
                 phi_w=phi_w,
+                pix_var=pix_var_total,
+                bkg_coh=bkg_coh,
+                flux_scale=flux_scale,
                 flux_err_scale=flux_err_scale,
             )
     elif bkgsub and fbe_view is not None:
@@ -662,7 +732,9 @@ def _compute_detector_shot_var(
     mean_b = np.where(cnt_b > 0, sum_b / np.maximum(cnt_b, 1), 0.0)
     mean_col_unsub = col_sum_unsub / max(float(col_cnt), 1.0)
 
-    mission_upper = str(getattr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
+    mission_upper = (
+        str(_safe_tpf_attr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
+    )
     if mission_upper == "TESS":
         rt_raw = _header_get_first(tpf_obj, ("READTIME",)) if tpf_obj is not None else None
         it_raw = _header_get_first(tpf_obj, ("INT_TIME",)) if tpf_obj is not None else None
@@ -979,7 +1051,11 @@ def _compute_segment_ref_fluxes(
         lvl = float(mask_cfg.auto_sat_level)
         sat_cut = lvl if lvl > 0.0 else np.inf
     elif mask_cfg.thresh < 0.0:
-        m_up = str(getattr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
+        m_up = (
+            str(_safe_tpf_attr(tpf_obj, "mission", "") or "").upper()
+            if tpf_obj is not None
+            else ""
+        )
         sat_cut = KEPLER_SAT_RATE_E_PER_S if m_up in ("KEPLER", "K2") else TESS_SAT_RATE_E_PER_S
     else:
         max_val = -np.inf
@@ -1106,12 +1182,14 @@ def _extract_split_lightcurve(
         fb_scale = 1.0
         fb_attr_split = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
         if tpf_obj is not None and fb_attr_split is not None:
-            fb_view = _raw_view(fb_attr_split)
+            fb_cand_split = _raw_view(fb_attr_split)
             fb_unit = _resolve_tpf_column_unit(
                 tpf_obj, "FLUX_BKG", getattr(fb_attr_split, "unit", flux_unit_raw)
             )
             if convert_counts and _is_integrated_count_unit(fb_unit):
                 fb_scale = 1.0 / exp_sec
+            if np.any(np.isfinite(fb_cand_split) & (fb_cand_split != 0.0)):
+                fb_view = fb_cand_split
         seg_refs = _compute_segment_ref_fluxes(
             tpf_obj,
             flux_view,
@@ -1186,12 +1264,14 @@ def _load_tpf_auxiliary_views(
     flux_bkg_scale = 1.0
     fb_attr = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
     if tpf_obj is not None and fb_attr is not None:
-        flux_bkg_view = _raw_view(fb_attr)
+        fb_cand = _raw_view(fb_attr)
         fb_unit = _resolve_tpf_column_unit(
             tpf_obj, "FLUX_BKG", getattr(fb_attr, "unit", flux_unit_raw)
         )
         if convert_counts and _is_integrated_count_unit(fb_unit):
             flux_bkg_scale = 1.0 / exp_sec
+        if np.any(np.isfinite(fb_cand) & (fb_cand != 0.0)):
+            flux_bkg_view = fb_cand
 
     flux_bkg_err_view: np.ndarray | None = None
     flux_bkg_err_scale = 1.0
@@ -1531,6 +1611,7 @@ def extract_halo_lightcurve(
         lc_flux_err = compute_coherent_flux_err(
             weightmap_2d,
             flux_err=aux["flux_err_view"],
+            flux=flux_view,
             smear_err=aux["smear_err_2d"],
             bkg_cov=aux["bkg_cov"],
             flux_bkg_err=aux["flux_bkg_err_view"],
@@ -1539,6 +1620,7 @@ def extract_halo_lightcurve(
             bkgsub=aux["bkgsub"],
             bkg_order=aux["bkg_order"],
             norm_factor=norm_scale,
+            flux_scale=flux_scale,
             flux_err_scale=aux["flux_err_scale"],
             flux_bkg_err_scale=aux["flux_bkg_err_scale"],
         )
@@ -1551,8 +1633,8 @@ def extract_halo_lightcurve(
         rows_h,
         cols_h,
         fit.weights,
-        col_offset=float(getattr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
-        row_offset=float(getattr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
+        col_offset=float(_safe_tpf_attr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
+        row_offset=float(_safe_tpf_attr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
         flux_scale=flux_scale,
     )
 

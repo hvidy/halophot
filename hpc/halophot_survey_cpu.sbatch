@@ -11,7 +11,8 @@
 #SBATCH --error=/aphid/scratch-3month/%u/logs/%x-%A_%a.err
 #
 # Swinburne Ngarrgu Tindebeek (tooarrana) EPYC Milan CPU array template for halophot v2.0.2.
-# For 20-second TESS sectors, override at submission with: --cpus-per-task=8 --mem=24G.
+# Default 48G covers PIPELINE_MODE=full_e2e 2-min TESS sectors; for halophot_only override with --mem=8G.
+# For 20-second TESS sectors, override at submission with: --cpus-per-task=8 --mem=64G --time=02:00:00.
 # For manifests > 100 lines, override --array=0-$(( $(wc -l < "$MANIFEST") - 1 ))%25 at submission.
 # Set PIPELINE_MODE=full_e2e ONLY after running Stage-1 `mundey prefetch` so concurrent array tasks
 # share prebuilt sector -blf.fits caches in $CACHE_DIR instead of rebuilding them redundantly;
