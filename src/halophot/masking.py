@@ -1094,13 +1094,18 @@ def _zero_mean_sky_mask(
     if good_idx.size < 20 or not np.any(cand_pix):
         return out
     cand_r, cand_c = np.where(cand_pix)
-    if good_idx.size <= 2048:
+    dt_eff = float(exp_sec) if (np.isfinite(exp_sec) and exp_sec > 0.0) else 120.0
+    max_pairs = max(
+        1024,
+        int(math.ceil(0.5 * _MAX_SKY_EQ_2MIN_CADENCES * 120.0 / dt_eff)),
+    )
+    if good_idx.size <= 2 * max_pairs:
         sel_idx = good_idx
         pos_a: np.ndarray | None = None
         pos_b: np.ndarray | None = None
         contig = np.diff(good_idx) == 1
     else:
-        base_pos = np.linspace(0, good_idx.size - 2, 1024, dtype=int)
+        base_pos = np.linspace(0, good_idx.size - 2, max_pairs, dtype=int)
         idx_a = good_idx[base_pos]
         idx_b = good_idx[base_pos + 1]
         sel_idx, inv_idx = np.unique(np.concatenate([idx_a, idx_b]), return_inverse=True)
@@ -1109,10 +1114,8 @@ def _zero_mean_sky_mask(
         contig = (idx_b - idx_a) == 1
     has_contig = bool(np.any(contig))
 
-    dt_eff = float(exp_sec) if (np.isfinite(exp_sec) and exp_sec > 0.0) else 120.0
     scale_2min = math.sqrt(dt_eff / 120.0)
-    n_eq_2min = min(float(good_idx.size) * (dt_eff / 120.0), _MAX_SKY_EQ_2MIN_CADENCES)
-    se_factor = 3.5 * math.sqrt(math.pi / (2.0 * max(n_eq_2min, 1.0)))
+    pedestal_factor = 3.5 * math.sqrt(math.pi / (2.0 * _MAX_SKY_EQ_2MIN_CADENCES))
 
     for p0 in range(0, cand_r.size, 512):
         p1 = min(p0 + 512, cand_r.size)
@@ -1120,6 +1123,7 @@ def _zero_mean_sky_mask(
         sub = np.asarray(flux_arr[sel_idx][:, rr, cc], dtype=np.float64)
         if flux_scale != 1.0:
             sub = sub * flux_scale
+        n_fin = np.sum(np.isfinite(sub), axis=0)
         q50 = np.nanmedian(sub, axis=0)
         pair_diffs = np.diff(sub, axis=0) if pos_a is None else (sub[pos_b] - sub[pos_a])
         diffs = pair_diffs[contig] if has_contig else pair_diffs
@@ -1127,8 +1131,10 @@ def _zero_mean_sky_mask(
         sigma_white_2min = (mad_diff / _LAG1_GAUSS_MAD_SCALE) * scale_2min
         mad_lvl = np.nanmedian(np.abs(sub - q50), axis=0) / 0.67448975
         sigma_ref = np.where(sigma_white_2min > 0.0, sigma_white_2min, mad_lvl * scale_2min)
-        no_sig = np.where(sigma_ref > 0.0, q50 < se_factor * sigma_ref, q50 <= 0.0)
-        out[rr, cc] = np.isfinite(q50) & no_sig
+        se_q50 = np.sqrt(np.pi / (2.0 * np.maximum(n_fin, 1))) * (sigma_ref / scale_2min)
+        sky_cut = np.maximum(3.5 * se_q50, pedestal_factor * sigma_ref)
+        no_sig = np.where(sigma_ref > 0.0, q50 < sky_cut, q50 <= 0.0)
+        out[rr, cc] = (n_fin > 0) & np.isfinite(q50) & no_sig
     return out
 
 

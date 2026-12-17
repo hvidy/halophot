@@ -21,7 +21,7 @@ from halophot._contract import (
     pack_bkg_chol,
     write_lightcurve_fits,
 )
-from halophot.halo_tools import jax_func, tv_tpf
+from halophot.halo_tools import halo_tpf_tess, jax_func, tv_tpf
 from halophot.lightcurve import (
     _load_tpf_auxiliary_views,
     compute_coherent_flux_err,
@@ -608,26 +608,35 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
         _, kkt_neg = _simplex_logit_grad_and_kkt(w_curr, gw, sc_j, p_bar=pb_neg, p_rms=p_rms_j)
         np.testing.assert_allclose(float(kkt_pos), float(kkt_neg), rtol=1e-10)
 
-    # Confirm _LBFGSState NamedTuple fields and < 45-line helper body decomposition
+    # Confirm _LBFGSState NamedTuple fields, < 45-line helper bodies, and <= 100-char formatting
     assert "xi" in _LBFGSState._fields and "n_lifts" in _LBFGSState._fields
-    tree = ast.parse((REPO_ROOT / "src" / "halophot" / "optimise.py").read_text(encoding="utf-8"))
+    opt_src = (REPO_ROOT / "src" / "halophot" / "optimise.py").read_text(encoding="utf-8")
+    for lineno, line_txt in enumerate(opt_src.splitlines(), start=1):
+        assert len(line_txt) <= 100, f"optimise.py:{lineno} exceeds 100 chars ({len(line_txt)})"
+    tree = ast.parse(opt_src)
+    checked_helpers: set[str] = set()
+    expected_helpers = {
+        "_lbfgs_two_loop_direction",
+        "_suppressed_kkt_violations",
+        "_lift_suppressed_logits",
+        "_strong_wolfe_zoom",
+        "_strong_wolfe_line_search",
+        "_propose_search_step",
+        "_line_search_with_sd_fallback",
+        "_maybe_lift_stalled_coords",
+        "_accept_candidate_step",
+        "_update_secant_ring_buffer",
+        "_evaluate_simplex_convergence",
+        "_anchor_cold_kkt_scale",
+        "_init_simplex_lbfgs_state",
+        "_body",
+    }
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in {
-            "_suppressed_kkt_violations",
-            "_lift_suppressed_logits",
-            "_armijo_backtrack",
-            "_propose_search_step",
-            "_backtrack_with_sd_fallback",
-            "_maybe_lift_stalled_coords",
-            "_accept_candidate_step",
-            "_update_secant_ring_buffer",
-            "_evaluate_simplex_convergence",
-            "_anchor_cold_kkt_scale",
-            "_init_simplex_lbfgs_state",
-            "_body",
-        }:
+        if isinstance(node, ast.FunctionDef) and node.name in expected_helpers:
+            checked_helpers.add(node.name)
             body_lines = (node.end_lineno or node.lineno) - node.body[0].lineno + 1
             assert body_lines < 45, f"{node.name} body has {body_lines} lines"
+    assert checked_helpers == expected_helpers
 
 
 def test_diag_scale_nonneg_minimal_tpf_smearmod_and_deathstar_alias(tmp_path: Path) -> None:
@@ -843,6 +852,31 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
     assert not np.any(m_20s.sky_excluded_mask[0, :])
     assert bool(np.all(m_20s.sky_excluded_mask[1, :])) is True
 
+    # (c2) >= 300-pixel pure zero-mean Gaussian 20-s TESS sky block at N=6,400 (>= 6,000):
+    #      must retain 3.5-sigma false-inclusion control (<= 2 / 320 < 1% false inclusions)
+    #      and respect per-pixel finite sample counts n_fin on sparse-fallback pixels!
+    cube_20s_block = rng.normal(0.0, 2.0 * np.sqrt(6.0), size=(6400, 31, 11)).astype(np.float32)
+    cube_20s_block[:, :2, :10] += 24.0  # 20 genuine 24 e-/s wing pixels + 321 pure zero-mean sky pixels
+    m_20s_block = build_halo_masks(cube_20s_block, bkgsub=True, mission="TESS", dt_days=20.0 / 86400.0)
+    assert not np.any(m_20s_block.sky_excluded_mask[:2, :10])
+    sky_20s_excl = m_20s_block.sky_excluded_mask.copy()
+    sky_20s_excl[:2, :10] = True
+    n_false_20s = int(np.sum(~sky_20s_excl))
+    assert n_false_20s <= 2  # <= 2 / 321 (< 1% false-inclusion rate at 3.5-sigma!)
+
+    cube_sparse_sky = rng.normal(0.0, 3.0, size=(2000, 12, 11)).astype(np.float32)
+    cube_sparse_sky[70:, :, :] = np.nan  # all pixels trigger sparse fin_counts > 60 fallback (n_fin=70)
+    cube_sparse_sky[:70, :2, :4] += 25.0  # 8 wing pixels + 124 sparse pure-sky pixels
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        m_sparse_sky = build_halo_masks(
+            cube_sparse_sky, bkgsub=True, mission="TESS", dt_days=120.0 / 86400.0
+        )
+    assert not np.any(m_sparse_sky.sky_excluded_mask[:2, :4])
+    sparse_sky_excl = m_sparse_sky.sky_excluded_mask.copy()
+    sparse_sky_excl[:2, :4] = True
+    assert int(np.sum(~sparse_sky_excl)) <= 1  # <= 1 / 124 (< 1% false inclusion, never 17%!)
+
     # (d) >= 200-pixel 30-min K2 pure zero-mean Gaussian sky block: < 1% false inclusion
     cube_k2_block = rng.normal(0.0, 2.0, size=(120, 22, 11)).astype(np.float32)
     cube_k2_block[:, :2, :6] += 45.0  # 12 genuine 45 e-/s wing pixels + 230 pure zero-mean sky pixels
@@ -1014,3 +1048,161 @@ def test_bkg_overlap_tukey_irls_mc_cauchy_schwarz_and_ols_units() -> None:
     )
     assert got_irls == pytest.approx(emp_std_irls, rel=0.025)
     assert got_disj_irls > 1.15 * emp_std_irls
+
+
+def test_legacy_halo_tpf_tess_pipeline_aperture_disjoint_bkg_used_coherent_err() -> None:
+    """Verify halo_tpf_tess.halo(aperture_mask='pipeline') preserves WLS smear & BKG_USED IRLS."""
+    rng = np.random.default_rng(20261219)
+    n_cad, ny, nx = 48, 9, 11
+    t_arr = 2000.0 + np.arange(n_cad, dtype=np.float64) * (2.0 / 1440.0)
+
+    # Pipeline aperture (bit 1 -> value 3) covers central 3x5 wing block; BKG_USED sits strictly
+    # outside the pipeline aperture with graded pixel errors + an unflagged star residual so
+    # exact Tukey-IRLS WLS oblique smear projection differs measurably from unweighted OLS!
+    ap_arr = np.ones((ny, nx), dtype=np.int32)
+    ap_arr[3:6, 3:8] = 3
+    pq_2d = np.zeros((ny, nx), dtype=np.uint16)
+    bg_mask = np.zeros((ny, nx), dtype=bool)
+    bg_mask[:2, :] = True
+    bg_mask[7:, :] = True
+    pq_2d[bg_mask] |= np.uint16(PixelQuality.BKG_USED)
+
+    y_norm = np.linspace(-1.0, 1.0, ny)
+    x_norm = np.linspace(-1.0, 1.0, nx)
+    yy, xx = np.meshgrid(y_norm, x_norm, indexing="ij")
+    terms = [(i, j) for i in range(3) for j in range(3) if i + j <= 2]
+    phi_basis = np.stack(
+        [
+            np.polynomial.chebyshev.chebval(xx, [0] * i + [1])
+            * np.polynomial.chebyshev.chebval(yy, [0] * j + [1])
+            for i, j in terms
+        ],
+        axis=0,
+    ).astype(np.float32)
+
+    mod = 1.0 + 0.002 * np.sin(2.0 * np.pi * np.arange(n_cad) / 11.0)
+    flux_cube = np.zeros((n_cad, ny, nx), dtype=np.float32)
+    flux_cube[:, 3:6, 3:8] = (1800.0 * mod[:, None, None] + rng.normal(0.0, 3.5, (n_cad, 3, 5))).astype(
+        np.float32
+    )
+    # Graded background residuals + bright outlier pixels inside disjoint BKG_USED rows
+    flux_cube[:, :2, :] = rng.normal(0.0, 2.0, (n_cad, 2, nx)).astype(np.float32)
+    flux_cube[:, 7:, :] = rng.normal(0.0, 14.0, (n_cad, 2, nx)).astype(np.float32)
+    flux_cube[:, 0, 3:6] += 95.0  # Tukey-downweighted contaminant inside disjoint BKG_USED
+
+    smear_1d = np.zeros((n_cad, nx), dtype=np.float32)
+    smear_1d[:, 4:7] = np.array([18.0, 32.0, 14.0], dtype=np.float32)[None, :]
+    chol_3d = np.broadcast_to((0.8 * np.eye(6, dtype=np.float64))[None, :, :], (n_cad, 6, 6)).copy()
+    packed_chol = pack_bkg_chol(chol_3d)
+    be_sq = np.sum(np.square(np.einsum("tqp,qrc->tprc", chol_3d, phi_basis)), axis=1)
+    indep_sigma = np.full((ny, nx), 4.0, dtype=np.float64)
+    indep_sigma[7:, :] = 18.0
+    fe_cube = np.sqrt(indep_sigma[None, :, :] ** 2 + smear_1d[:, None, :] ** 2 + be_sq).astype(np.float32)
+
+    p_hdr = fits.Header()
+    p_hdr["TELESCOP"] = "TESS"
+    p_hdr["INSTRUME"] = "TESS Photometer"
+    p_hdr["OBJECT"] = "TIC 999999"
+    p_hdr["TICID"] = 999999
+    p_hdr["SECTOR"] = 54
+    p_hdr["CAMERA"] = 1
+    p_hdr["CCD"] = 2
+    p_hdr["RA_OBJ"] = 120.0
+    p_hdr["DEC_OBJ"] = -30.0
+    p0 = fits.PrimaryHDU(header=p_hdr)
+
+    cols = [
+        fits.Column(name="TIME", format="D", unit="BJD - 2457000, days", array=t_arr),
+        fits.Column(name="CADENCENO", format="J", array=np.arange(1, n_cad + 1, dtype=np.int32)),
+        fits.Column(
+            name="FLUX",
+            format=f"{ny * nx}E",
+            dim=f"({nx},{ny})",
+            unit="e-/s",
+            array=flux_cube.reshape(n_cad, -1),
+        ),
+        fits.Column(
+            name="FLUX_ERR",
+            format=f"{ny * nx}E",
+            dim=f"({nx},{ny})",
+            unit="e-/s",
+            array=fe_cube.reshape(n_cad, -1),
+        ),
+        fits.Column(
+            name="FLUX_BKG",
+            format=f"{ny * nx}E",
+            dim=f"({nx},{ny})",
+            unit="e-/s",
+            array=np.full((n_cad, ny * nx), 120.0, dtype=np.float32),
+        ),
+        fits.Column(name="SMEAR_ERR", format=f"{nx}E", unit="e-/s", array=smear_1d),
+        fits.Column(name="BKG_CHOL", format=f"{packed_chol.shape[1]}E", unit="e-/s", array=packed_chol),
+        fits.Column(name="QUALITY", format="J", array=np.zeros(n_cad, dtype=np.int32)),
+        fits.Column(name="POS_CORR1", format="E", array=np.zeros(n_cad, dtype=np.float32)),
+        fits.Column(name="POS_CORR2", format="E", array=np.zeros(n_cad, dtype=np.float32)),
+    ]
+    h1 = fits.BinTableHDU.from_columns(cols, name="PIXELS")
+    h1.header["HALOCVER"] = HALOCVER
+    h1.header["BKGSUB"] = True
+    h1.header["BKGORDER"] = 2
+    h1.header["TIMEDEL"] = 2.0 / 1440.0
+    h1.header["TUNIT5"] = "e-/s"
+    h2 = fits.ImageHDU(data=ap_arr, name="APERTURE")
+    h3 = fits.ImageHDU(data=pq_2d, name="PIXEL_QUALITY")
+    h4 = fits.ImageHDU(data=phi_basis, name="BKG_BASIS")
+
+    def _make_hdul() -> fits.HDUList:
+        return fits.HDUList([p0.copy(), h1.copy(), h2.copy(), h3.copy(), h4.copy()])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        tpf_leg = halo_tpf_tess(_make_hdul())
+        _, lc_leg = tpf_leg.halo(
+            aperture_mask="pipeline", objective="l2v", maxiter=250, verbose=False
+        )
+
+    tpf_mod = lk.TessTargetPixelFile(_make_hdul())
+    lc_mod = extract_halo_lightcurve(
+        tpf_mod,
+        aperture_mask="pipeline",
+        objective="l2v",
+        exclude_zero_mean_sky=False,
+        min_snr=0.0,
+        maxiter=250,
+    )
+    leg_err = np.asarray(lc_leg.flux_err.value, dtype=np.float64)
+    mod_err = np.asarray(lc_mod.flux_err.value, dtype=np.float64)
+    np.testing.assert_allclose(leg_err, mod_err, rtol=2e-4)
+
+    # Also verify directly against compute_coherent_flux_err at lc_leg's exact WEIGHTMAP
+    # AND confirm that NaN-masking out-of-aperture BKG_USED pixels would visibly corrupt flux_err!
+    w_leg = np.asarray(lc_leg.meta["WEIGHTMAP"], dtype=np.float64)
+    rows_w, cols_w = np.where(w_leg > 0.0)
+    med_raw = float(np.median(flux_cube[:, rows_w, cols_w].astype(np.float64) @ w_leg[rows_w, cols_w]))
+    exact_err = compute_coherent_flux_err(
+        w_leg,
+        flux_err=fe_cube.astype(np.float64),
+        flux=flux_cube.astype(np.float64),
+        smear_err=smear_1d.astype(np.float64),
+        bkg_cov=BkgCovariance(chol=chol_3d, basis=phi_basis.astype(np.float64)),
+        bg_mask=bg_mask,
+        bkgsub=True,
+        bkg_order=2,
+        norm_factor=med_raw,
+    )
+    np.testing.assert_allclose(leg_err, exact_err, rtol=1e-8)
+
+    nan_masked_flux = flux_cube.astype(np.float64).copy()
+    nan_masked_flux[:, ap_arr != 3] = np.nan
+    corrupted_err = compute_coherent_flux_err(
+        w_leg,
+        flux_err=fe_cube.astype(np.float64),
+        flux=nan_masked_flux,
+        smear_err=smear_1d.astype(np.float64),
+        bkg_cov=BkgCovariance(chol=chol_3d, basis=phi_basis.astype(np.float64)),
+        bg_mask=bg_mask,
+        bkgsub=True,
+        bkg_order=2,
+        norm_factor=med_raw,
+    )
+    assert np.max(np.abs(leg_err - corrupted_err) / exact_err) > 0.02

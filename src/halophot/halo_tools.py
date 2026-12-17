@@ -1066,6 +1066,14 @@ def plot_all(ts, image, weightmap, save_file=None, formal_name="test", title=Tru
 # =========================================================================
 
 
+def _safe_tpf_attr(tpf_obj: object, attr: str) -> Any:
+    """Read an optional Lightkurve TPF attribute, returning ``None`` on ``AttributeError``/``KeyError``."""
+    try:
+        return getattr(tpf_obj, attr, None)
+    except (AttributeError, KeyError):
+        return None
+
+
 def _compute_legacy_tpf_flux_err(
     tpf_obj,
     weightmap_dict: dict[str, object],
@@ -1076,7 +1084,18 @@ def _compute_legacy_tpf_flux_err(
 ) -> np.ndarray:
     """Propagate coherent normalized ``flux_err`` on ``halo_tpf`` / ``halo_tpf_tess``."""
     n_total = len(corr_flux)
-    fe_obj = getattr(tpf_obj, "flux_err", None)
+    raw_f_obj = _safe_tpf_attr(tpf_obj, "flux")
+    full_flux_arr = (
+        np.asarray(
+            raw_f_obj.value if hasattr(raw_f_obj, "value") else raw_f_obj,
+            dtype=np.float64,
+        )
+        if raw_f_obj is not None
+        else None
+    )
+    if full_flux_arr is None or full_flux_arr.shape != flux_arr.shape:
+        full_flux_arr = flux_arr
+    fe_obj = _safe_tpf_attr(tpf_obj, "flux_err")
     fe_arr = (
         np.asarray(fe_obj.value if hasattr(fe_obj, "value") else fe_obj, dtype=np.float64)
         if fe_obj is not None
@@ -1085,7 +1104,7 @@ def _compute_legacy_tpf_flux_err(
     if fe_arr is not None and not np.any(np.isfinite(fe_arr) & (fe_arr > 0.0)):
         fe_arr = None
 
-    fbe_obj = getattr(tpf_obj, "flux_bkg_err", None)
+    fbe_obj = _safe_tpf_attr(tpf_obj, "flux_bkg_err")
     fbe_arr = (
         np.asarray(fbe_obj.value if hasattr(fbe_obj, "value") else fbe_obj, dtype=np.float64)
         if fbe_obj is not None
@@ -1144,7 +1163,7 @@ def _compute_legacy_tpf_flux_err(
             seg_err = compute_coherent_flux_err(
                 w_ny_nx,
                 flux_err=None if fe_arr is None else fe_arr[sl],
-                flux=flux_arr[sl],
+                flux=full_flux_arr[sl],
                 smear_err=None if se_arr is None else se_arr[sl],
                 bkg_cov=bkg_cov_seg,
                 flux_bkg_err=None if fbe_arr is None else fbe_arr[sl],
@@ -1174,7 +1193,7 @@ def _compute_legacy_tpf_flux_err(
     err_out = compute_coherent_flux_err(
         w_ny_nx,
         flux_err=fe_arr,
-        flux=flux_arr,
+        flux=full_flux_arr,
         smear_err=se_arr,
         bkg_cov=bkg_cov,
         flux_bkg_err=fbe_arr,
@@ -1261,12 +1280,15 @@ def _run_legacy_tpf_halo(
     mission = "tess" if tpf_obj.mission == "TESS" else "kepler"
 
     cent_col, cent_row = tpf_obj.estimate_centroids(aperture_mask=ap_mask)
+    pc1 = _safe_tpf_attr(tpf_obj, "pos_corr1")
+    pc2 = _safe_tpf_attr(tpf_obj, "pos_corr2")
+    n_q = len(tpf_obj.time.value)
     ts = Table(
         {
             "time": tpf_obj.time.value,
             "cadence": tpf_obj.cadenceno,
-            "x": tpf_obj.hdu[1].data["POS_CORR1"][tpf_obj.quality_mask],
-            "y": tpf_obj.hdu[1].data["POS_CORR2"][tpf_obj.quality_mask],
+            "x": np.zeros(n_q, dtype=np.float64) if pc1 is None else np.asarray(pc1),
+            "y": np.zeros(n_q, dtype=np.float64) if pc2 is None else np.asarray(pc2),
             "quality": tpf_obj.quality,
         }
     )
@@ -1322,8 +1344,10 @@ def _run_legacy_tpf_halo(
         flux_err=flux_err_lc,
         **keys,
     )
-    lc_out["pos_corr1"] = tpf_obj.pos_corr1
-    lc_out["pos_corr2"] = tpf_obj.pos_corr2
+    if pc1 is not None:
+        lc_out["pos_corr1"] = pc1
+    if pc2 is not None:
+        lc_out["pos_corr2"] = pc2
     lc_out.meta = dict(lc_out.meta)
     if use_tpf_headers:
         object.__setattr__(lc_out, "primary_header", tpf_obj.hdu[0].header)
