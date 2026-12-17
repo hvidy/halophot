@@ -894,7 +894,7 @@ def _chunked_flux_stats(
     return fin_counts, min_img, max_img
 
 
-def _strip_p99_unsub(
+def _strip_percentile_unsub(
     flux_arr: np.ndarray,
     good_idx: np.ndarray,
     *,
@@ -902,10 +902,11 @@ def _strip_p99_unsub(
     bkgsub: bool,
     flux_scale: float = 1.0,
     bkg_scale: float = 1.0,
+    percentile: float = 80.0,
 ) -> np.ndarray:
-    """Compute exact 99th-percentile unsubtracted flux row-by-row in bounded host memory."""
+    """Compute exact ``percentile`` unsubtracted flux row-by-row in bounded host memory."""
     _, ny, nx = flux_arr.shape
-    p99 = np.full((ny, nx), np.nan, dtype=np.float64)
+    pct_img = np.full((ny, nx), np.nan, dtype=np.float64)
     add_bkg = bkgsub and bkg_arr is not None
 
     for r in range(ny):
@@ -920,8 +921,81 @@ def _strip_p99_unsub(
             strip = np.where(np.isfinite(b_strip), strip + np.maximum(b_strip, 0.0), strip)
         any_fin = np.any(np.isfinite(strip), axis=0)
         if np.any(any_fin):
-            p99[r, any_fin] = np.nanpercentile(strip[:, any_fin], 99.0, axis=0)
-    return p99
+            pct_img[r, any_fin] = np.nanpercentile(strip[:, any_fin], float(percentile), axis=0)
+    return pct_img
+
+
+def _detect_glare_cadences(
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    glare_pix: np.ndarray,
+    *,
+    bkg_arr: np.ndarray | None,
+    bkgsub: bool,
+    flux_scale: float,
+    bkg_scale: float,
+    resolved_sat: float,
+) -> np.ndarray:
+    """Identify perigee Earthshine glare cadences via 20th-percentile unsubtracted stamp flux."""
+    glare_r, glare_c = np.where(glare_pix)
+    if glare_r.size == 0 or good_idx.size == 0:
+        return np.zeros(good_idx.size, dtype=bool)
+
+    add_bkg = bkgsub and bkg_arr is not None
+    cad_p20 = np.full(good_idx.size, np.nan, dtype=np.float64)
+    for start in range(0, good_idx.size, _MASK_CHUNK_CADENCES):
+        stop = min(start + _MASK_CHUNK_CADENCES, good_idx.size)
+        idx_chunk = good_idx[start:stop]
+        sub = np.asarray(flux_arr[idx_chunk][:, glare_r, glare_c], dtype=np.float64)
+        if flux_scale != 1.0:
+            sub = sub * flux_scale
+        if add_bkg:
+            assert bkg_arr is not None
+            b_sub = np.asarray(bkg_arr[idx_chunk][:, glare_r, glare_c], dtype=np.float64)
+            if bkg_scale != 1.0:
+                b_sub = b_sub * bkg_scale
+            sub = np.where(np.isfinite(b_sub), sub + np.maximum(b_sub, 0.0), sub)
+        fin_row = np.any(np.isfinite(sub), axis=1)
+        if np.any(fin_row):
+            cad_p20[start:stop][fin_row] = np.nanpercentile(sub[fin_row], 20.0, axis=1)
+
+    fin_p20 = cad_p20[np.isfinite(cad_p20)]
+    if fin_p20.size == 0:
+        return np.zeros(good_idx.size, dtype=bool)
+    p05_baseline = float(np.percentile(fin_p20, 5.0))
+    glare_thresh = max(0.45 * float(resolved_sat), p05_baseline + 0.25 * float(resolved_sat))
+    return np.isfinite(cad_p20) & (cad_p20 > glare_thresh)
+
+
+def _compute_minflux_excluded(
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    any_finite_pix: np.ndarray,
+    min_img: np.ndarray,
+    *,
+    minflux: float,
+    flux_scale: float = 1.0,
+) -> np.ndarray:
+    """Flag severely negative pixels via 1st percentile for N >= 100 cadences (min for N < 100)."""
+    min_thresh = float(minflux)
+    raw_low = any_finite_pix & (min_img < min_thresh)
+    if good_idx.size < 100 or not np.any(raw_low):
+        return raw_low
+
+    low_r, low_c = np.where(raw_low)
+    excl = np.zeros_like(any_finite_pix, dtype=bool)
+    batch_pix = 128
+    for start in range(0, low_r.size, batch_pix):
+        br = low_r[start : start + batch_pix]
+        bc = low_c[start : start + batch_pix]
+        series = np.asarray(flux_arr[good_idx][:, br, bc], dtype=np.float64)
+        if flux_scale != 1.0:
+            series = series * flux_scale
+        fin_col = np.any(np.isfinite(series), axis=0)
+        if np.any(fin_col):
+            p01_vals = np.nanpercentile(series[:, fin_col], 1.0, axis=0)
+            excl[br[fin_col], bc[fin_col]] = p01_vals < min_thresh
+    return excl
 
 
 def build_halo_masks(
@@ -1019,6 +1093,7 @@ def build_halo_masks(
             f"aperture_mask shape {base_mask.shape} does not match spatial shape {(ny, nx)}."
         )
 
+    pq: np.ndarray | None = None
     if pixel_quality is not None:
         pq = np.asarray(pixel_quality, dtype=np.uint16)
         if pq.shape != (ny, nx):
@@ -1090,20 +1165,54 @@ def build_halo_masks(
         apply_auto_sat = resolved_sat > 0.0
 
         if apply_auto_sat:
-            p99_img = _strip_p99_unsub(
+            glare_pix = base_mask & any_finite_pix & ~qual_excl
+            if not np.any(glare_pix):
+                glare_pix = base_mask & any_finite_pix
+            is_glare = _detect_glare_cadences(
+                flux_arr,
+                good_idx,
+                glare_pix,
+                bkg_arr=bkg_arr,
+                bkgsub=bkgsub,
+                flux_scale=flux_scale,
+                bkg_scale=flux_bkg_scale,
+                resolved_sat=resolved_sat,
+            )
+            min_valid_cad_pre = min(60, (good_idx.size - 1) // 2)
+            if np.any(is_glare) and int(np.sum(~is_glare)) >= max(2, min_valid_cad_pre):
+                cad_mask[good_idx[is_glare]] = False
+                good_idx = np.flatnonzero(cad_mask)
+                fin_counts, min_img, max_img = _chunked_flux_stats(
+                    flux_arr, good_idx, flux_scale=flux_scale
+                )
+                any_finite_pix = fin_counts > 0
+                if not np.any(any_finite_pix & base_mask):
+                    raise ValueError(
+                        "No finite pixels exist inside aperture_mask on glare-cleaned cadences."
+                    )
+
+            p80_img = _strip_percentile_unsub(
                 flux_arr,
                 good_idx,
                 bkg_arr=bkg_arr,
                 bkgsub=bkgsub,
                 flux_scale=flux_scale,
                 bkg_scale=flux_bkg_scale,
+                percentile=80.0,
             )
-            sat_raw = np.isfinite(p99_img) & (p99_img >= resolved_sat)
+            sat_raw = np.isfinite(p80_img) & (p80_img >= resolved_sat)
             sat_mask = ndimage.binary_dilation(sat_raw, structure=structure_2d)
         else:
             sat_mask = np.zeros((ny, nx), dtype=bool)
 
-    minflux_excl = any_finite_pix & (min_img < float(minflux))
+    minflux_excl = _compute_minflux_excluded(
+        flux_arr,
+        good_idx,
+        any_finite_pix,
+        min_img,
+        minflux=minflux,
+        flux_scale=flux_scale,
+    )
 
     min_valid_cad = min(60, (good_idx.size - 1) // 2)
     cand_pix = (
@@ -1114,6 +1223,31 @@ def build_halo_masks(
         & ~sat_mask
         & ~minflux_excl
     )
+    if (
+        not np.any(cand_pix)
+        and pq is not None
+        and bool(exclude_quality & PixelQuality.BKG_USED)
+    ):
+        relaxed_bits = np.uint16(int(exclude_quality) & ~int(PixelQuality.BKG_USED))
+        qual_no_bkg = (pq & relaxed_bits) != 0
+        cand_no_bkg = (
+            base_mask
+            & (fin_counts > min_valid_cad)
+            & ~qual_no_bkg
+            & ~source_excl
+            & ~sat_mask
+            & ~minflux_excl
+        )
+        if np.any(cand_no_bkg):
+            warnings.warn(
+                "PixelQuality.BKG_USED consumed all remaining unsaturated pixels; "
+                "relaxing BKG_USED exclusion so halo extraction can proceed.",
+                UserWarning,
+                stacklevel=2,
+            )
+            qual_excl = qual_no_bkg
+            cand_pix = cand_no_bkg
+
     if not np.any(cand_pix):
         raise ValueError("No valid halo pixels survived spatial quality and saturation masking.")
 

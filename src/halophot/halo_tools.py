@@ -32,7 +32,8 @@ from ._contract import (
 from ._precision import in_float64
 from .lightcurve import compute_coherent_flux_err
 from .masking import remove_stars as remove_stars
-from .optimise import _run_simplex_lbfgs_loop
+from .optimise import _compute_diag_scale, _run_simplex_lbfgs_loop
+from .simplex import initial_logits, logits_to_weights
 
 """-----------------------------------------------------------------
 halo_tools.py
@@ -439,7 +440,13 @@ def _get_cached_minimiser(objective: str, lag: int):
     weight_callable = objectives.weight_mapping[objective]
 
     @jax.jit
-    def _run(w0: jax.Array, pvec: jax.Array, max_steps: int):
+    def _run(
+        w0: jax.Array,
+        pvec: jax.Array,
+        d_scale: jax.Array,
+        u_cold: jax.Array,
+        max_steps: int,
+    ):
         if objective == "owl":
 
             def _eval_w(w: jax.Array) -> jax.Array:
@@ -456,12 +463,13 @@ def _get_cached_minimiser(objective: str, lag: int):
         u_final, _, v0, best_v, conv, n_steps = _run_simplex_lbfgs_loop(
             _eval_w,
             u_start,
-            jnp.ones_like(u_start),
+            d_scale,
             max_steps,
             1e-7,
             1e-12,
             p_bar=p_bar,
             p_rms=p_rms,
+            u_ref=u_cold,
         )
         return u_final, v0, best_v, conv, n_steps
 
@@ -483,10 +491,10 @@ def jax_func(pixelvector_jax, w_init, objective, maxiter, lag):
         raise ValueError(f"lag must be an integer >= 1, got {lag!r}.")
     lag_int = int(lag)
 
-    pvec = jnp.asarray(pixelvector_jax, dtype=jnp.float64)
-    if pvec.ndim != 2:
-        raise ValueError(f"pixelvector_jax must be 2D (npix, n_cad), got shape {pvec.shape}.")
-    npix, n_cad = pvec.shape
+    pvec_np = np.asarray(pixelvector_jax, dtype=np.float64)
+    if pvec_np.ndim != 2:
+        raise ValueError(f"pixelvector_jax must be 2D (npix, n_cad), got shape {pvec_np.shape}.")
+    npix, n_cad = pvec_np.shape
     if npix < 1:
         raise ValueError(f"pixelvector_jax must contain at least 1 pixel, got npix={npix}.")
     min_cad = _min_cadences_for_objective(objective, lag_int)
@@ -495,19 +503,35 @@ def jax_func(pixelvector_jax, w_init, objective, maxiter, lag):
             f"Objective {objective!r} with lag={lag_int} requires at least {min_cad} cadences, "
             f"got n_cad={n_cad}."
         )
-    if not bool(jnp.all(jnp.isfinite(pvec))):
+    if not np.all(np.isfinite(pvec_np)):
         raise ValueError("pixelvector_jax contains non-finite values.")
-    if not bool(jnp.any(jnp.abs(pvec) > 1e-30)):
+    if not np.any(np.abs(pvec_np) > 1e-30):
         raise ValueError("pixelvector_jax has zero flux (non-finite normalized objective).")
 
+    pvec = jnp.asarray(pvec_np, dtype=jnp.float64)
     w0 = jnp.asarray(w_init, dtype=jnp.float64)
     if w0.shape != (npix,):
         raise ValueError(f"w_init shape {w0.shape} does not match (npix,) = ({npix},).")
     if not bool(jnp.all(jnp.isfinite(w0))):
         raise ValueError("w_init contains non-finite values.")
 
+    p_bar_np = np.mean(pvec_np, axis=1)
+    u_ref = initial_logits(p_bar_np, w_init=None)
+    if npix > 1:
+        w_ref_np = np.asarray(logits_to_weights(u_ref), dtype=np.float64)
+        step_len = max(n_cad - lag_int, 0)
+        step_mask_np = np.ones(step_len, dtype=bool)
+        d_scale = jnp.asarray(
+            _compute_diag_scale(w_ref_np, pvec_np, step_mask_np, lag_int),
+            dtype=jnp.float64,
+        )
+    else:
+        d_scale = jnp.ones(1, dtype=jnp.float64)
+
     runner = _get_cached_minimiser(objective, lag_int)
-    best_logits, loss_init, final_loss, converged, n_steps = runner(w0, pvec, maxiter_int)
+    best_logits, loss_init, final_loss, converged, n_steps = runner(
+        w0, pvec, d_scale, u_ref, maxiter_int
+    )
     if not bool(jnp.all(jnp.isfinite(best_logits))) or not bool(jnp.isfinite(final_loss)):
         raise ValueError(
             f"Optimization for objective={objective!r} produced a non-finite solution or loss."
@@ -571,7 +595,7 @@ def tv_tpf(
     npix = pixelvector_np.shape[0]
 
     if w_init is None:
-        logits_init = jnp.zeros(npix, dtype=jnp.float64)
+        logits_init = initial_logits(np.mean(pixelvector_np, axis=1), w_init=None)
     else:
         w_arr = jnp.asarray(w_init, dtype=jnp.float64)
         if w_arr.shape != (npix,):

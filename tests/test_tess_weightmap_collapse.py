@@ -203,8 +203,8 @@ def test_softmax_chain_rule_kkt_gap_two_loop_lbfgs_and_logit_floor() -> None:
         def _steep_quad(w: jax.Array) -> jax.Array:
             return 0.5 * jnp.sum(c_steep * jnp.square(w))
 
-        jit_steep = jax.jit(
-            lambda dm: _run_simplex_lbfgs_loop(
+        def _run_steep(dm: float, ml: int):
+            return _run_simplex_lbfgs_loop(
                 _steep_quad,
                 jnp.zeros(20, dtype=jnp.float64),
                 jnp.ones(20, dtype=jnp.float64),
@@ -212,9 +212,12 @@ def test_softmax_chain_rule_kkt_gap_two_loop_lbfgs_and_logit_floor() -> None:
                 rtol=1e-9,
                 atol=1e-12,
                 du_max=dm,
+                max_lifts=ml,
             )
-        )
-        _, w_uncapped, _, v_uncapped, _, _ = jit_steep(1e4)
+
+        jit_steep_nolift = jax.jit(lambda dm: _run_steep(dm, 0))
+        jit_steep = jax.jit(lambda dm: _run_steep(dm, 6))
+        _, w_uncapped, _, v_uncapped, _, _ = jit_steep_nolift(1e4)
         n_eff_uncapped = float(1.0 / jnp.sum(jnp.square(w_uncapped)))
         _, gw_uncapped = jax.value_and_grad(_steep_quad)(w_uncapped)
         g_xi_uncapped, kkt_uncapped = _simplex_logit_grad_and_kkt(
@@ -295,9 +298,10 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
     flux_cube[260:265, :, :] *= 1.08
 
     p99 = np.percentile(flux_cube, 99.0, axis=0)
+    p80 = np.percentile(flux_cube, 80.0, axis=0)
     adc_sat = p99 >= 1.15e5
-    phys_sat = p99 >= TESS_SAT_RATE_E_PER_S
-    leaked_band = (p99 >= TESS_SAT_RATE_E_PER_S) & (p99 < 1.15e5)
+    phys_sat = p80 >= TESS_SAT_RATE_E_PER_S
+    leaked_band = (p80 >= TESS_SAT_RATE_E_PER_S) & (p99 < 1.15e5)
     core_edge_band = (p99 >= 5.5e4) & (p99 < 9.5e4)
     assert int(np.sum(adc_sat)) > 10
     assert int(np.sum(leaked_band)) >= 4
