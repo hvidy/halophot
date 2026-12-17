@@ -179,8 +179,8 @@ def _compute_bg_irls_weights(
     nan_chol: np.ndarray,
     *,
     flux_bg: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Reconstruct per-cadence Tukey-biweight IRLS background weights ``(w_bg, psi)``."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Reconstruct Tukey M-estimator score-derivative ``rho''`` and secant ``psi`` weights."""
     valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
     u_var_bg = np.maximum(
         np.square(fe_bg) - bkg_bg_sq_clean,
@@ -188,21 +188,28 @@ def _compute_bg_irls_weights(
     )
     w_raw = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
     psi = np.ones_like(w_raw)
+    rho2 = np.ones_like(w_raw)
     if flux_bg is not None:
         fin_f = valid_bg & np.isfinite(flux_bg)
-        z_abs = np.where(fin_f, np.abs(flux_bg) / np.sqrt(u_var_bg), np.nan)
-        has_z = np.any(np.isfinite(z_abs), axis=1)
+        z_signed = np.where(fin_f, flux_bg / np.sqrt(u_var_bg), np.nan)
+        has_z = np.any(np.isfinite(z_signed), axis=1)
         tau = np.ones((fe_bg.shape[0], 1), dtype=np.float64)
         if np.any(has_z):
-            q25 = np.nanpercentile(z_abs[has_z], 25.0, axis=1)
-            tau[has_z, 0] = np.clip(3.138 * q25, 1.0, 3.0)
-        u_tukey = np.where(fin_f, z_abs / (4.685 * tau), 0.0)
-        psi = np.where(
+            z_sub = z_signed[has_z]
+            med_z = np.nanmedian(z_sub, axis=1, keepdims=True)
+            mad_z = 1.482602218505602 * np.nanmedian(np.abs(z_sub - med_z), axis=1, keepdims=True)
+            tau[has_z] = np.maximum(1.0, mad_z)
+        u_tukey = np.where(fin_f, np.abs(z_signed) / (4.685 * tau), 0.0)
+        q_tukey = np.square(u_tukey)
+        in_tukey = u_tukey < 1.0
+        fallback_val = np.where(~np.isfinite(flux_bg), 0.0, 1.0)
+        psi = np.where(fin_f, np.where(in_tukey, np.square(1.0 - q_tukey), 0.0), fallback_val)
+        rho2 = np.where(
             fin_f,
-            np.square(np.maximum(0.0, 1.0 - np.square(u_tukey))),
-            np.where(~np.isfinite(flux_bg), 0.0, 1.0),
+            np.where(in_tukey, (1.0 - q_tukey) * (1.0 - 5.0 * q_tukey), 0.0),
+            fallback_val,
         )
-    return w_raw * psi, psi
+    return w_raw * rho2, rho2, w_raw * psi, psi
 
 
 def _compute_bkg_overlap_crosscov(
@@ -270,18 +277,26 @@ def _compute_bkg_overlap_crosscov(
         lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
         bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
         bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-        w_bg, psi_bg = _compute_bg_irls_weights(
+        w_rho2, rho2_bg, w_psi, _ = _compute_bg_irls_weights(
             fe_bg, bkg_bg_sq_clean, se_bg_sq_clean, nan_chol, flux_bg=flux_bg
         )
 
-        gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
+        h_rho2 = np.einsum("pm,tm,qm->tpq", phi_bg, w_rho2, phi_bg)
+        h_ev, h_vec = np.linalg.eigh(0.5 * (h_rho2 + np.swapaxes(h_rho2, -1, -2)))
+        h_max = np.max(h_ev, axis=-1, keepdims=True)
+        h_cut = np.maximum(1e-12 * h_max, 0.0)
+        h_spd = (h_max[:, 0] > 0.0) & (np.sum(h_ev > h_cut, axis=-1) == n_basis)
+        h_inv = np.where((h_max > 0.0) & (h_ev > h_cut), 1.0 / np.where(h_ev > h_cut, h_ev, 1.0), 0.0)
+        u_rho2 = np.einsum("tpi,ti,tqi,q->tp", h_vec, h_inv, h_vec, phi_w)
+
+        gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_psi, phi_bg)
         evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
         max_ev = np.max(evals, axis=-1, keepdims=True)
         cutoff = np.maximum(1e-12 * max_ev, 0.0)
         safe_ev = np.where(evals > cutoff, evals, 1.0)
         inv_evals = np.where((max_ev > 0.0) & (evals > cutoff), 1.0 / safe_ev, 0.0)
         full_rank = (max_ev[:, 0] > 0.0) & (np.sum(evals > cutoff, axis=-1) == n_basis)
-        u_t = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
+        u_psi = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
 
         fe_ov_sq = np.square(fe_bg[:, ov_b])
         bkg_ov_sq = bkg_bg_sq[:, ov_b]
@@ -308,27 +323,28 @@ def _compute_bkg_overlap_crosscov(
                 sigma_pix_ov_sq,
             )
 
-        proj_ov = u_t @ phi_ov
+        u_eff = np.where(h_spd[:, None], u_rho2, u_psi)
+        proj_ov = u_eff @ phi_ov
         wls_cross = np.sum(
-            w_ov[None, :] * sigma_pix_ov_sq * w_bg[:, ov_b] * proj_ov,
+            w_ov[None, :] * sigma_pix_ov_sq * w_rho2[:, ov_b] * proj_ov,
             axis=1,
         )
         if ols_proj_ov is not None:
             ols_cross = np.sum(
-                w_ov[None, :] * sigma_pix_ov_sq * psi_bg[:, ov_b] * ols_proj_ov[None, :],
+                w_ov[None, :] * sigma_pix_ov_sq * rho2_bg[:, ov_b] * ols_proj_ov[None, :],
                 axis=1,
             )
         else:
             ols_cross = np.zeros(stop - start, dtype=np.float64)
-        cross_chunk = np.where(full_rank, wls_cross, ols_cross)
+        cross_chunk = np.where(h_spd | full_rank, wls_cross, ols_cross)
         cross_chunk[nan_chol] = 0.0
         cross_two[start:stop] = 2.0 * cross_chunk
 
     cs_bound = 2.0 * np.sqrt(np.maximum(pix_var, 0.0) * np.maximum(bkg_coh, 0.0))
     return np.where(
         np.isfinite(cs_bound),
-        np.clip(cross_two, 0.0, cs_bound),
-        np.maximum(cross_two, 0.0),
+        np.clip(cross_two, -cs_bound, cs_bound),
+        cross_two,
     )
 
 
@@ -551,7 +567,7 @@ def compute_coherent_flux_err(
                     lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
                     bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
                     bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-                    w_bg, _ = _compute_bg_irls_weights(
+                    _, _, w_bg, _ = _compute_bg_irls_weights(
                         fe_bg, bkg_bg_sq_clean, se_bg_sq_clean, nan_chol, flux_bg=flux_bg
                     )
 

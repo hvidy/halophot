@@ -262,10 +262,33 @@ def test_bkg_used_fallback_bkgsub_true_and_wls_overlap_crosscov_monte_carlo(tmp_
     f_path = tmp_path / "strapped_bkg_overlap.fits"
     fits.HDUList([prim, h1, ap, pq_hdu, b_hdu]).writeto(f_path, overwrite=True)
 
-    with pytest.warns(UserWarning, match="bkgsub=True background subtraction was fitted"):
-        lc = extract_halo_lightcurve(f_path, maxiter=300)
+    with warnings.catch_warnings(record=True) as rec_f:
+        warnings.simplefilter("always")
+        lc = extract_halo_lightcurve(f_path, normalize=False, maxiter=400)
+    assert any(
+        issubclass(w.category, UserWarning)
+        and "bkgsub=True background subtraction was fitted" in str(w.message)
+        for w in rec_f
+    )
+    assert not any(issubclass(w.category, RuntimeWarning) for w in rec_f)
     assert np.all(np.isfinite(lc.flux.value))
     assert np.all(np.isfinite(lc.flux_err.value)) and np.all(lc.flux_err.value > 0.0)
+    wmap_f = np.asarray(lc.meta["WEIGHTMAP"], dtype=np.float64)
+    bg_tpf_mask = (pq_tpf & np.uint16(PixelQuality.BKG_USED)) != 0
+    expected_ov_err = compute_coherent_flux_err(
+        wmap_f,
+        flux_err=fe_tpf,
+        flux=flux_tpf.astype(np.float32),
+        smear_err=se_tpf,
+        bkg_cov=BkgCovariance(
+            chol=np.repeat(chol_beta[None, :, :], n_tpf, axis=0).astype(np.float32),
+            basis=phi_full.astype(np.float32),
+        ),
+        bg_mask=bg_tpf_mask,
+        bkgsub=True,
+        bkg_order=bkg_order,
+    )
+    np.testing.assert_allclose(lc.flux_err.value, expected_ov_err, rtol=2e-3)
 
 
 def _make_asymmetric_strip(
@@ -341,7 +364,7 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
     f0_unif = np.mean(act_ald, axis=0) / float(np.mean(act_ald))
     assert float(np.median(np.abs(np.diff(f0_unif))) * 1e6) > 600.0
 
-    for obj, mx_ald in (("tv", 500), ("l2v", 800)):
+    for obj, mx_ald in (("tv", 500), ("l2v", 950)):
         fit_ald = optimise_halo(act_ald, t_act, objective=obj, sigclip=True, maxiter=mx_ald)
         n_eff = float(1.0 / np.sum(np.square(fit_ald.weights)))
         in_sm = compute_step_mask(t_act[fit_ald.inlier_mask], lag=1, dt_nom=dt)
@@ -352,31 +375,60 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
 
     # 2. Direct optimise_halo on BOTH M = 260 (< 512) and M = 1,050 (> 1,000) asymmetric strips
     #    from cold start, explicit uniform w_init, and adversarial 1-pixel core vertex w_init!
-    for n_w, n_c_strip in ((259, 1400), (1049, 2200)):
+    for n_w, n_c_strip, mx_strip, rel_tol in (
+        (259, 1400, 500, 5e-4),
+        (1049, 2200, 1000, 2e-3),
+    ):
         pix_strip, t_strip = _make_asymmetric_strip(rng, n_wing=n_w, n_cad=n_c_strip, dt=dt)
         m_tot = pix_strip.shape[0]
         w_unif = np.full(m_tot, 1.0 / float(m_tot), dtype=np.float64)
         w_vtx = np.full(m_tot, 1e-13 / float(m_tot - 1), dtype=np.float64)
         w_vtx[0] = 1.0 - 1e-13
-        v_ref: float | None = None
-        if n_w == 259:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                ref_fit = optimise_halo(
-                    pix_strip, t_strip, objective="tv", rtol=1e-12, maxiter=3000
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            ref_fit = optimise_halo(
+                pix_strip, t_strip, objective="tv", rtol=1e-12, maxiter=3000
+            )
+        v_ref = ref_fit.loss_final
+        ep_s = _compute_charbonnier_eps_eff(
+            pix_strip, t_strip, dt, obj_name="tv", lag=1, epsilon=1e-2, gap_tol=0.25
+        )
+        sm_s = compute_step_mask(t_strip, lag=1, dt_nom=dt)
+        _, tv_s = resolve_objective("tv")
+        with jax.enable_x64(True):
+            pj_s = jnp.asarray(pix_strip, dtype=jnp.float64)
+            w_u_j = jnp.asarray(w_unif, dtype=jnp.float64)
+            sm_j_s = jnp.asarray(sm_s)
+            ep_j_s = jnp.asarray(ep_s)
+            _, gw0_s = jax.value_and_grad(
+                lambda w, fn=tv_s, p=pj_s, m=sm_j_s, e=ep_j_s: fn(
+                    flux=normalized_flux(w, p),
+                    step_mask=m,
+                    lag=1,
+                    eps=e,
                 )
-            v_ref = ref_fit.loss_final
+            )(w_u_j)
+            _, kkt0_s = _simplex_logit_grad_and_kkt(
+                w_u_j,
+                gw0_s,
+                jnp.ones(m_tot, dtype=jnp.float64),
+                p_bar=jnp.mean(pj_s, axis=1),
+                p_rms=jnp.sqrt(jnp.mean(jnp.square(pj_s), axis=1)),
+            )
+            kkt0_f = float(kkt0_s)
+            fw0_f = float(jnp.max(jnp.dot(w_u_j, gw0_s) - gw0_s))
 
         for w_start in (None, w_unif, w_vtx):
-            fit_s = optimise_halo(pix_strip, t_strip, w_init=w_start, objective="tv", maxiter=500)
+            fit_s = optimise_halo(
+                pix_strip, t_strip, w_init=w_start, objective="tv", maxiter=mx_strip
+            )
             assert fit_s.converged is True
             assert fit_s.exit_reason in ("kkt", "stagnation", "line_search")
-            assert np.isfinite(fit_s.kkt_gap) and fit_s.kkt_gap >= 0.0
-            assert np.isfinite(fit_s.fw_gap) and fit_s.fw_gap >= 0.0
+            assert np.isfinite(fit_s.kkt_gap) and 0.0 <= fit_s.kkt_gap < 0.08 * kkt0_f
+            assert np.isfinite(fit_s.fw_gap) and 0.0 <= fit_s.fw_gap < 0.05 * fw0_f
             assert float(1.0 / np.sum(np.square(fit_s.weights))) > 25.0
             assert float(fit_s.weights[0]) < 0.02
-            if v_ref is not None:
-                assert (fit_s.loss_final - v_ref) / v_ref < 5e-4
+            assert (fit_s.loss_final - v_ref) / v_ref < rel_tol
 
     # 3. Non-spoofing check: at the 1-pixel core vertex with max_lifts=0 (exhausted lifts while
     #    frozen wing pixels violate KKT), stag_ok MUST NOT spoof converged=True!
@@ -447,11 +499,29 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
     assert eps_b is not None and abs(eps_a - eps_b) / eps_a < 0.25
     pix_spike = pix_eps.copy()
     pix_spike[:, 60:63] *= 1.15
-    fit_unc = optimise_halo(
-        pix_spike, t_eps, objective="tv", sigclip=True, compute_uncertainty=True, maxiter=300
+    import halophot.optimise as opt_mod
+
+    anchor_eps = _compute_charbonnier_eps_eff(
+        pix_spike, t_eps, 0.02, obj_name="tv", lag=1, epsilon=1e-2, gap_tol=0.25
     )
+    seen_fixed_eps: list[float | None] = []
+    orig_single_pass = opt_mod._solve_single_pass
+
+    def _spy_single_pass(*args: object, **kwargs: object):
+        seen_fixed_eps.append(kwargs.get("fixed_eps_eff"))  # type: ignore[arg-type]
+        return orig_single_pass(*args, **kwargs)  # type: ignore[arg-type]
+
+    opt_mod._solve_single_pass = _spy_single_pass  # type: ignore[assignment]
+    try:
+        fit_unc = optimise_halo(
+            pix_spike, t_eps, objective="tv", sigclip=True, compute_uncertainty=True, maxiter=300
+        )
+    finally:
+        opt_mod._solve_single_pass = orig_single_pass  # type: ignore[assignment]
     assert fit_unc.converged is True and fit_unc.weight_std is not None
     assert np.all(np.isfinite(fit_unc.weight_std))
+    assert len(seen_fixed_eps) == 6
+    assert all(fe is not None and fe == pytest.approx(anchor_eps, rel=1e-14) for fe in seen_fixed_eps)
 
     # Verify _simplex_logit_grad_and_kkt against jax.grad and central finite differences,
     # AND continuity of _simplex_logit_grad_and_kkt across P_bar_i = 0!
@@ -601,7 +671,8 @@ def test_diag_scale_nonneg_minimal_tpf_smearmod_and_deathstar_alias(tmp_path: Pa
     resolved_w = _resolve_tpf_wcs(min_tpf)
     assert resolved_w is not None and resolved_w.has_celestial
 
-    with pytest.warns(DeprecationWarning, match="deathstar"):
+    with warnings.catch_warnings(record=True) as rec_min:
+        warnings.simplefilter("always")
         lc_min = extract_halo_lightcurve(
             min_tpf,
             split_times=[float(t_min[n_min // 2])],
@@ -609,6 +680,11 @@ def test_diag_scale_nonneg_minimal_tpf_smearmod_and_deathstar_alias(tmp_path: Pa
             deathstar=False,
             maxiter=250,
         )
+    assert any(
+        issubclass(w.category, DeprecationWarning) and "deathstar" in str(w.message)
+        for w in rec_min
+    )
+    assert not any(issubclass(w.category, RuntimeWarning) for w in rec_min)
     assert np.all(np.isfinite(lc_min.flux.value))
     lc_min.meta["SMEARMOD"] = "alternate"
     lc_out = tmp_path / "minimal_smearmod_lc.fits"
@@ -692,11 +768,51 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
 
     cube_loc = rng.normal(5.0, 2.0, size=(200, 200, 11)).astype(np.float32)
     cube_loc[:, 12:19, 3:8] = 44_000.0
+    cube_loc[10, 190, 5] = 500_000.0  # far-end cosmic ray must NOT shift peak_row away from row 15!
     bkg_loc = np.full((200, 200, 11), 150.0, dtype=np.float32)
     bkg_loc[80:86, :30, :] = 35_000.0
     m_loc = build_halo_masks(cube_loc, flux_bkg=bkg_loc, bkgsub=True, mission="TESS")
     assert not np.any(m_loc.cadence_mask[80:86])
     assert int(np.sum(m_loc.pixel_mask[12:19, 3:8])) == 35
+
+    # Narrow strapped BKGSUB=False stamp where BKG_USED sits on bright 40k e-/s PSF wings:
+    # a +14,000 e-/s flare (> 0.15 * 75,000) MUST NOT be clipped as perigee glare (Thread 6)!
+    cube_bright_bkg = np.full((120, 9, 11), 40_000.0, dtype=np.float32)
+    cube_bright_bkg[30:35, :, :] += 14_000.0
+    pq_bright = np.full((9, 11), np.uint16(PixelQuality.BKG_USED), dtype=np.uint16)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        m_bright_bkg = build_halo_masks(
+            cube_bright_bkg, bkgsub=False, pixel_quality=pq_bright, mission="TESS"
+        )
+    assert bool(np.all(m_bright_bkg.cadence_mask)) is True
+
+    # 4. Carbon #4 (_zero_mean_sky_mask cosmic-ray immunity & 2-min cadence-rate invariance):
+    # (a) +100,000 e-/s cosmic ray on a genuine 35 e-/s wing pixel MUST NOT delete the wing pixel
+    cube_cr_sky = rng.normal(35.0, 4.0, size=(500, 2, 2)).astype(np.float32)
+    cube_cr_sky[100, 0, 0] = 100_000.0
+    cube_cr_sky[:, 1, 1] = rng.normal(0.0, 4.0, size=500).astype(np.float32)
+    m_cr_sky = build_halo_masks(cube_cr_sky, bkgsub=True, mission="TESS", dt_days=120.0 / 86400.0)
+    assert bool(m_cr_sky.sky_excluded_mask[0, 0]) is False
+    assert bool(m_cr_sky.sky_excluded_mask[1, 1]) is True
+
+    # (b) Short N=25 30-min K2 segment with +-75% roll sawtooth on 30 e-/s wing pixels
+    t_k2_short = np.arange(25, dtype=np.float64)
+    roll_saw = 1.0 + 0.75 * (((t_k2_short % 12) - 6.0) / 6.0)
+    cube_k2_short = np.zeros((25, 2, 2), dtype=np.float32)
+    cube_k2_short[:, 0, :] = (30.0 * roll_saw[:, None] + rng.normal(0.0, 1.5, size=(25, 2))).astype(np.float32)
+    cube_k2_short[:, 1, :] = rng.normal(0.0, 1.5, size=(25, 2)).astype(np.float32)
+    m_k2_short = build_halo_masks(cube_k2_short, bkgsub=True, mission="K2", dt_days=1.0 / 48.0)
+    assert not np.any(m_k2_short.sky_excluded_mask[0, :])
+    assert bool(np.all(m_k2_short.sky_excluded_mask[1, :])) is True
+
+    # (c) 20-s TESS cube (N=4,000) with +0.15 e-/s static Chebyshev sky pedestal vs 15 e-/s wing
+    cube_20s = np.zeros((4000, 2, 2), dtype=np.float32)
+    cube_20s[:, 0, :] = (15.0 + rng.normal(0.0, 2.5 * np.sqrt(6.0), size=(4000, 2))).astype(np.float32)
+    cube_20s[:, 1, :] = (0.15 + rng.normal(0.0, 2.0 * np.sqrt(6.0), size=(4000, 2))).astype(np.float32)
+    m_20s = build_halo_masks(cube_20s, bkgsub=True, mission="TESS", dt_days=20.0 / 86400.0)
+    assert not np.any(m_20s.sky_excluded_mask[0, :])
+    assert bool(np.all(m_20s.sky_excluded_mask[1, :])) is True
 
 
 def test_bkg_overlap_tukey_irls_mc_cauchy_schwarz_and_ols_units() -> None:
@@ -766,42 +882,77 @@ def test_bkg_overlap_tukey_irls_mc_cauchy_schwarz_and_ols_units() -> None:
     )
     np.testing.assert_allclose(e_scaled, e1 * s_fac, rtol=1e-12)
 
-    # 3. 30,000-draw generative Monte Carlo with a 15,000 e-/s star inside BKG_USED under Tukey IRLS
-    n_mc = 30_000
+    # 3. 20,000-draw generative Monte Carlo running iterative Huber-Tukey IRLS across a graded
+    #    PSF wing (spanning 0 < |u_tukey| < 2 with non-zero overlap cross-covariance) + 15k core!
+    n_mc = 20_000
     bg_rows, bg_cols = np.where(bg_mask)
     phi_bg_mat = phi_full[:, bg_rows, bg_cols]
-    star_2d = np.zeros((ny, nx), dtype=np.float64)
-    star_2d[3:6, 4:7] = 15_000.0
-    sigma_pix = 3.0 + np.sqrt(star_2d / 120.0)
-    sky_only_vec = star_2d[bg_rows, bg_cols] == 0.0
-    w_irls_true = np.where(sky_only_vec, 1.0 / (sigma_pix[bg_rows, bg_cols] ** 2), 0.0)
-    a_irls = np.linalg.solve(
-        (phi_bg_mat * w_irls_true[None, :]) @ phi_bg_mat.T,
-        phi_bg_mat * w_irls_true[None, :],
-    )
-    chol_irls = np.linalg.cholesky((a_irls * (sigma_pix[bg_rows, bg_cols] ** 2)[None, :]) @ a_irls.T)
+    r2_grid = (yy * 4.0) ** 2 + (xx * 5.0) ** 2
+    star_2d = 22.0 * np.exp(-0.45 * r2_grid)
+    star_2d[4, 5] = 15_000.0
+    sigma_pix = 3.5 + np.sqrt(star_2d / 120.0)
+    sigma_bg = sigma_pix[bg_rows, bg_cols]
+    wing_sel = (r2_grid <= 10.0) & (star_2d < 1000.0)
+    w_wing = np.zeros((ny, nx), dtype=np.float64)
+    w_wing[wing_sel] = star_2d[wing_sel]
+    w_wing /= np.sum(w_wing)
 
     eps_mc = rng.normal(0.0, 1.0, size=(n_mc, ny, nx)) * sigma_pix[None, :, :]
     u_mc = star_2d[None, :, :] + eps_mc
-    p_sub_mc = u_mc - np.einsum("tp,prc->trc", u_mc[:, bg_rows, bg_cols] @ a_irls.T, phi_full)
-    emp_std_irls = float(np.std(np.einsum("trc,rc->t", p_sub_mc, w_2d), ddof=1))
+    u_bg = u_mc[:, bg_rows, bg_cols]
+    w0_bg = 1.0 / (sigma_bg**2)
+    beta_mc = np.zeros((n_mc, phi_full.shape[0]), dtype=np.float64)
+    for step_irls in range(10):
+        res_mc = u_bg - beta_mc @ phi_bg_mat
+        z_mc = res_mc / sigma_bg[None, :]
+        med_mc = np.median(z_mc, axis=1, keepdims=True)
+        tau_mc = np.maximum(
+            1.0, 1.482602218505602 * np.median(np.abs(z_mc - med_mc), axis=1, keepdims=True)
+        )
+        u_std_mc = z_mc / tau_mc
+        if step_irls == 0:
+            w_it = np.broadcast_to(w0_bg[None, :], u_bg.shape)
+        elif step_irls < 3:
+            w_it = w0_bg[None, :] * np.minimum(1.0, 1.345 / np.maximum(np.abs(u_std_mc), 1e-30))
+        else:
+            q_mc = np.minimum(1.0, (u_std_mc / 4.685) ** 2)
+            w_it = w0_bg[None, :] * ((1.0 - q_mc) ** 2)
+        gram_mc = np.einsum("pm,nm,qm->npq", phi_bg_mat, w_it, phi_bg_mat)
+        rhs_mc = np.einsum("pm,nm,nm->np", phi_bg_mat, w_it, u_bg)
+        beta_mc = np.linalg.solve(gram_mc, rhs_mc[..., None])[..., 0]
+
+    p_sub_mc = u_mc - np.einsum("tp,prc->trc", beta_mc, phi_full)
+    emp_std_irls = float(np.std(np.einsum("trc,rc->t", p_sub_mc, w_wing), ddof=1))
+    chol_irls = np.linalg.cholesky(np.cov(beta_mc, rowvar=False, ddof=1))
 
     be_irls_sq = np.sum(np.square(np.einsum("qp,qrc->prc", chol_irls, phi_full)), axis=0)
-    fe_irls = np.broadcast_to(np.sqrt(sigma_pix**2 + be_irls_sq)[None, :, :], (16, ny, nx))
+    fe_irls = np.broadcast_to(np.sqrt(sigma_pix**2 + be_irls_sq)[None, :, :], (32, ny, nx))
+    chol_batch = np.broadcast_to(chol_irls[None], (32, phi_full.shape[0], phi_full.shape[0]))
     got_irls = float(
         np.median(
             compute_coherent_flux_err(
-                w_2d,
+                w_wing,
                 flux_err=fe_irls,
-                flux=p_sub_mc[:16],
-                bkg_cov=BkgCovariance(
-                    chol=np.broadcast_to(chol_irls[None], (16, 6, 6)),
-                    basis=phi_full,
-                ),
+                flux=p_sub_mc[:32],
+                bkg_cov=BkgCovariance(chol=chol_batch, basis=phi_full),
                 bg_mask=bg_mask,
                 bkgsub=True,
                 bkg_order=2,
             )
         )
     )
-    assert got_irls == pytest.approx(emp_std_irls, rel=0.02)
+    got_disj_irls = float(
+        np.median(
+            compute_coherent_flux_err(
+                w_wing,
+                flux_err=fe_irls,
+                flux=p_sub_mc[:32],
+                bkg_cov=BkgCovariance(chol=chol_batch, basis=phi_full),
+                bg_mask=None,
+                bkgsub=True,
+                bkg_order=2,
+            )
+        )
+    )
+    assert got_irls == pytest.approx(emp_std_irls, rel=0.025)
+    assert got_disj_irls > 1.15 * emp_std_irls

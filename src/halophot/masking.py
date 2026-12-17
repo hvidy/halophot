@@ -985,7 +985,8 @@ def _detect_glare_cadences(
     good_idx: np.ndarray,
     base_finite_pix: np.ndarray,
     *,
-    max_img: np.ndarray,
+    fin_counts: np.ndarray,
+    sum_img: np.ndarray,
     bkg_arr: np.ndarray | None,
     bkgsub: bool,
     pq: np.ndarray | None,
@@ -998,10 +999,11 @@ def _detect_glare_cadences(
 
     When ``bkgsub`` is active and ``flux_bkg`` contains positive sky measurements,
     evaluates the 80th spatial percentile of ``flux_bkg`` within ``+-20`` rows of
-    the target peak (catching localized graded strip glare even when ``< 20%`` of a
-    long bleed strip is illuminated). Falls back cleanly when ``flux_bkg`` is
-    absent or zero-filled (e.g. ``mundey`` ``BKGSUB=False`` cubes) to unsubtracted
-    ``PixelQuality.BKG_USED`` sky pixels or the 10th-percentile stamp sky floor.
+    the cosmic-ray-robust mean-flux target peak (catching localized graded strip
+    glare even when ``< 20%`` of a long bleed strip is illuminated). Falls back
+    cleanly when ``flux_bkg`` is absent or zero-filled (e.g. ``mundey``
+    ``BKGSUB=False`` cubes) to target-neighbourhood ``PixelQuality.BKG_USED``
+    pixels or the 10th-percentile stamp floor, guarded by ``p05_sky < 0.15 * sat``.
     """
     if good_idx.size == 0 or not np.any(base_finite_pix):
         return np.zeros(good_idx.size, dtype=bool)
@@ -1009,14 +1011,17 @@ def _detect_glare_cadences(
     sat_val = float(resolved_sat)
     cad_sky: np.ndarray | None = None
     sky_direct = False
+    unsub_sampled = False
+
+    ny = base_finite_pix.shape[0]
+    row_has_fin = np.any(base_finite_pix, axis=1)
+    mean_img = np.where(fin_counts > 0, sum_img / np.maximum(fin_counts, 1), -np.inf)
+    safe_mean = np.where(base_finite_pix & np.isfinite(mean_img), mean_img, -np.inf)
+    row_peaks = np.where(row_has_fin, np.max(safe_mean, axis=1), -np.inf)
+    peak_row = int(np.argmax(row_peaks))
+    near_target = base_finite_pix & (np.abs(np.arange(ny)[:, None] - peak_row) <= 20)
 
     if bkgsub and bkg_arr is not None:
-        ny = base_finite_pix.shape[0]
-        row_has_fin = np.any(base_finite_pix, axis=1)
-        safe_max = np.where(base_finite_pix & np.isfinite(max_img), max_img, -np.inf)
-        row_peaks = np.where(row_has_fin, np.max(safe_max, axis=1), -np.inf)
-        peak_row = int(np.argmax(row_peaks))
-        near_target = base_finite_pix & (np.abs(np.arange(ny)[:, None] - peak_row) <= 20)
         bkg_sel = near_target if np.any(near_target) else base_finite_pix
         cand_sky = _sample_sky_percentile(
             bkg_arr, good_idx, bkg_sel, src_scale=bkg_scale, spatial_q=80.0
@@ -1026,14 +1031,15 @@ def _detect_glare_cadences(
             sky_direct = True
 
     if cad_sky is None:
-        has_unsub_bkg_pix = (
-            (not bkgsub)
-            and pq is not None
-            and np.any(base_finite_pix & ((pq & np.uint16(PixelQuality.BKG_USED)) != 0))
+        unsub_sampled = True
+        bkg_pix = (
+            base_finite_pix & ((pq & np.uint16(PixelQuality.BKG_USED)) != 0)
+            if ((not bkgsub) and pq is not None)
+            else np.zeros_like(base_finite_pix)
         )
-        if has_unsub_bkg_pix:
-            assert pq is not None
-            pix_sel = base_finite_pix & ((pq & np.uint16(PixelQuality.BKG_USED)) != 0)
+        if np.any(bkg_pix):
+            near_bkg = near_target & bkg_pix
+            pix_sel = near_bkg if np.any(near_bkg) else bkg_pix
             cad_sky = _sample_sky_percentile(
                 flux_arr, good_idx, pix_sel, src_scale=flux_scale, spatial_q=80.0
             )
@@ -1050,7 +1056,7 @@ def _detect_glare_cadences(
     if fin_sky.size == 0:
         return np.zeros(good_idx.size, dtype=bool)
     p05_sky = float(np.percentile(fin_sky, 5.0))
-    if not sky_direct and p05_sky >= 0.15 * sat_val:
+    if unsub_sampled and p05_sky >= 0.15 * sat_val:
         return np.zeros(good_idx.size, dtype=bool)
     glare_thresh = (
         max(0.20 * sat_val, p05_sky + 0.15 * sat_val)
@@ -1061,18 +1067,45 @@ def _detect_glare_cadences(
 
 
 def _zero_mean_sky_mask(
-    fin_counts: np.ndarray,
-    sum_img: np.ndarray,
-    sum_sq_img: np.ndarray,
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    cand_pix: np.ndarray,
+    *,
+    flux_scale: float = 1.0,
+    exp_sec: float = 120.0,
 ) -> np.ndarray:
-    """Flag background-subtracted pixels lacking 3.5-sigma positive time-averaged stellar flux."""
-    has_samples = fin_counts >= 20
-    n_f = np.maximum(fin_counts.astype(np.float64), 1.0)
-    mean_img = sum_img / n_f
-    var_num = np.maximum(sum_sq_img - (np.square(sum_img) / n_f), 0.0)
-    se_mean = np.sqrt(var_num / (n_f * np.maximum(n_f - 1.0, 1.0)))
-    no_pos_signal = np.where(se_mean > 0.0, mean_img < 3.5 * se_mean, mean_img <= 0.0)
-    return has_samples & no_pos_signal
+    """Flag background-subtracted candidate pixels lacking cosmic-ray-robust 2-min stellar flux."""
+    ny, nx = cand_pix.shape
+    out = np.zeros((ny, nx), dtype=bool)
+    if good_idx.size < 20 or not np.any(cand_pix):
+        return out
+    cand_r, cand_c = np.where(cand_pix)
+    if good_idx.size <= 2048:
+        sel_idx = good_idx
+    else:
+        base_pos = np.linspace(0, good_idx.size - 2, 1024, dtype=int)
+        sel_idx = good_idx[np.unique(np.concatenate([base_pos, base_pos + 1]))]
+
+    dt_eff = float(exp_sec) if (np.isfinite(exp_sec) and exp_sec > 0.0) else 120.0
+    scale_2min = math.sqrt(min(dt_eff, 300.0) / 120.0)
+    n_eq_2min = min(float(good_idx.size) * (dt_eff / 120.0), 900.0)
+    se_factor = 3.5 * math.sqrt(math.pi / (2.0 * max(n_eq_2min, 1.0)))
+
+    for p0 in range(0, cand_r.size, 512):
+        p1 = min(p0 + 512, cand_r.size)
+        rr, cc = cand_r[p0:p1], cand_c[p0:p1]
+        sub = np.asarray(flux_arr[sel_idx][:, rr, cc], dtype=np.float64)
+        if flux_scale != 1.0:
+            sub = sub * flux_scale
+        q50 = np.nanmedian(sub, axis=0)
+        diffs = np.diff(sub, axis=0)
+        mad_diff = np.nanmedian(np.abs(diffs - np.nanmedian(diffs, axis=0)), axis=0)
+        sigma_white_2min = (mad_diff / 0.95387255) * scale_2min
+        mad_lvl = np.nanmedian(np.abs(sub - q50), axis=0) / 0.67448975
+        sigma_ref = np.where(sigma_white_2min > 0.0, sigma_white_2min, mad_lvl * scale_2min)
+        no_sig = np.where(sigma_ref > 0.0, q50 < se_factor * sigma_ref, q50 <= 0.0)
+        out[rr, cc] = np.isfinite(q50) & no_sig
+    return out
 
 
 def _scan_candidate_cadences(
@@ -1207,7 +1240,7 @@ def build_halo_masks(
         qual_excl = np.zeros((ny, nx), dtype=bool)
 
     good_idx = np.flatnonzero(cad_mask)
-    fin_counts, _, max_img, low_counts, sum_img, sum_sq_img = _chunked_flux_stats(
+    fin_counts, _, max_img, low_counts, sum_img, _ = _chunked_flux_stats(
         flux_arr, good_idx, flux_scale=flux_scale, minflux=minflux
     )
     any_finite_pix = fin_counts > 0
@@ -1273,7 +1306,8 @@ def build_halo_masks(
                 flux_arr,
                 good_idx,
                 base_mask & any_finite_pix,
-                max_img=max_img,
+                fin_counts=fin_counts,
+                sum_img=sum_img,
                 bkg_arr=bkg_arr,
                 bkgsub=bkgsub,
                 pq=pq,
@@ -1286,7 +1320,7 @@ def build_halo_masks(
             if np.any(is_glare) and int(np.sum(~is_glare)) >= max(2, min_valid_cad_pre):
                 cad_mask[good_idx[is_glare]] = False
                 good_idx = np.flatnonzero(cad_mask)
-                fin_counts, _, max_img, low_counts, sum_img, sum_sq_img = _chunked_flux_stats(
+                fin_counts, _, max_img, low_counts, sum_img, _ = _chunked_flux_stats(
                     flux_arr, good_idx, flux_scale=flux_scale, minflux=minflux
                 )
                 any_finite_pix = fin_counts > 0
@@ -1372,7 +1406,14 @@ def build_halo_masks(
 
     sky_excl = np.zeros((ny, nx), dtype=bool)
     if bkgsub and exclude_zero_mean_sky and np.any(cand_pix):
-        raw_sky_excl = cand_pix & _zero_mean_sky_mask(fin_counts, sum_img, sum_sq_img)
+        sky_dt_sec = (
+            max(float(dt_days) * 86400.0, 1.0)
+            if (dt_days is not None and np.isfinite(dt_days) and float(dt_days) > 0.0)
+            else (1800.0 if str(mission or "").upper() in ("KEPLER", "K2") else 120.0)
+        )
+        raw_sky_excl = cand_pix & _zero_mean_sky_mask(
+            flux_arr, good_idx, cand_pix, flux_scale=flux_scale, exp_sec=sky_dt_sec
+        )
         if np.any(raw_sky_excl) and int(np.sum(cand_pix & ~raw_sky_excl)) >= 2:
             sky_excl = raw_sky_excl
             cand_pix = cand_pix & ~sky_excl
