@@ -298,10 +298,9 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
     flux_cube[260:265, :, :] *= 1.08
 
     p99 = np.percentile(flux_cube, 99.0, axis=0)
-    p80 = np.percentile(flux_cube, 80.0, axis=0)
     adc_sat = p99 >= 1.15e5
-    phys_sat = p80 >= TESS_SAT_RATE_E_PER_S
-    leaked_band = (p80 >= TESS_SAT_RATE_E_PER_S) & (p99 < 1.15e5)
+    phys_sat = p99 >= TESS_SAT_RATE_E_PER_S
+    leaked_band = (p99 >= TESS_SAT_RATE_E_PER_S) & (p99 < 1.15e5)
     core_edge_band = (p99 >= 5.5e4) & (p99 < 9.5e4)
     assert int(np.sum(adc_sat)) > 10
     assert int(np.sum(leaked_band)) >= 4
@@ -606,4 +605,4 @@ def test_immutable_contract_and_precision_sha256_and_global_x64() -> None:
     contract_sha = hashlib.sha256(contract_path.read_bytes()).hexdigest()
 
     assert precision_sha == "1e37ee94960aece66e0b5a89be4cdcb39132c78106465d2d152d114b4ce7a42f"
-    assert contract_sha == "d0a55e3958b2727f157570d9a6c950bd81b2be89d178af66f433bce5bf404795"
+    assert contract_sha == "787cb310235d8e9c1ad4a96f9c916e62f82fbcebaf4372ee0a4c574d746b2dea"

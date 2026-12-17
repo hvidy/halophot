@@ -2,6 +2,27 @@
 
 All notable changes to `halophot` are documented in this file.
 
+## [2.0.2] - 2026-12-17
+
+### Added
+- **Trust-Capped Simplex L-BFGS & Masking Controls (`optimise.py`, `masking.py`, `lightcurve.py`)**:
+  - Exposed `du_max: float = 1.5` (capping per-iteration unnormalized weight changes to $e^{1.5} \approx 4.5\times$), `memory_size: int = 20`, and `max_lifts: int = 6` on `OptimConfig`, `optimise_halo`, and `orbit_block_jackknife`.
+  - Added `exclude_zero_mean_sky: bool = True` to `MaskConfig` and `build_halo_masks` (recording excluded sky pixels in `HaloMaskResult.sky_excluded_mask`), and accepted `deathstar` as a deprecated alias for `remove_contaminants` in `extract_halo_lightcurve`.
+  - Preserved `SMEARMOD` in `_LC_META` during `write_lightcurve_fits` round-tripping (`_contract.py`).
+
+### Fixed
+- **Perigee Earthshine Glare Filtering, Streaming Glitch Rejection & `BKG_USED` Overlap Covariance (`masking.py`, `lightcurve.py`)**:
+  - Detected stamp-wide and spatially graded perigee scattered-light glare cadences directly from sky background (`FLUX_BKG` or unsubtracted `PixelQuality.BKG_USED` down to `max(0.20 * resolved_sat, p05_sky + 0.15 * resolved_sat)`, or dark-baseline sky percentiles) before evaluating 99th-percentile CCD full-well saturation (`p99 >= resolved_sat`), preventing `15k–110k e-/s` orbital glare ramps from wiping out `40k+ e-/s` unsaturated PSF wings while preserving partial-sector bleed protection and high-amplitude stellar variability.
+  - Replaced full-cube 3D fancy indexing with bounded-memory (`< 1 MB`) streaming `minflux` accumulation inside `_chunked_flux_stats` (`> 1%` bad-cadence pixel rejection plus isolated negative-glitch cadence masking on surviving halo pixels).
+  - Added graceful `PixelQuality.BKG_USED` fallback (with an explicit `UserWarning`) on narrow strapped stamps where `BKG_USED` consumes all remaining unsaturated pixels, and subtracted the exact Gauss–Markov WLS pixel-background overlap cross-covariance in `compute_coherent_flux_err` whenever `(weightmap_2d > 0) & bg_mask` is non-empty.
+  - Made `pos_corr1`, `pos_corr2`, `wcs`, and auxiliary TPF property lookups `KeyError`-safe on minimal `HDUList` / `TargetPixelFile` inputs lacking `POS_CORR1` or `ORIGIN`.
+- **KKT/Frank–Wolfe-Guarded Stagnation, Monotone Coordinate Lifting & Objective Invariance (`optimise.py`, `halo_tools.py`)**:
+  - Guarded `stag_ok` and machine-precision line-search termination against simplex KKT and undamped Frank–Wolfe duality-gap violations (`v_next <= best_v + 1e-12 * v_scale` and zero suppressed-coordinate KKT violations), preventing premature `converged=True` exits on single-pixel vertices ($N_{\mathrm{eff}} = 1.0$) or uphill post-lift stalls.
+  - Replaced unguarded logit jumps with a monotone Armijo-backtracked Frank–Wolfe conditional-gradient lift (`_lift_suppressed_logits`), eliminated redundant post-backtracking forward objective calls via `_LineSearchOutcome.v`, and made `_simplex_kkt_weights` continuous across $\bar{P}_i = 0$.
+  - Anchored Charbonnier `eps_eff` once to the full Pass-1 cold-start reference so the objective functional remains strictly invariant across `sigclip` Pass 2 and `orbit_block_jackknife` folds, aligned step-0 `conv0` `atol` parity, enforced non-negativity in `_compute_diag_scale(w0, ...)`, refactored the L-BFGS carry into `_LBFGSState` with `< 45`-line helpers, and routed legacy `halo_tools` through `_compute_diag_scale`.
+- **Packaging, Documentation & Swinburne NT HPC Templates (`pyproject.toml`, `README.md`, `hpc/`)**:
+  - Removed unused `optax` dependency from `pyproject.toml`, `hpc/virgil_halophot.def`, and `hpc/build_halo_sif.sbatch`, added a v1 migration and custom JAX objective guide to `README.md`, bumped survey job memory to `48G`, and updated default container refs to `v2.0.2`.
+
 ## [2.0.1] - 2026-11-20
 
 ### Fixed

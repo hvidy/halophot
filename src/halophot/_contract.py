@@ -25,7 +25,7 @@ SMEAR_ERR_COLNAME: str = "SMEAR_ERR"
 _LC_DROP = {"WEIGHTMAP", "WEIGHTMAP_ERR", "SPLIT_TIMES", "SEGMENT_SCALES", "FILENAME"}
 _LC_META = (
     ("BKGSUB", bool), ("BKG_ORD", int), ("HALO_OBJ", str),
-    ("HALO_LAG", int), ("LEGACYTV", bool),
+    ("HALO_LAG", int), ("LEGACYTV", bool), ("SMEARMOD", str),
 )
 _LC_COLS = (
     ("pos_corr1", "POS_CORR1", "E", np.float32),

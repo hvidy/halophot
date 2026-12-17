@@ -154,6 +154,14 @@ def column_orthogonal_smear_weights(
     return out
 
 
+def _safe_tpf_attr(tpf: Any, name: str, default: Any = None) -> Any:
+    """Read a ``TargetPixelFile`` property safely, returning ``default`` on ``AttributeError`` or ``KeyError``."""
+    try:
+        return getattr(tpf, name)
+    except (AttributeError, KeyError):
+        return default
+
+
 def _finite_smear_cols(se_arr: np.ndarray) -> np.ndarray:
     """Identify columns with finite ``SMEAR_ERR`` on valid cadences."""
     finite_rows = np.any(np.isfinite(se_arr), axis=1)
@@ -162,6 +170,114 @@ def _finite_smear_cols(se_arr: np.ndarray) -> np.ndarray:
         if np.any(all_fin):
             return all_fin
     return np.any(np.isfinite(se_arr), axis=0)
+
+
+def _compute_bkg_overlap_crosscov(
+    *,
+    fe_view: np.ndarray,
+    se_arr: np.ndarray | None,
+    sv_arr: np.ndarray | None,
+    chol_arr: np.ndarray,
+    basis_arr: np.ndarray,
+    bg_bool: np.ndarray,
+    rows_h: np.ndarray,
+    cols_h: np.ndarray,
+    w_star: np.ndarray,
+    phi_halo: np.ndarray,
+    phi_w: np.ndarray,
+    flux_err_scale: float,
+) -> np.ndarray:
+    """Return ``2 * sum_{i in Omega_halo cap Omega_bg} w_i sigma_pix^2 w_bg (phi_i^T G_t^{-1} phi_w)``."""
+    n_cad = chol_arr.shape[0]
+    ny, nx = bg_bool.shape
+    bg_rows, bg_cols = np.where(bg_bool)
+    bg_idx_grid = np.full((ny, nx), -1, dtype=np.intp)
+    bg_idx_grid[bg_rows, bg_cols] = np.arange(bg_rows.size, dtype=np.intp)
+    ov_bg_idx = bg_idx_grid[rows_h, cols_h]
+    ov_mask = ov_bg_idx >= 0
+    ov_b = ov_bg_idx[ov_mask]
+    rows_ov, cols_ov = rows_h[ov_mask], cols_h[ov_mask]
+    w_ov = w_star[ov_mask]
+    phi_ov = phi_halo[:, ov_mask]
+    phi_bg = basis_arr[:, bg_rows, bg_cols]
+    n_basis = basis_arr.shape[0]
+
+    gram_ols = phi_bg @ phi_bg.T
+    ols_ev, ols_vec = np.linalg.eigh(0.5 * (gram_ols + gram_ols.T))
+    ols_max = float(ols_ev[-1]) if ols_ev.size > 0 else 0.0
+    if ols_max > 0.0 and int(np.sum(ols_ev > 1e-12 * ols_max)) == n_basis:
+        u_ols = ols_vec @ ((ols_vec.T @ phi_w) / ols_ev)
+        ols_cross = float((u_ols @ phi_ov) @ w_ov)
+    else:
+        ols_cross = 0.0
+
+    cross_two = np.zeros(n_cad, dtype=np.float64)
+    for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
+        stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
+        chol_sub = chol_arr[start:stop]
+        nan_chol = np.all(np.isnan(chol_sub), axis=(1, 2))
+        fe_bg = np.asarray(fe_view[start:stop, bg_rows, bg_cols], dtype=np.float64)
+        if flux_err_scale != 1.0:
+            fe_bg = fe_bg * flux_err_scale
+        se_bg_sq = (
+            np.square(se_arr[start:stop][:, bg_cols])
+            if se_arr is not None
+            else np.zeros_like(fe_bg)
+        )
+        se_bg_sq_clean = np.where(np.isfinite(se_bg_sq), se_bg_sq, 0.0)
+        lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
+        bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
+        bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
+        valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
+        u_var_bg = np.maximum(
+            np.square(fe_bg) - bkg_bg_sq_clean,
+            np.maximum(se_bg_sq_clean, 1e-12),
+        )
+        w_bg = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
+
+        gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
+        evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
+        max_ev = np.max(evals, axis=-1, keepdims=True)
+        cutoff = np.maximum(1e-12 * max_ev, 0.0)
+        safe_ev = np.where(evals > cutoff, evals, 1.0)
+        inv_evals = np.where((max_ev > 0.0) & (evals > cutoff), 1.0 / safe_ev, 0.0)
+        full_rank = (max_ev[:, 0] > 0.0) & (np.sum(evals > cutoff, axis=-1) == n_basis)
+        u_t = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
+
+        fe_ov_sq = np.square(fe_bg[:, ov_b])
+        bkg_ov_sq = bkg_bg_sq[:, ov_b]
+        smear_ov_sq = se_bg_sq_clean[:, ov_b]
+        sigma_sub_ov = np.maximum(fe_ov_sq - np.where(np.isfinite(bkg_ov_sq), bkg_ov_sq, 0.0), 0.0)
+        has_sub_ov = (smear_ov_sq > 0.0) | (np.isfinite(bkg_ov_sq) & (bkg_ov_sq > 0.0))
+        ulp_ov = np.where(
+            has_sub_ov & np.isfinite(fe_ov_sq) & (fe_ov_sq > 0.0),
+            0.5 * _F32_EPS * fe_ov_sq,
+            0.0,
+        )
+        raw_ov_sq = sigma_sub_ov - smear_ov_sq
+        sigma_pix_ov_sq = np.maximum(raw_ov_sq, ulp_ov)
+        if sv_arr is not None:
+            sv_ov = (
+                sv_arr[rows_ov, cols_ov][None, :]
+                if sv_arr.ndim == 2
+                else sv_arr[start:stop, rows_ov, cols_ov]
+            )
+            sv_clean = np.where(np.isfinite(sv_ov) & (sv_ov > 0.0), sv_ov, 0.0)
+            sigma_pix_ov_sq = np.where(
+                has_sub_ov & (raw_ov_sq <= 4.0 * ulp_ov),
+                np.maximum(ulp_ov, sv_clean),
+                sigma_pix_ov_sq,
+            )
+
+        proj_ov = u_t @ phi_ov
+        wls_cross = np.sum(
+            w_ov[None, :] * sigma_pix_ov_sq * w_bg[:, ov_b] * proj_ov,
+            axis=1,
+        )
+        cross_chunk = np.where(full_rank, wls_cross, ols_cross)
+        cross_chunk[nan_chol] = 0.0
+        cross_two[start:stop] = 2.0 * cross_chunk
+    return cross_two
 
 
 @in_float64
@@ -185,8 +301,11 @@ def compute_coherent_flux_err(
     Combines uncorrelated pixel noise (with a ``float32``-ULP + physical detector
     ``shot_var`` floor), exact per-cadence WLS oblique column-smear sensitivity
     (falling back to finite-``SMEAR_ERR``-restricted Chebyshev orthogonal
-    projection), and ``BKG_CHOL`` / ``BKG_BASIS`` background covariance without
-    double-counting or copying full 3D error cubes to ``float64``.
+    projection), and ``BKG_CHOL`` / ``BKG_BASIS`` background covariance (including
+    the exact Gauss-Markov pixel-background overlap cross-covariance) without
+    double-counting or copying full 3D error cubes to ``float64``. Note that on
+    flank-clamped bleed columns, ``SMEAR_ERR`` includes static spatial
+    smear-pedestal uncertainty alongside per-cadence shot noise.
     """
     w2d = np.asarray(weightmap_2d, dtype=np.float64)
     if w2d.ndim != 2:
@@ -400,13 +519,38 @@ def compute_coherent_flux_err(
                 smear_term[np.any(~np.isfinite(se_act), axis=1)] = np.nan
                 var_total += smear_term
 
-    # 3. Coherent background covariance term.
+    # 3. Coherent background covariance term (with exact WLS overlap cross-covariance
+    #    whenever active halo pixels overlap bg_mask, e.g. under BKG_USED fallback).
     if chol_arr is not None and phi_halo is not None:
         phi_w = phi_halo @ w_star
         lt_phi_w = np.einsum("tqp,q->tp", chol_arr, phi_w)
         bkg_coh = np.sum(np.square(lt_phi_w), axis=1)
         bkg_coh[np.all(np.isnan(chol_arr), axis=(1, 2))] = np.nan
         var_total += bkg_coh
+
+        has_bg_overlap = (
+            fe_view is not None
+            and basis_arr is not None
+            and bg_bool is not None
+            and int(np.count_nonzero(bg_bool)) >= basis_arr.shape[0]
+            and bool(np.any(bg_bool[rows_h, cols_h]))
+        )
+        if has_bg_overlap:
+            assert fe_view is not None and basis_arr is not None and bg_bool is not None
+            var_total -= _compute_bkg_overlap_crosscov(
+                fe_view=fe_view,
+                se_arr=se_arr,
+                sv_arr=sv_arr,
+                chol_arr=chol_arr,
+                basis_arr=basis_arr,
+                bg_bool=bg_bool,
+                rows_h=rows_h,
+                cols_h=cols_h,
+                w_star=w_star,
+                phi_halo=phi_halo,
+                phi_w=phi_w,
+                flux_err_scale=flux_err_scale,
+            )
     elif bkgsub and fbe_view is not None:
         for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
             stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
@@ -648,17 +792,17 @@ def _construct_halo_lightcurve(
         lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
         return lc
 
-    mission_upper = str(getattr(tpf, "mission", "") or "").upper()
+    mission_upper = str(_safe_tpf_attr(tpf, "mission", "") or "").upper()
     common_keys: dict[str, Any] = {
         "centroid_col": centroid_col,
         "centroid_row": centroid_row,
-        "quality": tpf.quality,
-        "cadenceno": tpf.cadenceno,
-        "ra": tpf.ra,
-        "dec": tpf.dec,
+        "quality": _safe_tpf_attr(tpf, "quality"),
+        "cadenceno": _safe_tpf_attr(tpf, "cadenceno"),
+        "ra": _safe_tpf_attr(tpf, "ra"),
+        "dec": _safe_tpf_attr(tpf, "dec"),
         "label": getattr(tpf, "get_keyword", lambda k: None)("OBJECT"),
-        "targetid": tpf.targetid,
-        "mission": tpf.mission,
+        "targetid": _safe_tpf_attr(tpf, "targetid"),
+        "mission": _safe_tpf_attr(tpf, "mission"),
         "meta": base_meta,
     }
 
@@ -667,9 +811,9 @@ def _construct_halo_lightcurve(
             time=time_obj,
             flux=flux,
             flux_err=flux_err,
-            sector=getattr(tpf, "sector", None),
-            camera=getattr(tpf, "camera", None),
-            ccd=getattr(tpf, "ccd", None),
+            sector=_safe_tpf_attr(tpf, "sector"),
+            camera=_safe_tpf_attr(tpf, "camera"),
+            ccd=_safe_tpf_attr(tpf, "ccd"),
             **common_keys,
         )
     elif isinstance(tpf, KeplerTargetPixelFile) or mission_upper in ("KEPLER", "K2"):
@@ -677,9 +821,9 @@ def _construct_halo_lightcurve(
             time=time_obj,
             flux=flux,
             flux_err=flux_err,
-            channel=getattr(tpf, "channel", None),
-            campaign=getattr(tpf, "campaign", None),
-            quarter=getattr(tpf, "quarter", None),
+            channel=_safe_tpf_attr(tpf, "channel"),
+            campaign=_safe_tpf_attr(tpf, "campaign"),
+            quarter=_safe_tpf_attr(tpf, "quarter"),
             **common_keys,
         )
     else:
@@ -692,10 +836,12 @@ def _construct_halo_lightcurve(
             meta=base_meta,
         )
 
-    if hasattr(tpf, "pos_corr1") and tpf.pos_corr1 is not None:
-        lc["pos_corr1"] = tpf.pos_corr1
-    if hasattr(tpf, "pos_corr2") and tpf.pos_corr2 is not None:
-        lc["pos_corr2"] = tpf.pos_corr2
+    pc1_val = _safe_tpf_attr(tpf, "pos_corr1")
+    pc2_val = _safe_tpf_attr(tpf, "pos_corr2")
+    if pc1_val is not None:
+        lc["pos_corr1"] = pc1_val
+    if pc2_val is not None:
+        lc["pos_corr2"] = pc2_val
     lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
     return lc
 
@@ -729,7 +875,14 @@ def _resolve_configs(
     m_over: dict[str, Any] = {}
     o_over: dict[str, Any] = {}
     for k, v in extra_kwargs.items():
-        if k in _MASK_CONFIG_FIELDS:
+        if k == "deathstar":
+            warnings.warn(
+                "deathstar is deprecated; use remove_contaminants instead.",
+                DeprecationWarning,
+                stacklevel=4,
+            )
+            m_over.setdefault("remove_contaminants", bool(v))
+        elif k in _MASK_CONFIG_FIELDS:
             m_over[k] = v
         elif k in _OPTIM_CONFIG_FIELDS:
             o_over[k] = v
@@ -807,8 +960,10 @@ def _compute_segment_ref_fluxes(
     n_cad, ny, nx = flux_view.shape
     clean_cad = np.isfinite(times_all)
     if tpf_obj is not None:
-        pc1 = _raw_view(tpf_obj.pos_corr1) if getattr(tpf_obj, "pos_corr1", None) is not None else None
-        pc2 = _raw_view(tpf_obj.pos_corr2) if getattr(tpf_obj, "pos_corr2", None) is not None else None
+        pc1_attr = _safe_tpf_attr(tpf_obj, "pos_corr1")
+        pc2_attr = _safe_tpf_attr(tpf_obj, "pos_corr2")
+        pc1 = _raw_view(pc1_attr) if pc1_attr is not None else None
+        pc2 = _raw_view(pc2_attr) if pc2_attr is not None else None
         if pc1 is not None and pc2 is not None and pc1.shape == (n_cad,) and pc2.shape == (n_cad,):
             fin_pc = np.isfinite(pc1[clean_cad]) & np.isfinite(pc2[clean_cad])
             if np.sum(fin_pc) >= 0.8 * np.sum(clean_cad):
@@ -949,10 +1104,11 @@ def _extract_split_lightcurve(
         bkgsub_full = read_bkgsub_state(tpf_obj, warn_legacy_mundey=False) if tpf_obj is not None else False
         fb_view: np.ndarray | None = None
         fb_scale = 1.0
-        if tpf_obj is not None and getattr(tpf_obj, "flux_bkg", None) is not None:
-            fb_view = _raw_view(tpf_obj.flux_bkg)
+        fb_attr_split = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
+        if tpf_obj is not None and fb_attr_split is not None:
+            fb_view = _raw_view(fb_attr_split)
             fb_unit = _resolve_tpf_column_unit(
-                tpf_obj, "FLUX_BKG", getattr(tpf_obj.flux_bkg, "unit", flux_unit_raw)
+                tpf_obj, "FLUX_BKG", getattr(fb_attr_split, "unit", flux_unit_raw)
             )
             if convert_counts and _is_integrated_count_unit(fb_unit):
                 fb_scale = 1.0 / exp_sec
@@ -1011,10 +1167,11 @@ def _load_tpf_auxiliary_views(
     _, ny, nx = flux_view.shape
     flux_err_view: np.ndarray | None = None
     flux_err_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_err", None) is not None:
-        fe_cand = _raw_view(tpf_obj.flux_err)
+    fe_attr = _safe_tpf_attr(tpf_obj, "flux_err") if tpf_obj is not None else None
+    if tpf_obj is not None and fe_attr is not None:
+        fe_cand = _raw_view(fe_attr)
         fe_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_ERR", getattr(tpf_obj.flux_err, "unit", flux_unit_raw)
+            tpf_obj, "FLUX_ERR", getattr(fe_attr, "unit", flux_unit_raw)
         )
         if convert_counts and _is_integrated_count_unit(fe_unit):
             flux_err_scale = 1.0 / exp_sec
@@ -1027,20 +1184,22 @@ def _load_tpf_auxiliary_views(
 
     flux_bkg_view: np.ndarray | None = None
     flux_bkg_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_bkg", None) is not None:
-        flux_bkg_view = _raw_view(tpf_obj.flux_bkg)
+    fb_attr = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
+    if tpf_obj is not None and fb_attr is not None:
+        flux_bkg_view = _raw_view(fb_attr)
         fb_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_BKG", getattr(tpf_obj.flux_bkg, "unit", flux_unit_raw)
+            tpf_obj, "FLUX_BKG", getattr(fb_attr, "unit", flux_unit_raw)
         )
         if convert_counts and _is_integrated_count_unit(fb_unit):
             flux_bkg_scale = 1.0 / exp_sec
 
     flux_bkg_err_view: np.ndarray | None = None
     flux_bkg_err_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_bkg_err", None) is not None:
-        fbe_cand = _raw_view(tpf_obj.flux_bkg_err)
+    fbe_attr = _safe_tpf_attr(tpf_obj, "flux_bkg_err") if tpf_obj is not None else None
+    if tpf_obj is not None and fbe_attr is not None:
+        fbe_cand = _raw_view(fbe_attr)
         fbe_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_BKG_ERR", getattr(tpf_obj.flux_bkg_err, "unit", flux_unit_raw)
+            tpf_obj, "FLUX_BKG_ERR", getattr(fbe_attr, "unit", flux_unit_raw)
         )
         if convert_counts and _is_integrated_count_unit(fbe_unit):
             flux_bkg_err_scale = 1.0 / exp_sec
@@ -1085,20 +1244,25 @@ def _load_tpf_auxiliary_views(
         if _is_integrated_count_unit(chol_unit):
             bkg_cov = BkgCovariance(chol=bkg_cov.chol / exp_sec, basis=bkg_cov.basis)
 
-    pc1 = _raw_view(tpf_obj.pos_corr1) if getattr(tpf_obj, "pos_corr1", None) is not None else None
-    pc2 = _raw_view(tpf_obj.pos_corr2) if getattr(tpf_obj, "pos_corr2", None) is not None else None
+    pc1_aux = _safe_tpf_attr(tpf_obj, "pos_corr1")
+    pc2_aux = _safe_tpf_attr(tpf_obj, "pos_corr2")
+    pc1 = _raw_view(pc1_aux) if pc1_aux is not None else None
+    pc2 = _raw_view(pc2_aux) if pc2_aux is not None else None
+    ra_aux = _safe_tpf_attr(tpf_obj, "ra")
+    dec_aux = _safe_tpf_attr(tpf_obj, "dec")
     tgt_coord = (
-        (float(tpf_obj.ra), float(tpf_obj.dec))
-        if getattr(tpf_obj, "ra", None) is not None and getattr(tpf_obj, "dec", None) is not None
+        (float(ra_aux), float(dec_aux))
+        if ra_aux is not None and dec_aux is not None
         else None
     )
+    mission_aux = _safe_tpf_attr(tpf_obj, "mission")
     resolved_tmag = (
         mask_cfg.target_mag
         if mask_cfg.target_mag is not None
         else _estimate_target_mag(
             tpf=tpf_obj,
             flux=flux_view,
-            mission=getattr(tpf_obj, "mission", None),
+            mission=mission_aux,
             flux_scale=flux_scale,
         )
     )
@@ -1120,7 +1284,7 @@ def _load_tpf_auxiliary_views(
         "resolved_tmag": resolved_tmag,
         "wcs_obj": _resolve_tpf_wcs(tpf_obj),
         "obs_time_obj": _resolve_tpf_obs_time(tpf_obj),
-        "mission_val": getattr(tpf_obj, "mission", None),
+        "mission_val": mission_aux,
     }
 
 

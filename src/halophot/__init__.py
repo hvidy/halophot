@@ -6,7 +6,7 @@ import importlib
 from typing import Any
 
 name = "halophot"
-__version__ = "2.0.1"
+__version__ = "2.0.2"
 
 __all__ = [
     "HaloFitResult",
