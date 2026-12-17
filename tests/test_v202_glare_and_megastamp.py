@@ -218,18 +218,49 @@ def test_bkg_used_fallback_bkgsub_true_and_wls_overlap_crosscov_monte_carlo(tmp_
     assert got_exact0 == pytest.approx(emp_std0, rel=0.018)
     assert got_disjoint0 > 1.20 * emp_std0
 
-    # End-to-end extract_halo_lightcurve on strapped bkgsub=True HALOCVER=1 TPF with BKG_USED everywhere
-    n_tpf = 140
+    # End-to-end extract_halo_lightcurve on strapped bkgsub=True HALOCVER=1 TPF with BKG_USED
+    # covering all remaining unsaturated pixels: build self-consistent background-subtracted
+    # pixel draws + BKG_CHOL from 15,000 generative WLS Monte Carlo realizations and verify
+    # lc.flux_err directly against the independent empirical Monte Carlo standard deviation!
+    n_tpf = 160
     t_btjd = 2200.0 + np.arange(n_tpf, dtype=np.float64) * (2.0 / 1440.0)
-    r_g, c_g = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
-    rad2 = ((r_g - 4.0) / 1.3) ** 2 + ((c_g - 5.0) / 1.3) ** 2
-    flux_tpf = (1.3e5 / (1.0 + rad2) ** 2.1)[None, :, :] + rng.normal(0.0, 4.0, size=(n_tpf, ny, nx))
-    fe_tpf = np.repeat(fe_sub.astype(np.float32), n_tpf, axis=0)
-    se_tpf = np.repeat(sigma_smear[None, :].astype(np.float32), n_tpf, axis=0)
-    chol_tpf = pack_bkg_chol(np.repeat(chol_beta[None, :, :], n_tpf, axis=0))
     pq_tpf = np.zeros((ny, nx), dtype=np.uint16)
     pq_tpf[:, [0, 1, 9, 10]] |= np.uint16(PixelQuality.STRAP_COL)
-    pq_tpf[:, 2:9] |= np.uint16(PixelQuality.BKG_USED)
+    pq_tpf[3:6, 4:7] |= np.uint16(PixelQuality.SAT_BLEED)  # saturated core excluded from BKG_USED
+    bg_tpf_mask = np.zeros((ny, nx), dtype=bool)
+    bg_tpf_mask[:, 2:9] = True
+    bg_tpf_mask[3:6, 4:7] = False
+    pq_tpf[bg_tpf_mask] |= np.uint16(PixelQuality.BKG_USED)
+
+    bg_r_tpf, bg_c_tpf = np.where(bg_tpf_mask)
+    phi_bg_tpf = phi_full[:, bg_r_tpf, bg_c_tpf]
+    r_g, c_g = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    rad2 = ((r_g - 4.0) / 1.8) ** 2 + ((c_g - 5.0) / 1.8) ** 2
+    # Generate 15,000 self-consistent background-subtracted draws p_sub_mc2:
+    # sky + compact wing + independent pixel & column-smear noise, fitted via WLS degree-2
+    # Chebyshev sky on bg_tpf_mask so residuals sit inside the linear Gauss-Markov regime.
+    sigma_pix_tpf = 2.0 * sigma_pix
+    sigma_smear_tpf = 1.5 * sigma_smear
+    w_tpf2 = 1.0 / (sigma_pix_tpf[bg_r_tpf, bg_c_tpf] ** 2 + sigma_smear_tpf[bg_c_tpf] ** 2)
+    a_tpf2 = np.linalg.solve((phi_bg_tpf * w_tpf2[None, :]) @ phi_bg_tpf.T, phi_bg_tpf * w_tpf2[None, :])
+    chol_tpf2 = np.linalg.cholesky((a_tpf2 * (sigma_pix_tpf[bg_r_tpf, bg_c_tpf] ** 2)[None, :]) @ a_tpf2.T)
+    wing_prof = 75.0 * np.exp(-0.9 * rad2)
+    u_mc2 = (
+        2500.0
+        + wing_prof[None, :, :]
+        + 2.0 * eps_pix[:15_000]
+        + 1.5 * eps_smear[:15_000, None, :]
+    )
+    beta_mc2 = u_mc2[:, bg_r_tpf, bg_c_tpf] @ a_tpf2.T
+    p_sub_mc2 = u_mc2 - np.einsum("tp,prc->trc", beta_mc2, phi_full)
+    p_sub_mc2[:, 3:6, 4:7] = 1.3e5
+
+    be_tpf2_sq = np.sum(np.square(np.einsum("qp,qrc->prc", chol_tpf2, phi_full)), axis=0)
+    fe_tpf2_1 = np.sqrt(sigma_pix_tpf**2 + sigma_smear_tpf[None, :] ** 2 + be_tpf2_sq)
+    flux_tpf = p_sub_mc2[:n_tpf].astype(np.float32)
+    fe_tpf = np.repeat(fe_tpf2_1[None, :, :].astype(np.float32), n_tpf, axis=0)
+    se_tpf = np.repeat(sigma_smear_tpf[None, :].astype(np.float32), n_tpf, axis=0)
+    chol_tpf = pack_bkg_chol(np.repeat(chol_tpf2[None, :, :], n_tpf, axis=0))
 
     prim = fits.PrimaryHDU()
     prim.header["MISSION"] = "TESS"
@@ -244,9 +275,9 @@ def test_bkg_used_fallback_bkgsub_true_and_wls_overlap_crosscov_monte_carlo(tmp_
         [
             fits.Column(name="TIME", format="D", unit="BJD - 2457000, days", array=t_btjd),
             fits.Column(name="CADENCENO", format="J", array=np.arange(1, n_tpf + 1, dtype=np.int32)),
-            fits.Column(name="FLUX", format=f"{ny * nx}E", dim=dim_s, unit="e-/s", array=flux_tpf.astype(np.float32)),
+            fits.Column(name="FLUX", format=f"{ny * nx}E", dim=dim_s, unit="e-/s", array=flux_tpf),
             fits.Column(name="FLUX_ERR", format=f"{ny * nx}E", dim=dim_s, unit="e-/s", array=fe_tpf),
-            fits.Column(name="FLUX_BKG", format=f"{ny * nx}E", dim=dim_s, unit="e-/s", array=np.full_like(fe_tpf, 150.0)),
+            fits.Column(name="FLUX_BKG", format=f"{ny * nx}E", dim=dim_s, unit="e-/s", array=np.full_like(fe_tpf, 2500.0)),
             fits.Column(name="QUALITY", format="J", array=np.zeros(n_tpf, dtype=np.int32)),
             fits.Column(name="SMEAR_ERR", format=f"{nx}E", unit="e-/s", array=se_tpf),
             fits.Column(name="BKG_CHOL", format=f"{chol_tpf.shape[1]}E", array=chol_tpf),
@@ -274,21 +305,19 @@ def test_bkg_used_fallback_bkgsub_true_and_wls_overlap_crosscov_monte_carlo(tmp_
     assert np.all(np.isfinite(lc.flux.value))
     assert np.all(np.isfinite(lc.flux_err.value)) and np.all(lc.flux_err.value > 0.0)
     wmap_f = np.asarray(lc.meta["WEIGHTMAP"], dtype=np.float64)
-    bg_tpf_mask = (pq_tpf & np.uint16(PixelQuality.BKG_USED)) != 0
-    expected_ov_err = compute_coherent_flux_err(
-        wmap_f,
-        flux_err=fe_tpf,
-        flux=flux_tpf.astype(np.float32),
-        smear_err=se_tpf,
-        bkg_cov=BkgCovariance(
-            chol=np.repeat(chol_beta[None, :, :], n_tpf, axis=0).astype(np.float32),
-            basis=phi_full.astype(np.float32),
-        ),
-        bg_mask=bg_tpf_mask,
-        bkgsub=True,
-        bkg_order=bkg_order,
+    # Independent analytical Gauss-Markov variance + 15,000-draw Monte Carlo standard deviation!
+    emp_tpf_std = float(np.std(np.einsum("trc,rc->t", p_sub_mc2, wmap_f), ddof=1))
+    w_bg_vec = wmap_f[bg_r_tpf, bg_c_tpf]
+    eff_pix_weights = w_bg_vec - (w_bg_vec @ phi_bg_tpf.T) @ a_tpf2
+    col_g_eff = np.bincount(bg_c_tpf, weights=eff_pix_weights, minlength=nx)
+    analytic_gm_std = float(
+        np.sqrt(
+            np.sum((eff_pix_weights**2) * (sigma_pix_tpf[bg_r_tpf, bg_c_tpf] ** 2))
+            + np.sum((col_g_eff**2) * (sigma_smear_tpf**2))
+        )
     )
-    np.testing.assert_allclose(lc.flux_err.value, expected_ov_err, rtol=2e-3)
+    assert float(np.median(lc.flux_err.value)) == pytest.approx(analytic_gm_std, rel=0.03)
+    assert float(np.median(lc.flux_err.value)) == pytest.approx(emp_tpf_std, rel=0.035)
 
 
 def _make_asymmetric_strip(
@@ -377,7 +406,7 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
     #    from cold start, explicit uniform w_init, and adversarial 1-pixel core vertex w_init!
     for n_w, n_c_strip, mx_strip, rel_tol in (
         (259, 1400, 500, 5e-4),
-        (1049, 2200, 1000, 2e-3),
+        (1049, 2200, 500, 5e-4),
     ):
         pix_strip, t_strip = _make_asymmetric_strip(rng, n_wing=n_w, n_cad=n_c_strip, dt=dt)
         m_tot = pix_strip.shape[0]
@@ -813,6 +842,35 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
     m_20s = build_halo_masks(cube_20s, bkgsub=True, mission="TESS", dt_days=20.0 / 86400.0)
     assert not np.any(m_20s.sky_excluded_mask[0, :])
     assert bool(np.all(m_20s.sky_excluded_mask[1, :])) is True
+
+    # (d) >= 200-pixel 30-min K2 pure zero-mean Gaussian sky block: < 1% false inclusion
+    cube_k2_block = rng.normal(0.0, 2.0, size=(120, 22, 11)).astype(np.float32)
+    cube_k2_block[:, :2, :6] += 45.0  # 12 genuine 45 e-/s wing pixels + 230 pure zero-mean sky pixels
+    m_k2_block = build_halo_masks(cube_k2_block, bkgsub=True, mission="K2", dt_days=1.0 / 48.0)
+    assert not np.any(m_k2_block.sky_excluded_mask[:2, :6])
+    sky_only_excl = m_k2_block.sky_excluded_mask.copy()
+    sky_only_excl[:2, :6] = True
+    n_false_pos = int(np.sum(~sky_only_excl))
+    assert n_false_pos <= 2  # <= 2 / 230 (< 1% false-inclusion rate at 3.5-sigma!)
+
+    # (e) Rapidly modulated N=4,500 TESS cube: true adjacent-pair lag-1 differencing retains
+    #     faint 18 e-/s wing pixels without multi-cadence inter-pair jump inflation
+    t_rapid = np.arange(4500, dtype=np.float64)
+    rapid_mod = 1.0 + 0.85 * np.sin(2.0 * np.pi * t_rapid / 19.0)
+    cube_rapid = np.zeros((4500, 2, 3), dtype=np.float32)
+    cube_rapid[:, 0, :] = (18.0 * rapid_mod[:, None] + rng.normal(0.0, 2.5, size=(4500, 3))).astype(np.float32)
+    cube_rapid[:, 1, :] = rng.normal(0.0, 2.5, size=(4500, 3)).astype(np.float32)
+    m_rapid = build_halo_masks(cube_rapid, bkgsub=True, mission="TESS", dt_days=120.0 / 86400.0)
+    assert not np.any(m_rapid.sky_excluded_mask[0, :])
+    assert bool(np.all(m_rapid.sky_excluded_mask[1, :])) is True
+
+    # (f) bkgsub=True, flux_bkg=None stamp with a +48,000 e-/s astrophysical superflare (> 0.45 * sat):
+    #     must NOT sample background-subtracted flux_arr as Earthshine glare!
+    cube_flare = rng.normal(3.0, 1.5, size=(150, 8, 8)).astype(np.float32)
+    cube_flare[:, 2:6, 2:6] = 2500.0 + rng.normal(0.0, 10.0, size=(150, 4, 4)).astype(np.float32)
+    cube_flare[60:65, :, :] += 48_000.0
+    m_flare = build_halo_masks(cube_flare, flux_bkg=None, bkgsub=True, mission="TESS")
+    assert bool(np.all(m_flare.cadence_mask)) is True
 
 
 def test_bkg_overlap_tukey_irls_mc_cauchy_schwarz_and_ols_units() -> None:

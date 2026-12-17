@@ -1021,20 +1021,23 @@ def _detect_glare_cadences(
     peak_row = int(np.argmax(row_peaks))
     near_target = base_finite_pix & (np.abs(np.arange(ny)[:, None] - peak_row) <= 20)
 
-    if bkgsub and bkg_arr is not None:
+    if bkgsub:
+        if bkg_arr is None:
+            return np.zeros(good_idx.size, dtype=bool)
         bkg_sel = near_target if np.any(near_target) else base_finite_pix
         cand_sky = _sample_sky_percentile(
             bkg_arr, good_idx, bkg_sel, src_scale=bkg_scale, spatial_q=80.0
         )
-        if np.any(np.isfinite(cand_sky) & (cand_sky > 0.0)):
-            cad_sky = cand_sky
-            sky_direct = True
+        if not np.any(np.isfinite(cand_sky) & (cand_sky > 0.0)):
+            return np.zeros(good_idx.size, dtype=bool)
+        cad_sky = cand_sky
+        sky_direct = True
 
     if cad_sky is None:
         unsub_sampled = True
         bkg_pix = (
             base_finite_pix & ((pq & np.uint16(PixelQuality.BKG_USED)) != 0)
-            if ((not bkgsub) and pq is not None)
+            if pq is not None
             else np.zeros_like(base_finite_pix)
         )
         if np.any(bkg_pix):
@@ -1066,6 +1069,10 @@ def _detect_glare_cadences(
     return np.isfinite(cad_sky) & (cad_sky >= glare_thresh)
 
 
+_LAG1_GAUSS_MAD_SCALE = 0.95387255  # sqrt(2) * Phi^-1(3/4) for i.i.d. Gaussian lag-1 differences
+_MAX_SKY_EQ_2MIN_CADENCES = 900.0  # 900 * 2 min = 30 h cap against static sub-e-/s sky pedestals
+
+
 def _zero_mean_sky_mask(
     flux_arr: np.ndarray,
     good_idx: np.ndarray,
@@ -1074,7 +1081,14 @@ def _zero_mean_sky_mask(
     flux_scale: float = 1.0,
     exp_sec: float = 120.0,
 ) -> np.ndarray:
-    """Flag background-subtracted candidate pixels lacking cosmic-ray-robust 2-min stellar flux."""
+    """Flag background-subtracted candidate pixels lacking cosmic-ray-robust 2-min stellar flux.
+
+    Estimates per-pixel white photon/read noise from true adjacent-cadence lag-1
+    differences (``MAD(x_{t+1} - x_t) / (sqrt(2) Phi^-1(3/4))``), scales photon-rate
+    standard deviation consistently across all mission exposure times via
+    ``sqrt(dt_eff / 120 s)`` (matching ``min_snr``), and caps effective integration
+    at ``900 * 2 min = 30 h`` so weak static Chebyshev sky-fit pedestals are excluded.
+    """
     ny, nx = cand_pix.shape
     out = np.zeros((ny, nx), dtype=bool)
     if good_idx.size < 20 or not np.any(cand_pix):
@@ -1082,13 +1096,22 @@ def _zero_mean_sky_mask(
     cand_r, cand_c = np.where(cand_pix)
     if good_idx.size <= 2048:
         sel_idx = good_idx
+        pos_a: np.ndarray | None = None
+        pos_b: np.ndarray | None = None
+        contig = np.diff(good_idx) == 1
     else:
         base_pos = np.linspace(0, good_idx.size - 2, 1024, dtype=int)
-        sel_idx = good_idx[np.unique(np.concatenate([base_pos, base_pos + 1]))]
+        idx_a = good_idx[base_pos]
+        idx_b = good_idx[base_pos + 1]
+        sel_idx, inv_idx = np.unique(np.concatenate([idx_a, idx_b]), return_inverse=True)
+        pos_a = inv_idx[: base_pos.size]
+        pos_b = inv_idx[base_pos.size :]
+        contig = (idx_b - idx_a) == 1
+    has_contig = bool(np.any(contig))
 
     dt_eff = float(exp_sec) if (np.isfinite(exp_sec) and exp_sec > 0.0) else 120.0
-    scale_2min = math.sqrt(min(dt_eff, 300.0) / 120.0)
-    n_eq_2min = min(float(good_idx.size) * (dt_eff / 120.0), 900.0)
+    scale_2min = math.sqrt(dt_eff / 120.0)
+    n_eq_2min = min(float(good_idx.size) * (dt_eff / 120.0), _MAX_SKY_EQ_2MIN_CADENCES)
     se_factor = 3.5 * math.sqrt(math.pi / (2.0 * max(n_eq_2min, 1.0)))
 
     for p0 in range(0, cand_r.size, 512):
@@ -1098,9 +1121,10 @@ def _zero_mean_sky_mask(
         if flux_scale != 1.0:
             sub = sub * flux_scale
         q50 = np.nanmedian(sub, axis=0)
-        diffs = np.diff(sub, axis=0)
+        pair_diffs = np.diff(sub, axis=0) if pos_a is None else (sub[pos_b] - sub[pos_a])
+        diffs = pair_diffs[contig] if has_contig else pair_diffs
         mad_diff = np.nanmedian(np.abs(diffs - np.nanmedian(diffs, axis=0)), axis=0)
-        sigma_white_2min = (mad_diff / 0.95387255) * scale_2min
+        sigma_white_2min = (mad_diff / _LAG1_GAUSS_MAD_SCALE) * scale_2min
         mad_lvl = np.nanmedian(np.abs(sub - q50), axis=0) / 0.67448975
         sigma_ref = np.where(sigma_white_2min > 0.0, sigma_white_2min, mad_lvl * scale_2min)
         no_sig = np.where(sigma_ref > 0.0, q50 < se_factor * sigma_ref, q50 <= 0.0)

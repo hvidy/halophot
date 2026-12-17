@@ -324,9 +324,10 @@ def _compute_bkg_overlap_crosscov(
             )
 
         u_eff = np.where(h_spd[:, None], u_rho2, u_psi)
+        w_eff = np.where(h_spd[:, None], w_rho2, w_psi)
         proj_ov = u_eff @ phi_ov
         wls_cross = np.sum(
-            w_ov[None, :] * sigma_pix_ov_sq * w_rho2[:, ov_b] * proj_ov,
+            w_ov[None, :] * sigma_pix_ov_sq * w_eff[:, ov_b] * proj_ov,
             axis=1,
         )
         if ols_proj_ov is not None:
@@ -567,21 +568,36 @@ def compute_coherent_flux_err(
                     lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
                     bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
                     bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-                    _, _, w_bg, _ = _compute_bg_irls_weights(
+                    w_rho2, _, w_psi, _ = _compute_bg_irls_weights(
                         fe_bg, bkg_bg_sq_clean, se_bg_sq_clean, nan_chol, flux_bg=flux_bg
                     )
 
-                    gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
+                    h_rho2 = np.einsum("pm,tm,qm->tpq", phi_bg, w_rho2, phi_bg)
+                    h_ev, h_vec = np.linalg.eigh(0.5 * (h_rho2 + np.swapaxes(h_rho2, -1, -2)))
+                    h_max = np.max(h_ev, axis=-1, keepdims=True)
+                    h_cut = np.maximum(1e-12 * h_max, 0.0)
+                    h_spd = (h_max[:, 0] > 0.0) & (np.sum(h_ev > h_cut, axis=-1) == n_basis)
+                    h_inv = np.where(
+                        (h_max > 0.0) & (h_ev > h_cut),
+                        1.0 / np.where(h_ev > h_cut, h_ev, 1.0),
+                        0.0,
+                    )
+                    u_rho2 = np.einsum("tpi,ti,tqi,q->tp", h_vec, h_inv, h_vec, phi_w)
+
+                    gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_psi, phi_bg)
                     evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
                     max_ev = np.max(evals, axis=-1, keepdims=True)
                     cutoff = np.maximum(1e-12 * max_ev, 0.0)
                     safe_ev = np.where(evals > cutoff, evals, 1.0)
                     inv_evals = np.where((max_ev > 0.0) & (evals > cutoff), 1.0 / safe_ev, 0.0)
                     full_rank = (max_ev[:, 0] > 0.0) & (np.sum(evals > cutoff, axis=-1) == n_basis)
-                    u_t = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
-                    rhs_cols = np.einsum("pm,tm,mc->tpc", phi_bg, w_bg, col_inc)
+                    u_psi = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
+
+                    u_t = np.where(h_spd[:, None], u_rho2, u_psi)
+                    w_eff = np.where(h_spd[:, None], w_rho2, w_psi)
+                    rhs_cols = np.einsum("pm,tm,mc->tpc", phi_bg, w_eff, col_inc)
                     g_tilde_wls = col_g[None, :] - np.einsum("tp,tpc->tc", u_t, rhs_cols)
-                    g_tilde = np.where(full_rank[:, None], g_tilde_wls, g_fallback_1d[None, :])
+                    g_tilde = np.where((h_spd | full_rank)[:, None], g_tilde_wls, g_fallback_1d[None, :])
                 else:
                     g_tilde = np.broadcast_to(g_fallback_1d[None, :], (stop - start, nx))
 

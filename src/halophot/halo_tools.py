@@ -1144,6 +1144,7 @@ def _compute_legacy_tpf_flux_err(
             seg_err = compute_coherent_flux_err(
                 w_ny_nx,
                 flux_err=None if fe_arr is None else fe_arr[sl],
+                flux=flux_arr[sl],
                 smear_err=None if se_arr is None else se_arr[sl],
                 bkg_cov=bkg_cov_seg,
                 flux_bkg_err=None if fbe_arr is None else fbe_arr[sl],
@@ -1173,6 +1174,7 @@ def _compute_legacy_tpf_flux_err(
     err_out = compute_coherent_flux_err(
         w_ny_nx,
         flux_err=fe_arr,
+        flux=flux_arr,
         smear_err=se_arr,
         bkg_cov=bkg_cov,
         flux_bkg_err=fbe_arr,
