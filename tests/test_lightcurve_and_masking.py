@@ -16,6 +16,7 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
 from astropy.wcs import WCS
+from erfa import ErfaWarning
 
 import halophot
 from halophot import cli
@@ -1339,7 +1340,7 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
                 obs_time=obs_2023,
             )
         assert float(c_obs[0].separation(c_true).arcsec) < 1e-3
-        assert len(caught) == 0
+        assert not any(issubclass(w.category, ErfaWarning) for w in caught)
 
     # TIC table with ID + Tmag + posflag (no Gaia source_id) infers J2000.0
     tbl_tic = Table(

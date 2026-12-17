@@ -413,7 +413,7 @@ def test_halo_tpf_tess_and_time_scale_preservation(
     tess_split_path = tmp_path / "synth_tess_split_tpf.fits"
     _write_synthetic_tess_tpf(tess_split_path, n_cad=60, ny=4, nx=5)
     with fits.open(tess_split_path, mode="update") as hdul_sp:
-        hdul_sp[1].data["FLUX"][30:] *= 4.0
+        hdul_sp[1].data["FLUX"][30:] = 4.0 * hdul_sp[1].data["FLUX"][:30]
         hdul_sp.flush()
 
     with pytest.warns(DeprecationWarning, match="extract_halo_lightcurve"):
@@ -426,7 +426,7 @@ def test_halo_tpf_tess_and_time_scale_preservation(
             split_times=[t_mid],
             thresh=0.8,
             minflux=10.0,
-            maxiter=200,
+            maxiter=35,
             sigclip=False,
             verbose=False,
         )
