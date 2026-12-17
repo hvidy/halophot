@@ -739,7 +739,7 @@ def _evaluate_simplex_convergence(
     )
     consec_next = jnp.where(step_small, state.consec + 1, jnp.zeros_like(state.consec))
     stag_ok = (
-        finite_step & (~was_capped) & (state.step >= 25) & (consec_next >= 8) & at_best
+        finite_step & (~was_capped) & (state.step >= 25) & (consec_next >= 6) & at_best
         & (~jnp.any(viol_curr_all)) & (~jnp.any(viol_next_all)) & (gu_l1_next <= face_stag_tol)
     )
     ls_min_ok = (
@@ -857,7 +857,7 @@ def _run_simplex_lbfgs_loop(
     supp_thresh = 1e-5 / m_float
     tiny_val = jnp.finfo(u_start.dtype).tiny
     ftol = jnp.maximum(500.0 * rtol, 1e-14)
-    dof_scale = 1.0 + 140.0 * max(0.0, float(dof_ratio) - 0.32) ** 2
+    dof_scale = 1.0 + 220.0 * max(0.0, float(dof_ratio) - 0.32) ** 2
 
     u_base, kkt_tol, cold_scale, v_ref0, state0 = _init_simplex_lbfgs_state(
         eval_weights, vg_w, u_start, scale, rtol=rtol, atol=atol, du_max=du_max,
