@@ -11,18 +11,17 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
+from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot.cbv import build_ensemble_cbvs, cotrend_lightcurve, load_tess_spoc_cbvs
 from halophot.lightcurve import (
     _TESS_EXCLUDE_CADENCE_QUALITY,
     _cadence_quality_mask,
-    extract_halo_lightcurve,
 )
 from halophot.masking import (
     MaskConfig,
     _hysteretic_glare_mask,
     _local_contrast_limits,
     _run_catalog_query,
-    build_halo_masks,
     mask_background_stars,
 )
 

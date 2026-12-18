@@ -19,6 +19,7 @@ from astropy.wcs import WCS
 from erfa import ErfaWarning
 
 import halophot
+from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot import cli
 from halophot._contract import (
     HALOCVER,
@@ -32,12 +33,11 @@ from halophot._contract import (
 from halophot.lightcurve import (
     column_orthogonal_smear_weights,
     compute_coherent_flux_err,
-    extract_halo_lightcurve,
 )
 from halophot.masking import (
     KEPLER_SAT_RATE_E_PER_S,
+    LEGACY_EXCLUDE_QUALITY,
     TESS_SAT_RATE_E_PER_S,
-    build_halo_masks,
     mask_background_stars,
     remove_stars,
 )
@@ -275,6 +275,7 @@ def test_2d_bleed_dilation_and_pixel_quality_disjointness() -> None:
         thresh=0.8,
         bleed_dilation=(3, 3),
         min_snr=5.0,
+        exclude_quality=LEGACY_EXCLUDE_QUALITY,  # STRAP_COL is fatal only when asked for
     )
     # Full 3x3 block around (3, 3) must be masked (both vertical bleed AND horizontal undershoot!)
     assert int(np.sum(res.saturated_mask)) == 9
@@ -288,6 +289,19 @@ def test_2d_bleed_dilation_and_pixel_quality_disjointness() -> None:
     assert not res.pixel_mask[6, 6]
     assert not res.pixel_mask[6, 1]
     assert not res.pixel_mask[5, 5]
+
+    # By default STRAP_COL is no longer fatal: the strap column is eligible again, the rest unchanged.
+    res_default = build_halo_masks(
+        flux,
+        flux_err=flux_err,
+        pixel_quality=pq,
+        thresh=0.8,
+        bleed_dilation=(3, 3),
+        min_snr=5.0,
+    )
+    assert np.all(res_default.pixel_mask[1:, 0] | res_default.saturated_mask[1:, 0])
+    assert np.any(res_default.pixel_mask[:, 0])
+    assert not np.any(res_default.pixel_mask & bkg_used_pixels)
 
     # Verify physical TESS full-well saturation rate (7.5e4 e-/s < 9.0e4 < 1.5e5) when thresh < 0
     assert TESS_SAT_RATE_E_PER_S == pytest.approx(7.5e4)

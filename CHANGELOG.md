@@ -2,6 +2,16 @@
 
 All notable changes to `halophot` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Physical pixel eligibility (`eligibility.py`, `masking.py`, `lightcurve.py`, `cli.py`)**: which pixels may carry weight is now decided by physical criteria upstream of the optimiser, which is unchanged (pure total variation on the simplex).
+  - `STRAP_COL` is no longer fatal: `DEFAULT_EXCLUDE_QUALITY` drops it (`LEGACY_EXCLUDE_QUALITY` restores the old set). The number of eligible strap-column pixels is reported.
+  - A halo-bearing floor replaces the fixed `minflux` cut. The median background-subtracted image is fitted with `h(r) = A r^-alpha + c0` over unsaturated, uncontaminated pixels (robust log-radius bin medians), and a pixel is eligible only inside `r_halo`, where `A r_halo^-alpha = halo_fraction * sky` (default 0.1). The sky is the median of `FLUX_BKG` or `sky_level`; with neither, a clear error is raised. `minflux` is now `None` (off) by default; `halo_fraction=None` switches the floor off.
+  - Catalogue contaminants are cut with a flux-fraction rule: a pixel is excluded when the predicted flux of all other catalogue stars divided by the observed median flux exceeds `contaminant_tolerance` (default 4e-3; `contaminant_tolerance()` gives the science-based value `sqrt(0.2) * sigma_phot / a_eff`). The catalogue is first registered to the image (shift, plus scale along a long axis). `contaminant_rule="local_contrast"` restores the old rule.
+  - Added `HaloMaskResult.eligibility` (pixels removed per criterion in order, profile and registration, eligible pixels by radius band) and, after optimisation, weight diagnostics (weight within 10 and 20 pixels and `r_halo`, on strap columns, on the brightest 5% of pixels, contaminant fraction of weighted flux, correlation with `POS_CORR1/2`). These are reported, never tuned to, and written to the primary FITS header by `halophot.write_lightcurve_fits`. New CLI options `--halo-fraction`, `--sky-level`, `--contaminant-rule`, `--contaminant-tolerance`; in `--hlsp-fits` mode `--minflux` is off unless given.
+  - Old behaviour: `exclude_quality=LEGACY_EXCLUDE_QUALITY, halo_fraction=None, contaminant_rule="local_contrast", minflux=-100.0`.
+
 ## [2.0.2] - 2026-12-17
 
 ### Added

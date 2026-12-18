@@ -65,7 +65,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "read_weightmap": ("._contract", "read_weightmap"),
     "read_weightmap_err": ("._contract", "read_weightmap_err"),
     "register_objective": (".objectives", "register_objective"),
-    "write_fits": ("._contract", "write_lightcurve_fits"),
+    "write_fits": (".lightcurve", "write_lightcurve_fits"),
     # Backwards-compatible contract / precision / helper attributes (not in __all__)
     "BkgCovariance": ("._contract", "BkgCovariance"),
     "HALOCVER": ("._contract", "HALOCVER"),
@@ -91,7 +91,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "remove_stars": (".masking", "remove_stars"),
     "resolve_cache_dir": ("._contract", "resolve_cache_dir"),
     "run_in": ("._precision", "run_in"),
-    "write_lightcurve_fits": ("._contract", "write_lightcurve_fits"),
+    "write_lightcurve_fits": (".lightcurve", "write_lightcurve_fits"),
 }
 
 
