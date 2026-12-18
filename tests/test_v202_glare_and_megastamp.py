@@ -15,6 +15,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from scipy.optimize import minimize
 
+from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot._contract import (
     HALOCVER,
     BkgCovariance,
@@ -27,12 +28,11 @@ from halophot.lightcurve import (
     _compute_bg_irls_weights,
     _load_tpf_auxiliary_views,
     compute_coherent_flux_err,
-    extract_halo_lightcurve,
 )
 from halophot.masking import (
+    LEGACY_EXCLUDE_QUALITY,
     MaskConfig,
     _resolve_tpf_wcs,
-    build_halo_masks,
 )
 from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
 from halophot.optimise import (
@@ -299,7 +299,12 @@ def test_bkg_used_fallback_bkgsub_true_and_wls_overlap_crosscov_monte_carlo(tmp_
 
     with warnings.catch_warnings(record=True) as rec_f:
         warnings.simplefilter("always")
-        lc = extract_halo_lightcurve(f_path, normalize=False, maxiter=400)
+        lc = extract_halo_lightcurve(
+            f_path,
+            normalize=False,
+            maxiter=400,
+            exclude_quality=LEGACY_EXCLUDE_QUALITY,  # the narrow stamp is strapped on both sides
+        )
     assert any(
         issubclass(w.category, UserWarning)
         and "bkgsub=True background subtraction was fitted" in str(w.message)

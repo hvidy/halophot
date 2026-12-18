@@ -17,7 +17,7 @@ from astropy.wcs import WCS
 from lightkurve.targetpixelfile import TargetPixelFile
 from scipy.signal import savgol_filter
 
-from ._contract import resolve_cache_dir, write_lightcurve_fits
+from ._contract import resolve_cache_dir
 from .halo_tools import (
     diff_1,
     do_lc,
@@ -29,7 +29,7 @@ from .halo_tools import (
     stitch,
     translate_greek,
 )
-from .lightcurve import extract_halo_lightcurve
+from .lightcurve import extract_halo_lightcurve, write_lightcurve_fits
 from .masking import _estimate_target_mag
 from .optimise import cadence_scaled_savgol_window
 
@@ -166,7 +166,33 @@ def build_parser() -> ArgumentParser:
         "--minflux",
         type=float,
         default=None,
-        help="Minimum flux to include (defaults to -100.0 in --hlsp-fits mode, 100.0 in legacy mode)",
+        help="Minimum flux to include (off by default in --hlsp-fits mode, where the halo-bearing floor applies; 100.0 in legacy mode)",
+    )
+    ap.add_argument(
+        "--halo-fraction",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: a pixel is eligible out to the radius where the fitted halo falls "
+        "to this fraction of the sky (default 0.1; 0 switches the halo-bearing floor off)",
+    )
+    ap.add_argument(
+        "--sky-level",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: sky level in e-/s per pixel, used when the file has no FLUX_BKG column",
+    )
+    ap.add_argument(
+        "--contaminant-rule",
+        choices=("flux_fraction", "local_contrast"),
+        default=None,
+        help="--hlsp-fits mode: how catalogue stars are masked (default flux_fraction; "
+        "local_contrast is the pre-2.1 rule)",
+    )
+    ap.add_argument(
+        "--contaminant-tolerance",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: largest allowed contaminant-to-observed flux ratio (default 4e-3)",
     )
     ap.add_argument(
         "--thresh",
@@ -406,7 +432,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 UserWarning,
                 stacklevel=2,
             )
-        eff_minflux = -100.0 if args.minflux is None else float(args.minflux)
+        eff_minflux = None if args.minflux is None else float(args.minflux)
         eff_thresh = -1.0 if args.thresh is None else float(args.thresh)
 
         tpf_lk = lk.read(fname, quality_bitmask=args.bitmask)
@@ -483,6 +509,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
         rr_tuple = (float(args.rr[0]), float(args.rr[1])) if args.rr is not None else None
+        eligibility_kwargs: dict[str, object] = {}
+        if args.halo_fraction is not None:
+            eligibility_kwargs["halo_fraction"] = (
+                None if args.halo_fraction <= 0 else float(args.halo_fraction)
+            )
+        if args.sky_level is not None:
+            eligibility_kwargs["sky_level"] = float(args.sky_level)
+        if args.contaminant_rule is not None:
+            eligibility_kwargs["contaminant_rule"] = args.contaminant_rule
+        if args.contaminant_tolerance is not None:
+            eligibility_kwargs["contaminant_tolerance"] = float(args.contaminant_tolerance)
         lc = extract_halo_lightcurve(
             tpf_lk,
             rr=rr_tuple,
@@ -501,6 +538,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             cache_dir=resolved_cache_dir,
             strict_hpc=args.strict_hpc,
             compute_uncertainty=args.uncertainty,
+            **eligibility_kwargs,
         )
         out_fits = join(args.save_dir, f"{args.name}_halo_lc_{args.objective}.fits")
         write_lightcurve_fits(lc, out_fits, overwrite=True)
