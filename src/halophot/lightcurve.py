@@ -98,9 +98,13 @@ class HaloQuality(IntFlag):
     PIXEL_REPAIRED = 8
     #: Dropped before masking: non-finite time or an excluded TESS ``QUALITY`` bit.
     INPUT_EXCLUDED = 16
-    #: Dropped by the masking stage for a reason it did not itemise (for example
-    #: a non-finite or glitching halo pixel, or a pointing outlier).
+    #: Dropped by the masking stage without a stated cause. A safety net so that
+    #: every missing cadence carries a bit; ``build_halo_masks`` itemises all its cuts.
     MASK_DROPPED = 32
+    #: Dropped: a halo pixel was non-finite or below ``minflux`` at this cadence.
+    PIXEL_GLITCH = 64
+    #: Dropped: pointing far from the median, or a non-finite ``POS_CORR``.
+    POINTING_OUTLIER = 128
 
 
 # Solver diagnostics stored in ``lc.meta`` and written to the primary header.
@@ -124,7 +128,15 @@ _SOLVER_HEADER_CARDS: tuple[tuple[str, str], ...] = (
 )
 _HALO_QUALITY_COMMENT = (
     "HALO_QUALITY bits: 1 glare, 2 cosmic-ray cadence, 4 sigma-clip outlier, "
-    "8 pixel repaired, 16 excluded on input, 32 dropped by masking (other)"
+    "8 pixel repaired, 16 excluded on input, 32 dropped (cause not stated), "
+    "64 bad halo pixel, 128 pointing outlier"
+)
+# Which ``HaloMaskResult`` field reports which kind of dropped cadence.
+_MASK_STEP_BITS: tuple[tuple[str, HaloQuality], ...] = (
+    ("pointing_cadence_mask", HaloQuality.POINTING_OUTLIER),
+    ("glare_cadence_mask", HaloQuality.GLARE),
+    ("glitch_cadence_mask", HaloQuality.PIXEL_GLITCH),
+    ("cosmic_ray_cadence_mask", HaloQuality.COSMIC_RAY_CADENCE),
 )
 # Worst first, to pick which segment's solver diagnostics describe a stitched light curve.
 _EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt")
@@ -1295,18 +1307,16 @@ def _halo_quality_flags(
     ``mask_res`` is what it returned. ``inlier_active`` and ``repaired_active``
     are boolean, one entry per active cadence (``act_idx``).
 
-    The masking stage reports a single combined ``cadence_mask``. If it also
-    reports ``glare_cadence_mask`` and ``cosmic_ray_cadence_mask`` (``True``
-    where that step dropped the cadence) those get their own bits; any dropped
-    cadence it does not account for is flagged ``MASK_DROPPED``.
+    Each cut the masking stage reports (``pointing_cadence_mask``,
+    ``glare_cadence_mask``, ``glitch_cadence_mask``, ``cosmic_ray_cadence_mask``:
+    ``True`` where that step dropped the cadence) gets its own bit. A dropped
+    cadence that none of them accounts for is flagged ``MASK_DROPPED``, so a
+    missing cadence is never left without a reason.
     """
     flags = np.zeros(n_cad, dtype=np.int32)
     explained = ~np.asarray(input_ok, dtype=bool)
     flags[explained] |= int(HaloQuality.INPUT_EXCLUDED)
-    for attr, bit in (
-        ("glare_cadence_mask", HaloQuality.GLARE),
-        ("cosmic_ray_cadence_mask", HaloQuality.COSMIC_RAY_CADENCE),
-    ):
+    for attr, bit in _MASK_STEP_BITS:
         step_dropped = getattr(mask_res, attr, None)
         if step_dropped is not None:
             step_dropped = np.asarray(step_dropped, dtype=bool)

@@ -25,6 +25,7 @@ from halophot.lightcurve import (
     compute_coherent_flux_err,
     extract_halo_lightcurve,
 )
+from halophot.masking import build_halo_masks
 from halophot.optimise import EXIT_REASONS, optimise_halo
 
 DT_20S = 20.0 / 86400.0
@@ -33,6 +34,8 @@ DROPPED = (
     | HaloQuality.COSMIC_RAY_CADENCE
     | HaloQuality.INPUT_EXCLUDED
     | HaloQuality.MASK_DROPPED
+    | HaloQuality.PIXEL_GLITCH
+    | HaloQuality.POINTING_OUTLIER
 )
 
 
@@ -154,19 +157,58 @@ def test_sigclip_warns_when_pass_one_runs_out_of_iterations() -> None:
 
 
 def _flagged_cube(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """A 20-s stamp with a glare block, a coherent flare and one small cosmic-ray hit."""
+    """A 20-s stamp with glare, a flare, a small and a large cosmic ray, and a bad pixel."""
     n_cad = 600
     rr, cc = np.mgrid[0:6, 0:6]
     img = 300.0 + 2700.0 * np.exp(-((rr - 2.5) ** 2 + (cc - 2.5) ** 2) / 8.0)
     cube = img[None, :, :] + rng.normal(0.0, 5.0, size=(n_cad, 6, 6))
     cube[50:70] += 40_000.0  # scattered light lifts the whole stamp: glare
     cube[300:303] *= 1.05  # every pixel brightens together: a stellar flare
-    cube[400, 0, 0] += 400.0  # one faint pixel jumps alone: a cosmic ray
+    cube[400, 0, 0] += 400.0  # one faint pixel jumps alone: a cosmic ray, repairable
+    cube[500, 2, 3] += 3000.0  # a hit of several per cent of the stamp: cadence dropped
+    cube[520, 1, 1] = np.nan  # a halo pixel with no value at one cadence
     return cube, 3000.0 + np.arange(n_cad) * DT_20S
 
 
+def test_build_halo_masks_itemises_every_dropped_cadence() -> None:
+    """Each cut reports its own cadences; together they explain the combined mask exactly."""
+    cube, times = _flagged_cube(np.random.default_rng(15))
+    n_cad = cube.shape[0]
+    input_ok = np.ones(n_cad, dtype=bool)
+    input_ok[10] = False  # as if excluded by a QUALITY flag
+    pointing = np.zeros(n_cad)
+    pointing[30] = 8.0  # eight pixels off the median pointing
+
+    res = build_halo_masks(
+        cube,
+        cadence_quality_mask=input_ok,
+        pos_corr1=pointing,
+        pos_corr2=np.zeros(n_cad),
+        bkgsub=False,  # a raw cube: the sky is still in the pixels, as glare detection expects
+        mission="TESS",
+        dt_days=DT_20S,
+        times=times,
+    )
+    assert np.array_equal(np.flatnonzero(res.pointing_cadence_mask), [30])
+    assert np.array_equal(np.flatnonzero(res.glare_cadence_mask), np.arange(50, 70))
+    assert np.array_equal(np.flatnonzero(res.glitch_cadence_mask), [520])
+    assert np.array_equal(np.flatnonzero(res.cosmic_ray_cadence_mask), [500])
+
+    steps = np.vstack(
+        [
+            ~input_ok,
+            res.pointing_cadence_mask,
+            res.glare_cadence_mask,
+            res.glitch_cadence_mask,
+            res.cosmic_ray_cadence_mask,
+        ]
+    )
+    assert int(np.max(np.sum(steps, axis=0))) == 1  # one cause per dropped cadence
+    assert np.array_equal(np.any(steps, axis=0), ~res.cadence_mask)  # and none unexplained
+
+
 def test_halo_quality_separates_masked_clipped_and_repaired_cadences(tmp_path: Path) -> None:
-    """A masked block, sigma-clip outliers and a repaired cadence get different bits."""
+    """Glare, cosmic-ray and bad-pixel drops, sigma-clip outliers and repairs get different bits."""
     cube, times = _flagged_cube(np.random.default_rng(15))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # the short fit is not the subject here
@@ -177,10 +219,13 @@ def test_halo_quality_separates_masked_clipped_and_repaired_cadences(tmp_path: P
     inlier = np.asarray(lc["inlier_mask"], dtype=bool)
     assert flags.shape == flux.shape
 
-    # The glare block is dropped (NaN) by the masking stage and is not a sigma-clip outlier.
+    # The glare block is dropped (NaN) and says glare, not sigma clipping.
     assert np.all(np.isnan(flux[50:70]))
-    assert np.all(flags[50:70] & int(HaloQuality.GLARE | HaloQuality.MASK_DROPPED))
-    assert not np.any(flags[50:70] & int(HaloQuality.SIGCLIP_OUTLIER))
+    assert np.all(flags[50:70] == int(HaloQuality.GLARE))
+    # The other two missing cadences each give their own, different reason.
+    assert np.isnan(flux[500]) and flags[500] == int(HaloQuality.COSMIC_RAY_CADENCE)
+    assert np.isnan(flux[520]) and flags[520] == int(HaloQuality.PIXEL_GLITCH)
+    assert not np.any(flags & int(HaloQuality.MASK_DROPPED))  # nothing left unexplained
     # The flare is kept with a finite flux and flagged only as a sigma-clip outlier.
     assert np.all(np.isfinite(flux[300:303]))
     assert np.all(flags[300:303] == int(HaloQuality.SIGCLIP_OUTLIER))
@@ -188,8 +233,9 @@ def test_halo_quality_separates_masked_clipped_and_repaired_cadences(tmp_path: P
     assert np.isfinite(flux[400]) and flags[400] & int(HaloQuality.PIXEL_REPAIRED)
     assert int(lc.meta["NCRPIX"]) >= 1
 
-    # ``inlier_mask`` alone could not tell these apart: both are ``False`` there.
+    # ``inlier_mask`` alone could not tell these apart: all are ``False`` there.
     assert not np.any(inlier[50:70]) and not np.any(inlier[300:303])
+    assert not inlier[500] and not inlier[520]
     # Every missing cadence carries a "dropped" bit, and no kept cadence does.
     assert np.array_equal(np.isnan(flux), (flags & int(DROPPED)) != 0)
     not_fitted = (flags & int(DROPPED | HaloQuality.SIGCLIP_OUTLIER)) != 0
@@ -211,7 +257,7 @@ def test_halo_quality_separates_masked_clipped_and_repaired_cadences(tmp_path: P
         assert header["NCRPIX"] == lc.meta["NCRPIX"]
 
 
-def test_halo_quality_names_glare_and_cosmic_ray_drops_when_the_masks_report_them() -> None:
+def test_halo_quality_gives_each_reported_cause_its_own_bit() -> None:
     """Each cause the masking stage reports gets its own bit; unreported drops get the generic one."""
     n_cad = 12
     input_ok = np.ones(n_cad, dtype=bool)
@@ -220,7 +266,11 @@ def test_halo_quality_names_glare_and_cosmic_ray_drops_when_the_masks_report_the
     glare[2:4] = True
     cosmic = np.zeros(n_cad, dtype=bool)
     cosmic[5] = True
-    cadence_mask = input_ok & ~glare & ~cosmic
+    glitch = np.zeros(n_cad, dtype=bool)
+    glitch[6] = True
+    pointing = np.zeros(n_cad, dtype=bool)
+    pointing[8] = True
+    cadence_mask = input_ok & ~glare & ~cosmic & ~glitch & ~pointing
     cadence_mask[7] = False  # dropped for a reason the stage does not itemise
     act_idx = np.flatnonzero(cadence_mask)
     inlier_active = np.ones(act_idx.size, dtype=bool)
@@ -234,21 +284,27 @@ def test_halo_quality_names_glare_and_cosmic_ray_drops_when_the_masks_report_the
     }
 
     itemised = types.SimpleNamespace(
-        cadence_mask=cadence_mask, glare_cadence_mask=glare, cosmic_ray_cadence_mask=cosmic
+        cadence_mask=cadence_mask,
+        glare_cadence_mask=glare,
+        cosmic_ray_cadence_mask=cosmic,
+        glitch_cadence_mask=glitch,
+        pointing_cadence_mask=pointing,
     )
     flags = _halo_quality_flags(n_cad, mask_res=itemised, **common)
     assert flags[0] == HaloQuality.INPUT_EXCLUDED
     assert np.all(flags[2:4] == HaloQuality.GLARE)
     assert flags[5] == HaloQuality.COSMIC_RAY_CADENCE
+    assert flags[6] == HaloQuality.PIXEL_GLITCH
     assert flags[7] == HaloQuality.MASK_DROPPED
+    assert flags[8] == HaloQuality.POINTING_OUTLIER
     assert flags[9] == HaloQuality.SIGCLIP_OUTLIER
     assert flags[10] == HaloQuality.PIXEL_REPAIRED
-    assert np.all(flags[[1, 4, 6, 8, 11]] == HaloQuality.NONE)
+    assert np.all(flags[[1, 4, 11]] == HaloQuality.NONE)
 
-    # Today's masking stage returns only the combined mask: nothing is mislabelled.
+    # A mask result that reports only the combined mask is never mislabelled.
     combined = types.SimpleNamespace(cadence_mask=cadence_mask)
     lumped = _halo_quality_flags(n_cad, mask_res=combined, **common)
-    assert np.all(lumped[[2, 3, 5, 7]] == HaloQuality.MASK_DROPPED)
+    assert np.all(lumped[[2, 3, 5, 6, 7, 8]] == HaloQuality.MASK_DROPPED)
     assert lumped[0] == HaloQuality.INPUT_EXCLUDED
 
 
