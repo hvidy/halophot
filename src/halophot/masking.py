@@ -44,7 +44,7 @@ from erfa import ErfaWarning
 from scipy import ndimage
 from scipy.special import erfinv
 
-from ._contract import PixelQuality, resolve_cache_dir
+from ._contract import PixelQuality, read_bkgsub_state, resolve_cache_dir
 
 __all__ = [
     "DEFAULT_EXCLUDE_QUALITY",
@@ -74,7 +74,12 @@ KEPLER_SAT_RATE_E_PER_S: float = 1.0e6 / 6.02  # 1.661e5 e-/s (Van Cleve & Caldw
 _DETECTOR_PRF_SIGMA_PIX: float = float(0.5 / (math.sqrt(2.0) * erfinv(math.sqrt(0.5))))
 _OPTICAL_CORE_SIGMA_ARCSEC: float = 2.0
 _ZODIACAL_SKY_MU_MAG_ARCSEC2: float = 22.0
-_HALO_WING_CONTRAST_MAG: float = 10.0
+_LOCAL_CONTRAST_MAG: float = 7.5  # mask stars brighter than 1e-3 of the local wing flux
+_KEPLER_ZP_MAG: float = 25.3  # Kp of a 1 e-/s source
+_TESS_ZP_MAG: float = 20.44  # T of a 1 e-/s source (Vanderspek et al. 2018)
+_CROWDING_MAX_MASKED_FRAC: float = 0.70
+_CROWDING_STEP_MAG: float = 0.5
+_CROWDING_FLOOR_MAG: float = 11.0
 _MASK_CHUNK_CADENCES: int = 4096
 
 _MAG_CANDIDATES: tuple[str, ...] = (
@@ -111,6 +116,7 @@ class MaskConfig:
     mag_limit: float | None = None
     star_radius_pix: float | None = None
     exclude_zero_mean_sky: bool = True
+    mask_cosmic_rays: bool = True
 
 
 @dataclass(frozen=True)
@@ -267,12 +273,53 @@ def _resolve_cadence_exposure_sec(tpf: Any, dt_days: float) -> float:
     return max(float(dt_days) * 86400.0, 1.0)
 
 
+_CRITERIA_MAG_COLUMNS: dict[str, tuple[str, str]] = {
+    "tic": ("TIC", "Tmag"),
+    "gaia": ("Gaia", "phot_g_mean_mag"),
+}
+
+
+def _run_catalog_query(
+    catalogs: Any,
+    center: SkyCoord,
+    radius_deg: float,
+    *,
+    catalog: str,
+    max_mag: float | None,
+) -> Table:
+    """Query MAST, pushing a ``max_mag`` cut server-side for TIC/Gaia when possible.
+
+    A 5-degree bleed-stamp cone holds millions of faint ``G ~ 20`` stars, so a
+    finite ``max_mag`` is sent as a ``query_criteria`` magnitude range. Any
+    failure there (unsupported catalogue, renamed column, or a stub client
+    without ``query_criteria``) falls back to the unfiltered ``query_region``.
+    """
+    crit = _CRITERIA_MAG_COLUMNS.get(catalog.strip().lower())
+    criteria_fn = getattr(catalogs, "query_criteria", None)
+    use_criteria = (
+        crit is not None and callable(criteria_fn) and max_mag is not None and math.isfinite(max_mag)
+    )
+    if use_criteria:
+        assert crit is not None and max_mag is not None
+        cat_name, mag_col = crit
+        # Unsupported criteria or renamed column: fall back to a plain cone search below.
+        with contextlib.suppress(Exception):
+            return criteria_fn(
+                coordinates=center,
+                radius=radius_deg * u.deg,
+                catalog=cat_name,
+                **{mag_col: [-5.0, float(max_mag)]},
+            )
+    return catalogs.query_region(center, radius=radius_deg * u.deg, catalog=catalog)
+
+
 def _query_mast_region(
     center: SkyCoord,
     radius_deg: float,
     *,
     catalog: str = "TIC",
     cache_dir: Path | None = None,
+    max_mag: float | None = None,
 ) -> Table:
     try:
         from astroquery.mast import Catalogs
@@ -282,14 +329,17 @@ def _query_mast_region(
             "Install it with `pip install astroquery` or pass a pre-cached `catalog_table`."
         ) from exc
 
+    def _query() -> Table:
+        return _run_catalog_query(Catalogs, center, radius_deg, catalog=catalog, max_mag=max_mag)
+
     if cache_dir is None:
-        return Catalogs.query_region(center, radius=radius_deg * u.deg, catalog=catalog)
+        return _query()
 
     if hasattr(Catalogs, "_cache_location"):
         prev_private = Catalogs._cache_location
         try:
             Catalogs.cache_location = str(cache_dir)
-            return Catalogs.query_region(center, radius=radius_deg * u.deg, catalog=catalog)
+            return _query()
         finally:
             if prev_private is None:
                 reset_fn = getattr(Catalogs, "reset_cache_location", None)
@@ -304,7 +354,7 @@ def _query_mast_region(
     prev_cache = getattr(Catalogs, "cache_location", missing)
     try:
         Catalogs.cache_location = str(cache_dir)
-        return Catalogs.query_region(center, radius=radius_deg * u.deg, catalog=catalog)
+        return _query()
     finally:
         if prev_cache is missing:
             with contextlib.suppress(AttributeError):
@@ -473,7 +523,8 @@ def _estimate_target_mag(
                     except (AttributeError, KeyError):
                         tpf_mission = None
                     eff_mission = mission if mission is not None else tpf_mission
-                    zp = 25.3 if str(eff_mission or "").upper() in ("KEPLER", "K2") else 20.44
+                    kepler = str(eff_mission or "").upper() in ("KEPLER", "K2")
+                    zp = _KEPLER_ZP_MAG if kepler else _TESS_ZP_MAG
                     return float(zp - 2.5 * math.log10(sum_pos))
     return None
 
@@ -493,8 +544,23 @@ def mask_background_stars(
     radius_pix: float | None = None,
     obs_time: Time | str | float | None = None,
     catalog: str = "TIC",
+    local_flux_2d: np.ndarray | None = None,
+    mission: str | None = None,
 ) -> np.ndarray:
-    """Construct a ``(ny, nx)`` boolean mask of background stars projected via ``wcs``."""
+    """Construct a ``(ny, nx)`` boolean mask of background stars projected via ``wcs``.
+
+    With an explicit ``mag_limit`` every catalogue star brighter than it is
+    masked. Otherwise the faint limit is local: stars are pre-filtered at the
+    zodiacal sky surface brightness per pixel (about 14.6 mag for *TESS*, 18.2
+    mag for *Kepler*/*K2*), and when ``local_flux_2d`` (the median total
+    e-/s image, shape ``(ny, nx)``) is given, each star is masked only if it
+    is within 7.5 mag of the smoothed flux at its own position. A bright
+    target's wing therefore hides faint stars near the core, while faint
+    eclipsing binaries hundreds of rows down a bleed stamp are still masked.
+    A crowding guard keeps at least 30% of unsaturated pixels unmasked.
+    ``mission`` selects the *Kepler*/*TESS* zero point and saturation rate
+    (inferred from the plate scale when ``None``).
+    """
     ny, nx = int(shape[0]), int(shape[1])
     if ny < 1 or nx < 1:
         raise ValueError(f"Invalid stamp shape {shape}; expected positive (ny, nx).")
@@ -504,6 +570,13 @@ def mask_background_stars(
     pix_scale_arcsec = _wcs_pixel_scale_arcsec(wcs)
     sigma_prf_pix = math.hypot(_OPTICAL_CORE_SIGMA_ARCSEC / pix_scale_arcsec, _DETECTOR_PRF_SIGMA_PIX)
     resolved_obs_time = _coerce_obs_time(obs_time, wcs)
+    sky_mag_limit = _ZODIACAL_SKY_MU_MAG_ARCSEC2 - 2.5 * math.log10(
+        max(pix_scale_arcsec**2, 1e-6) / 0.50
+    )
+    if local_flux_2d is not None and np.shape(local_flux_2d) != (ny, nx):
+        raise ValueError(
+            f"local_flux_2d shape {np.shape(local_flux_2d)} does not match stamp shape {(ny, nx)}."
+        )
 
     if catalog_table is None:
         if offline:
@@ -524,6 +597,7 @@ def mask_background_stars(
             sep_deg,
             catalog=catalog,
             cache_dir=resolved_cache,
+            max_mag=float(mag_limit) if mag_limit is not None else sky_mag_limit,
         )
     else:
         tbl = _load_catalog_table(catalog_table)
@@ -651,69 +725,194 @@ def mask_background_stars(
 
     if len(coords_obs) == 0:
         return out_mask
+    if radius_pix is not None and radius_pix <= 0.0:
+        raise ValueError(f"radius_pix must be > 0, got {radius_pix!r}.")
 
-    sky_mag_limit = _ZODIACAL_SKY_MU_MAG_ARCSEC2 - 2.5 * math.log10(
-        max(pix_scale_arcsec**2, 1e-6) / 0.50
-    )
-    if mag_limit is not None:
-        eff_mag_limit = float(mag_limit)
-    elif inferred_tgt_mag is not None and np.isfinite(inferred_tgt_mag):
-        eff_mag_limit = min(inferred_tgt_mag + _HALO_WING_CONTRAST_MAG, sky_mag_limit)
-    else:
-        eff_mag_limit = sky_mag_limit
-
+    # Global pre-filter only: per-star limits are set below from the local wing flux.
+    pre_limit = float(mag_limit) if mag_limit is not None else sky_mag_limit
     if mag_vals is not None:
-        bright_enough = mag_vals <= eff_mag_limit
+        bright_enough = mag_vals <= pre_limit
         if not np.any(bright_enough):
             return out_mask
         coords_obs = coords_obs[bright_enough]
         mag_vals = mag_vals[bright_enough]
 
+    stars = _project_stars(
+        wcs,
+        coords_obs,
+        mag_vals,
+        primary_sky_obs=primary_sky_obs if target_exclusion_arcsec is None else None,
+        blend_sep_arcsec=max(1.5 * pix_scale_arcsec, 2.0 * sigma_prf_pix * pix_scale_arcsec),
+    )
+
+    def _render(faint_lim: float | np.ndarray) -> np.ndarray:
+        return _star_disc_mask(
+            stars, faint_lim, shape=(ny, nx), sigma_prf_pix=sigma_prf_pix, radius_pix=radius_pix
+        )
+
+    if mag_limit is not None:
+        return _render(float(mag_limit))
+    kepler_like = _is_kepler_like(mission, pix_scale_arcsec)
+    local_lim = (
+        _local_contrast_limits(
+            stars.col, stars.row, local_flux_2d, zp=_KEPLER_ZP_MAG if kepler_like else _TESS_ZP_MAG
+        )
+        if local_flux_2d is not None
+        else np.full(stars.col.shape, np.inf, dtype=np.float64)
+    )
+    sat_rate = KEPLER_SAT_RATE_E_PER_S if kepler_like else TESS_SAT_RATE_E_PER_S
+    return _crowding_guarded_mask(
+        _render,
+        local_lim,
+        sky_mag_limit=sky_mag_limit,
+        eligible=_unsaturated_pixels((ny, nx), local_flux_2d, sat_rate),
+        apply_guard=(local_flux_2d is not None or ny * nx >= 100) and stars.mag is not None,
+    )
+
+
+@dataclass(frozen=True)
+class _ProjectedStars:
+    """Catalogue stars projected onto the stamp, with blend geometry relative to the primary."""
+
+    col: np.ndarray
+    row: np.ndarray
+    mag: np.ndarray | None
+    near_primary: np.ndarray | None = None
+    dist_to_target: np.ndarray | None = None
+
+
+def _project_stars(
+    wcs: WCS,
+    coords_obs: SkyCoord,
+    mag_vals: np.ndarray | None,
+    *,
+    primary_sky_obs: SkyCoord | None,
+    blend_sep_arcsec: float,
+) -> _ProjectedStars:
+    """Project ``coords_obs`` to pixels and record which stars are blends of the primary."""
     col_pix, row_pix = wcs.celestial.world_to_pixel(coords_obs)
     col_pix = np.atleast_1d(np.asarray(col_pix, dtype=np.float64))
     row_pix = np.atleast_1d(np.asarray(row_pix, dtype=np.float64))
+    if primary_sky_obs is None:
+        return _ProjectedStars(col_pix, row_pix, mag_vals)
+    near_primary = np.atleast_1d(coords_obs.separation(primary_sky_obs).arcsec < blend_sep_arcsec)
+    tgt_col, tgt_row = wcs.celestial.world_to_pixel(primary_sky_obs)
+    dist = np.hypot(col_pix - float(tgt_col), row_pix - float(tgt_row))
+    return _ProjectedStars(col_pix, row_pix, mag_vals, near_primary, dist)
 
+
+def _star_disc_mask(
+    stars: _ProjectedStars,
+    faint_lim: float | np.ndarray,
+    *,
+    shape: tuple[int, int],
+    sigma_prf_pix: float,
+    radius_pix: float | None,
+) -> np.ndarray:
+    """Render Gaussian-PRF discs for stars brighter than the per-star ``faint_lim``.
+
+    The disc radius is where a star of magnitude ``m`` falls to the flux of a
+    star at the limit, ``r^2 = 2 sigma^2 ln(10) / 2.5 * (faint_lim - m) + 0.5``.
+    Stars close enough to the primary that their disc would swallow it are
+    treated as blends and skipped, so the target core is never self-masked.
+    """
+    ny, nx = shape
+    out = np.zeros(shape, dtype=bool)
+    keep = np.isfinite(stars.col) & np.isfinite(stars.row)
+    if stars.mag is not None:
+        lim = np.broadcast_to(np.asarray(faint_lim, dtype=np.float64), stars.mag.shape)
+        keep &= stars.mag <= lim
     if radius_pix is not None:
-        if radius_pix <= 0.0:
-            raise ValueError(f"radius_pix must be > 0, got {radius_pix!r}.")
-        radii = np.full(col_pix.shape, float(radius_pix), dtype=np.float64)
-    elif mag_vals is not None:
-        delta_m = np.maximum(eff_mag_limit - mag_vals, 0.0)
+        radii = np.full(stars.col.shape, float(radius_pix), dtype=np.float64)
+    elif stars.mag is not None:
+        delta_m = np.maximum(lim - stars.mag, 0.0)
         radii = np.sqrt(2.0 * (sigma_prf_pix**2) * (math.log(10.0) / 2.5) * delta_m + 0.5)
     else:
-        radii = np.full(col_pix.shape, max(2.0 * sigma_prf_pix, 1.0), dtype=np.float64)
+        radii = np.full(stars.col.shape, max(2.0 * sigma_prf_pix, 1.0), dtype=np.float64)
+    if stars.near_primary is not None and stars.dist_to_target is not None:
+        keep &= ~(stars.near_primary & (stars.dist_to_target <= radii))
 
-    if target_exclusion_arcsec is None and primary_sky_obs is not None:
-        blend_sep_arcsec = max(1.5 * pix_scale_arcsec, 2.0 * sigma_prf_pix * pix_scale_arcsec)
-        sep_from_primary = coords_obs.separation(primary_sky_obs).arcsec
-        tgt_col_p, tgt_row_p = wcs.celestial.world_to_pixel(primary_sky_obs)
-        dist_to_target_pix = np.hypot(col_pix - float(tgt_col_p), row_pix - float(tgt_row_p))
-        engulfs_target = (sep_from_primary < blend_sep_arcsec) & (dist_to_target_pix <= radii)
-        if np.any(engulfs_target):
-            keep_non_blend = ~engulfs_target
-            if not np.any(keep_non_blend):
-                return out_mask
-            col_pix = col_pix[keep_non_blend]
-            row_pix = row_pix[keep_non_blend]
-            radii = radii[keep_non_blend]
+    for c_s, r_s, rad in zip(stars.col[keep], stars.row[keep], radii[keep], strict=True):
+        r0, r1 = max(math.floor(r_s - rad), 0), min(math.ceil(r_s + rad), ny - 1)
+        c0, c1 = max(math.floor(c_s - rad), 0), min(math.ceil(c_s + rad), nx - 1)
+        if r0 > r1 or c0 > c1:
+            continue
+        yy, xx = np.ogrid[r0 : r1 + 1, c0 : c1 + 1]
+        out[r0 : r1 + 1, c0 : c1 + 1] |= (xx - c_s) ** 2 + (yy - r_s) ** 2 <= rad**2
+    return out
 
-    max_r = float(np.max(radii))
-    in_box = (
-        np.isfinite(col_pix)
-        & np.isfinite(row_pix)
-        & (col_pix >= -max_r)
-        & (col_pix <= (nx - 1) + max_r)
-        & (row_pix >= -max_r)
-        & (row_pix <= (ny - 1) + max_r)
-    )
-    if not np.any(in_box):
-        return out_mask
 
-    yy, xx = np.mgrid[0:ny, 0:nx]
-    for c_s, r_s, rad_s in zip(col_pix[in_box], row_pix[in_box], radii[in_box], strict=True):
-        out_mask |= (xx - c_s) ** 2 + (yy - r_s) ** 2 <= rad_s**2
+def _is_kepler_like(mission: str | None, pix_scale_arcsec: float) -> bool:
+    """Return ``True`` for *Kepler*/*K2* (by name, else by a ``< 10''`` plate scale)."""
+    if mission is not None and str(mission).strip():
+        return str(mission).strip().upper() in ("KEPLER", "K2")
+    return pix_scale_arcsec < 10.0
 
-    return out_mask
+
+def _local_contrast_limits(
+    col_pix: np.ndarray,
+    row_pix: np.ndarray,
+    local_flux_2d: np.ndarray,
+    *,
+    zp: float,
+) -> np.ndarray:
+    """Per-star faint limit ``m_loc + 7.5`` from the local wing surface brightness.
+
+    ``local_flux_2d`` (e-/s per pixel) is median-filtered over 5x5 pixels so a
+    contaminant's own peak cannot raise its local background and hide itself.
+    Each star reads the nearest in-bounds pixel, converts it to a surface
+    brightness ``m_loc = zp - 2.5 log10(max(F_loc, 1))``, and is kept if it is
+    within 7.5 mag (a ``1e-3`` flux ratio) of that pixel.
+    """
+    lf = np.asarray(local_flux_2d, dtype=np.float64)
+    clean = np.where(np.isfinite(lf), np.maximum(lf, 0.0), 0.0)
+    smooth = ndimage.median_filter(clean, size=5, mode="nearest")
+    ny, nx = smooth.shape
+    ci = np.clip(np.rint(np.nan_to_num(col_pix)), 0, nx - 1).astype(np.int64)
+    ri = np.clip(np.rint(np.nan_to_num(row_pix)), 0, ny - 1).astype(np.int64)
+    m_loc = zp - 2.5 * np.log10(np.maximum(smooth[ri, ci], 1.0))
+    return m_loc + _LOCAL_CONTRAST_MAG
+
+
+def _unsaturated_pixels(
+    shape: tuple[int, int], local_flux_2d: np.ndarray | None, sat_rate: float
+) -> np.ndarray:
+    """Finite unsaturated pixels used by the crowding guard (all pixels if unknown)."""
+    if local_flux_2d is None:
+        return np.ones(shape, dtype=bool)
+    lf = np.asarray(local_flux_2d, dtype=np.float64)
+    finite = np.isfinite(lf)
+    unsat = finite & (lf < sat_rate)
+    if np.any(unsat):
+        return unsat
+    return finite if np.any(finite) else np.ones(shape, dtype=bool)
+
+
+def _crowding_guarded_mask(
+    render: Any,
+    local_lim: np.ndarray,
+    *,
+    sky_mag_limit: float,
+    eligible: np.ndarray,
+    apply_guard: bool,
+) -> np.ndarray:
+    """Render the star mask, stepping the faint limit brighter if it would mask > 70%.
+
+    In crowded Galactic-plane fields a sky-limited cut can blank almost the
+    whole stamp. The cap is lowered in 0.5 mag steps (down to
+    ``min(11, sky_mag_limit)``) until at least 30% of the eligible pixels
+    remain unmasked.
+    """
+    floor = min(_CROWDING_FLOOR_MAG, sky_mag_limit)
+    mask = render(np.minimum(local_lim, sky_mag_limit))
+    if not apply_guard or not np.any(eligible):
+        return mask
+    cap, k = sky_mag_limit, 0
+    while float(np.mean(mask[eligible])) > _CROWDING_MAX_MASKED_FRAC and cap > floor:
+        k += 1
+        cap = max(sky_mag_limit - _CROWDING_STEP_MAG * k, floor)
+        mask = render(np.minimum(local_lim, cap))
+    return mask
 
 
 def _resolve_tpf_wcs(tpf: Any) -> WCS | None:
@@ -734,6 +933,56 @@ def _resolve_tpf_wcs(tpf: Any) -> WCS | None:
             if hdu2_wcs.has_celestial:
                 return hdu2_wcs
     return None
+
+
+def _median_rate_image(
+    flux_arr: np.ndarray,
+    *,
+    cad_idx: np.ndarray | None = None,
+    bkg_arr: np.ndarray | None = None,
+    bkgsub: bool = False,
+    flux_scale: float = 1.0,
+    bkg_scale: float = 1.0,
+) -> np.ndarray:
+    """Median total (background-restored) e-/s image from ~256 strided cadences.
+
+    Only the strided sample is copied to ``float64``, never the full cube. When
+    ``bkgsub`` is set the positive ``flux_bkg`` sky is added back so the image
+    measures the true local surface brightness seen by the detector.
+    """
+    idx = np.arange(flux_arr.shape[0]) if cad_idx is None else np.asarray(cad_idx)
+    idx = idx[:: max(1, idx.size // 256)]
+    out = np.full(flux_arr.shape[1:], np.nan, dtype=np.float64)
+    if idx.size == 0:
+        return out
+    sample = np.asarray(flux_arr[idx], dtype=np.float64) * float(flux_scale)
+    if bkgsub and bkg_arr is not None:
+        b_sample = np.asarray(bkg_arr[idx], dtype=np.float64) * float(bkg_scale)
+        sample = np.where(np.isfinite(b_sample), sample + np.maximum(b_sample, 0.0), sample)
+    any_fin = np.any(np.isfinite(sample), axis=0)
+    if np.any(any_fin):
+        out[any_fin] = np.nanmedian(sample[:, any_fin], axis=0)
+    return out
+
+
+def _tpf_local_flux_image(tpf: Any, flux_view: np.ndarray, flux_scale: float) -> np.ndarray:
+    """Median total e-/s image of a ``TargetPixelFile`` for local-contrast star masking."""
+    try:
+        fb_attr = getattr(tpf, "flux_bkg", None)
+    except (AttributeError, KeyError):
+        fb_attr = None
+    if fb_attr is None:
+        return _median_rate_image(flux_view, flux_scale=flux_scale)
+    bkg_view = np.asarray(fb_attr.value if hasattr(fb_attr, "value") else fb_attr)
+    bkg_unit = _resolve_tpf_column_unit(tpf, "FLUX_BKG", getattr(fb_attr, "unit", None))
+    bkg_scale = flux_scale if _is_integrated_count_unit(bkg_unit) else 1.0
+    return _median_rate_image(
+        flux_view,
+        bkg_arr=bkg_view,
+        bkgsub=read_bkgsub_state(tpf, warn_legacy_mundey=False),
+        flux_scale=flux_scale,
+        bkg_scale=bkg_scale,
+    )
 
 
 def _resolve_tpf_obs_time(tpf: Any) -> Time | None:
@@ -824,6 +1073,8 @@ def remove_stars(
             radius_pix=radius_pix,
             obs_time=resolved_obs_time,
             catalog=catalog,
+            local_flux_2d=_tpf_local_flux_image(tpf, flux_view, flux_scale),
+            mission=eff_mission_tpf,
         )
 
         copied_hdus = []
@@ -885,6 +1136,8 @@ def remove_stars(
         radius_pix=radius_pix,
         obs_time=obs_time,
         catalog=catalog,
+        local_flux_2d=_median_rate_image(arr),
+        mission=mission,
     )
     out = np.array(arr, dtype=np.result_type(arr.dtype, np.float32), copy=True)
     out[:, star_mask] = np.nan
@@ -980,6 +1233,152 @@ def _sample_sky_percentile(
     return cad_sky
 
 
+_GLARE_SPAN_MAX_PIX: int = 4096  # strided pixel budget for the per-cadence sky P95 - P05 span
+_GLARE_CHUNK_ELEMENTS: int = 4_000_000  # ~32 MB of float64 per streamed sky chunk
+_GLARE_GAP_REACH: int = 8  # cadences either side of a data gap treated as "near_gap"
+_GLARE_TIME_GAP_DAYS: float = 0.20
+_GLARE_MAX_FLOOD_FRAC: float = 0.45
+
+
+def _sample_sky_median_and_span(
+    src_arr: np.ndarray,
+    good_idx: np.ndarray,
+    sky_sel: np.ndarray,
+    span_sel: np.ndarray,
+    *,
+    src_scale: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stream per-cadence sky median over ``sky_sel`` and ``P95 - P05`` spread over ``span_sel``.
+
+    The spread pixels are spatially strided to at most ``_GLARE_SPAN_MAX_PIX``
+    and cadences are chunked so that a 1776-row 20-s stamp stays within tens of MB.
+    """
+    sky_r, sky_c = np.where(sky_sel)
+    span_r, span_c = np.where(span_sel)
+    stride = max(1, math.ceil(span_r.size / _GLARE_SPAN_MAX_PIX))
+    span_r, span_c = span_r[::stride], span_c[::stride]
+    rr, cc = np.concatenate([sky_r, span_r]), np.concatenate([sky_c, span_c])
+    n_sky = sky_r.size
+    cad_sky = np.full(good_idx.size, np.nan, dtype=np.float64)
+    cad_span = np.full(good_idx.size, np.nan, dtype=np.float64)
+    if n_sky == 0 or span_r.size == 0:
+        return cad_sky, cad_span
+    chunk = int(np.clip(_GLARE_CHUNK_ELEMENTS // rr.size, 16, _MASK_CHUNK_CADENCES))
+    for start in range(0, good_idx.size, chunk):
+        stop = min(start + chunk, good_idx.size)
+        sub = np.asarray(src_arr[good_idx[start:stop]][:, rr, cc], dtype=np.float64) * src_scale
+        sky_part, span_part = sub[:, :n_sky], sub[:, n_sky:]
+        fin_sky = np.any(np.isfinite(sky_part), axis=1)
+        if np.any(fin_sky):
+            cad_sky[start:stop][fin_sky] = np.nanmedian(sky_part[fin_sky], axis=1)
+        fin_span = np.any(np.isfinite(span_part), axis=1)
+        if np.any(fin_span):
+            p05, p95 = np.nanpercentile(span_part[fin_span], [5.0, 95.0], axis=1)
+            cad_span[start:stop][fin_span] = p95 - p05
+    return cad_sky, cad_span
+
+
+def _glare_near_gap(
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    probe_pix: np.ndarray,
+    *,
+    times: np.ndarray | None,
+) -> np.ndarray:
+    """Flag cadences within 8 positions of the orbit ends or any data gap.
+
+    Gaps are index jumps ``> 4`` in ``good_idx`` (frames already blanked by
+    ``mundey`` or dropped at perigee downlink), time jumps ``> 0.20 d``, and
+    frames whose ``flux_arr`` is all-``NaN`` on a small probe pixel set.
+    """
+    n = good_idx.size
+    edge = np.zeros(n, dtype=bool)
+    edge[: min(_GLARE_GAP_REACH, n)] = True
+    edge[max(n - _GLARE_GAP_REACH, 0) :] = True
+    jumps = np.diff(good_idx) > 4
+    if times is not None and np.shape(times) == np.shape(flux_arr)[:1]:
+        t_good = np.asarray(times, dtype=np.float64)[good_idx]
+        with np.errstate(invalid="ignore"):
+            jumps |= np.diff(t_good) > _GLARE_TIME_GAP_DAYS
+    gap_mark = np.zeros(n, dtype=bool)
+    gap_mark[:-1] |= jumps
+    gap_mark[1:] |= jumps
+    pr, pc = np.where(probe_pix)
+    if pr.size > 0:
+        sel = np.linspace(0, pr.size - 1, min(64, pr.size)).astype(np.int64)
+        for start in range(0, n, _MASK_CHUNK_CADENCES):
+            stop = min(start + _MASK_CHUNK_CADENCES, n)
+            probe = np.asarray(flux_arr[good_idx[start:stop]][:, pr[sel], pc[sel]])
+            gap_mark[start:stop] |= ~np.any(np.isfinite(probe), axis=1)
+    if np.any(gap_mark):
+        reach = np.ones(2 * _GLARE_GAP_REACH + 1, dtype=bool)
+        edge |= ndimage.binary_dilation(gap_mark, structure=reach)
+    return edge
+
+
+def _robust_quiet_baseline(values: np.ndarray) -> tuple[float, float]:
+    """Median and ``1.4826 * MAD`` over the quietest 75% of finite ``values``."""
+    fin = values[np.isfinite(values)]
+    if fin.size == 0:
+        return np.inf, 0.0
+    low = fin[fin <= np.percentile(fin, 75.0)]
+    med = float(np.median(low))
+    return med, float(1.4826 * np.median(np.abs(low - med)))
+
+
+def _hysteretic_glare_mask(
+    cad_sky: np.ndarray,
+    cad_span: np.ndarray,
+    near_gap: np.ndarray,
+    *,
+    sat_val: float,
+    p05_sky: float,
+) -> np.ndarray:
+    """Grow high-glare seeds into their rising/falling Earthshine shoulders.
+
+    Seeds are cadences whose median sky or spatial sky gradient (``P95 - P05``)
+    is far above the quiet-orbit baseline, with a lower bar next to data gaps
+    where perigee glare has already blanked the core of the event. Seeds are
+    then flood-filled through every contiguous moderately elevated cadence.
+    """
+    p50_sky, sig_sky = _robust_quiet_baseline(cad_sky)
+    p50_span, sig_span = _robust_quiet_baseline(cad_span)
+    fin = np.isfinite(cad_sky)
+    sky = np.where(fin, cad_sky, -np.inf)
+    span = np.where(np.isfinite(cad_span), cad_span, -np.inf)
+
+    def _above(vals: np.ndarray, base: float, sig: float, k: float, floor_frac: float) -> np.ndarray:
+        return vals >= base + max(k * sig, floor_frac * sat_val)
+
+    seed = fin & (sky >= max(0.20 * sat_val, p05_sky + 0.15 * sat_val))
+    seed |= _above(span, p50_span, sig_span, 15.0, 0.015)
+    seed |= near_gap & (
+        _above(sky, p50_sky, sig_sky, 8.0, 0.012) | _above(span, p50_span, sig_span, 8.0, 0.004)
+    )
+    shoulder = fin & (
+        _above(sky, p50_sky, sig_sky, 5.0, 0.006) | _above(span, p50_span, sig_span, 5.0, 0.0025)
+    )
+    if not np.any(seed):
+        return seed
+    grown = ndimage.binary_propagation(seed, mask=shoulder | seed)
+    if np.mean(grown) > _GLARE_MAX_FLOOD_FRAC and np.mean(seed) <= _GLARE_MAX_FLOOD_FRAC:
+        return seed
+    return grown
+
+
+def _target_neighbourhood(
+    base_finite_pix: np.ndarray, fin_counts: np.ndarray, sum_img: np.ndarray
+) -> np.ndarray:
+    """Pixels within 20 rows of the brightest mean-flux row (robust to single cosmic rays)."""
+    ny = base_finite_pix.shape[0]
+    row_has_fin = np.any(base_finite_pix, axis=1)
+    mean_img = np.where(fin_counts > 0, sum_img / np.maximum(fin_counts, 1), -np.inf)
+    safe_mean = np.where(base_finite_pix & np.isfinite(mean_img), mean_img, -np.inf)
+    row_peaks = np.where(row_has_fin, np.max(safe_mean, axis=1), -np.inf)
+    peak_row = int(np.argmax(row_peaks))
+    return base_finite_pix & (np.abs(np.arange(ny)[:, None] - peak_row) <= 20)
+
+
 def _detect_glare_cadences(
     flux_arr: np.ndarray,
     good_idx: np.ndarray,
@@ -994,79 +1393,74 @@ def _detect_glare_cadences(
     flux_scale: float,
     bkg_scale: float,
     resolved_sat: float,
+    times: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Identify perigee scattered-light glare cadences from sky background headroom.
+    """Identify perigee scattered-light glare cadences, including their shoulders.
 
-    When ``bkgsub`` is active and ``flux_bkg`` contains positive sky measurements,
-    evaluates the 80th spatial percentile of ``flux_bkg`` within ``+-20`` rows of
-    the cosmic-ray-robust mean-flux target peak (catching localized graded strip
-    glare even when ``< 20%`` of a long bleed strip is illuminated). Falls back
-    cleanly when ``flux_bkg`` is absent or zero-filled (e.g. ``mundey``
-    ``BKGSUB=False`` cubes) to target-neighbourhood ``PixelQuality.BKG_USED``
-    pixels or the 10th-percentile stamp floor, guarded by ``p05_sky < 0.15 * sat``.
+    The sky is read directly from ``flux_bkg`` (when ``bkgsub``) or from
+    ``PixelQuality.BKG_USED`` pixels: per cadence we track the median sky near
+    the target and the ``P95 - P05`` spatial spread across the stamp, which
+    picks up the steep top-to-bottom Earthshine gradients of tall bleed stamps
+    that a degree-1 background plane cannot remove. High-glare seeds are grown
+    hysteretically into the adjoining 0.5-1.5 d rising and falling shoulders
+    (see :func:`_hysteretic_glare_mask`). Without a direct sky measurement the
+    10th-percentile stamp floor is thresholded at ``max(0.45, p05 + 0.30) * sat``
+    as before, and unsubtracted sky sampling is guarded by ``p05 < 0.15 * sat``.
     """
+    no_glare = np.zeros(good_idx.size, dtype=bool)
     if good_idx.size == 0 or not np.any(base_finite_pix):
-        return np.zeros(good_idx.size, dtype=bool)
-
+        return no_glare
     sat_val = float(resolved_sat)
-    cad_sky: np.ndarray | None = None
-    sky_direct = False
-    unsub_sampled = False
-
-    ny = base_finite_pix.shape[0]
-    row_has_fin = np.any(base_finite_pix, axis=1)
-    mean_img = np.where(fin_counts > 0, sum_img / np.maximum(fin_counts, 1), -np.inf)
-    safe_mean = np.where(base_finite_pix & np.isfinite(mean_img), mean_img, -np.inf)
-    row_peaks = np.where(row_has_fin, np.max(safe_mean, axis=1), -np.inf)
-    peak_row = int(np.argmax(row_peaks))
-    near_target = base_finite_pix & (np.abs(np.arange(ny)[:, None] - peak_row) <= 20)
+    near_target = _target_neighbourhood(base_finite_pix, fin_counts, sum_img)
 
     if bkgsub:
         if bkg_arr is None:
-            return np.zeros(good_idx.size, dtype=bool)
-        bkg_sel = near_target if np.any(near_target) else base_finite_pix
-        cand_sky = _sample_sky_percentile(
-            bkg_arr, good_idx, bkg_sel, src_scale=bkg_scale, spatial_q=80.0
-        )
-        if not np.any(np.isfinite(cand_sky) & (cand_sky > 0.0)):
-            return np.zeros(good_idx.size, dtype=bool)
-        cad_sky = cand_sky
-        sky_direct = True
-
-    if cad_sky is None:
-        unsub_sampled = True
+            return no_glare
+        src_arr, src_scale, span_sel = bkg_arr, bkg_scale, base_finite_pix
+        sky_sel = near_target if np.any(near_target) else base_finite_pix
+    else:
         bkg_pix = (
             base_finite_pix & ((pq & np.uint16(PixelQuality.BKG_USED)) != 0)
             if pq is not None
             else np.zeros_like(base_finite_pix)
         )
-        if np.any(bkg_pix):
-            near_bkg = near_target & bkg_pix
-            pix_sel = near_bkg if np.any(near_bkg) else bkg_pix
-            cad_sky = _sample_sky_percentile(
-                flux_arr, good_idx, pix_sel, src_scale=flux_scale, spatial_q=80.0
-            )
-            sky_direct = True
-        else:
+        if not np.any(bkg_pix):
             non_qual = base_finite_pix & ~qual_excl
-            pix_sel = non_qual if np.any(non_qual) else base_finite_pix
-            cad_sky = _sample_sky_percentile(
-                flux_arr, good_idx, pix_sel, src_scale=flux_scale, spatial_q=10.0
+            floor_sky = _sample_sky_percentile(
+                flux_arr,
+                good_idx,
+                non_qual if np.any(non_qual) else base_finite_pix,
+                src_scale=flux_scale,
+                spatial_q=10.0,
             )
-            sky_direct = False
+            return _floor_glare_mask(floor_sky, sat_val)
+        src_arr, src_scale, span_sel = flux_arr, flux_scale, bkg_pix
+        near_bkg = near_target & bkg_pix
+        sky_sel = near_bkg if np.any(near_bkg) else bkg_pix
 
-    fin_sky = cad_sky[np.isfinite(cad_sky)]
-    if fin_sky.size == 0:
-        return np.zeros(good_idx.size, dtype=bool)
-    p05_sky = float(np.percentile(fin_sky, 5.0))
-    if unsub_sampled and p05_sky >= 0.15 * sat_val:
-        return np.zeros(good_idx.size, dtype=bool)
-    glare_thresh = (
-        max(0.20 * sat_val, p05_sky + 0.15 * sat_val)
-        if sky_direct
-        else max(0.45 * sat_val, p05_sky + 0.30 * sat_val)
+    cad_sky, cad_span = _sample_sky_median_and_span(
+        src_arr, good_idx, sky_sel, span_sel, src_scale=src_scale
     )
-    return np.isfinite(cad_sky) & (cad_sky >= glare_thresh)
+    fin_sky = cad_sky[np.isfinite(cad_sky)]
+    if fin_sky.size == 0 or (bkgsub and not np.any(fin_sky > 0.0)):
+        return no_glare
+    p05_sky = float(np.percentile(fin_sky, 5.0))
+    if not bkgsub and p05_sky >= 0.15 * sat_val:
+        return no_glare
+    near_gap = _glare_near_gap(flux_arr, good_idx, base_finite_pix, times=times)
+    return _hysteretic_glare_mask(cad_sky, cad_span, near_gap, sat_val=sat_val, p05_sky=p05_sky)
+
+
+def _floor_glare_mask(floor_sky: np.ndarray, sat_val: float) -> np.ndarray:
+    """Threshold the 10th-percentile stamp floor when no direct sky measurement exists."""
+    fin_sky = floor_sky[np.isfinite(floor_sky)]
+    if fin_sky.size == 0:
+        return np.zeros(floor_sky.size, dtype=bool)
+    p05_sky = float(np.percentile(fin_sky, 5.0))
+    if p05_sky >= 0.15 * sat_val:
+        return np.zeros(floor_sky.size, dtype=bool)
+    glare_thresh = max(0.45 * sat_val, p05_sky + 0.30 * sat_val)
+    return np.isfinite(floor_sky) & (floor_sky >= glare_thresh)
 
 
 _LAG1_GAUSS_MAD_SCALE = 0.95387255  # sqrt(2) * Phi^-1(3/4) for i.i.d. Gaussian lag-1 differences
@@ -1249,6 +1643,129 @@ def _scan_candidate_cadences(
     return all_cand_finite, no_cand_glitch
 
 
+_CR_FAST_CADENCE_DAYS: float = 45.0 / 86400.0  # <= 45 s exposures lack on-board CR mitigation
+_CR_SIGMA_PAIRS: int = 2048
+_CR_CHUNK_ELEMENTS: int = 2_000_000  # ~16 MB of float64 per streamed block
+
+
+def _contiguous_steps(
+    idx: np.ndarray, *, dt_days: float | None, times: np.ndarray | None, n_cad: int
+) -> np.ndarray:
+    """``step_ok[k]`` is ``True`` when cadences ``idx[k]`` and ``idx[k + 1]`` are adjacent.
+
+    Adjacent means ``0 < t[k + 1] - t[k] <= 2.5 * dt_days`` when ``times`` are
+    known, else an index step of at most 2 (one dropped cadence).
+    """
+    if idx.size < 2:
+        return np.zeros(0, dtype=bool)
+    if times is not None and np.shape(times) == (n_cad,) and dt_days is not None and dt_days > 0.0:
+        d_t = np.diff(np.asarray(times, dtype=np.float64)[idx])
+        with np.errstate(invalid="ignore"):
+            return (d_t > 0.0) & (d_t <= 2.5 * dt_days)
+    return np.diff(idx) <= 2
+
+
+def _gather(flux_arr: np.ndarray, cad: np.ndarray, rr: np.ndarray, cc: np.ndarray) -> np.ndarray:
+    """Gather ``flux_arr[cad][:, rr, cc]`` as ``float64`` without loading whole frames."""
+    return np.asarray(flux_arr[cad[:, None], rr[None, :], cc[None, :]], dtype=np.float64)
+
+
+def _lag1_white_sigma(
+    flux_arr: np.ndarray,
+    idx: np.ndarray,
+    step_ok: np.ndarray,
+    cand_r: np.ndarray,
+    cand_c: np.ndarray,
+    *,
+    flux_scale: float,
+) -> np.ndarray:
+    """Per-pixel white noise ``MAD(x[t+1] - x[t]) / 0.95387`` from up to 2048 adjacent pairs.
+
+    The median absolute deviation of lag-1 differences is immune to the rare
+    cosmic rays we are hunting, and for Gaussian white noise
+    ``MAD(diff) = sqrt(2) * Phi^-1(3/4) * sigma = 0.95387 * sigma``.
+    """
+    sigma = np.zeros(cand_r.size, dtype=np.float64)
+    pair_pos = np.flatnonzero(step_ok)
+    if pair_pos.size == 0:
+        return sigma
+    if pair_pos.size > _CR_SIGMA_PAIRS:
+        pair_pos = pair_pos[np.linspace(0, pair_pos.size - 1, _CR_SIGMA_PAIRS).astype(np.int64)]
+    pix_chunk = max(1, _CR_CHUNK_ELEMENTS // (2 * pair_pos.size))
+    for p0 in range(0, cand_r.size, pix_chunk):
+        rr, cc = cand_r[p0 : p0 + pix_chunk], cand_c[p0 : p0 + pix_chunk]
+        diffs = (_gather(flux_arr, idx[pair_pos + 1], rr, cc) - _gather(flux_arr, idx[pair_pos], rr, cc))
+        diffs *= flux_scale
+        med = _safe_col_nanmedian(diffs)
+        sigma[p0 : p0 + pix_chunk] = _safe_col_nanmedian(np.abs(diffs - med)) / _LAG1_GAUSS_MAD_SCALE
+    return np.nan_to_num(sigma, nan=0.0)
+
+
+def _impulse_hits(
+    prev: np.ndarray, cur: np.ndarray, nxt: np.ndarray, sigma1: np.ndarray
+) -> np.ndarray:
+    """Flag cadences (rows) where a few pixels spike upward but the stamp does not.
+
+    ``delta = cur - (prev + nxt) / 2`` is each pixel's upward impulse. A cosmic
+    ray needs (a) at least one pixel above ``max(10 sigma, 120 e-/s, 25%`` of
+    its neighbours``)`` and (b) fewer than 25% of pixels above ``4 sigma``. A
+    flare or eclipse moves every pixel together, so it always fails (b).
+    """
+    delta = cur - 0.5 * (prev + nxt)
+    neigh = np.maximum(np.abs(prev), np.abs(nxt))
+    with np.errstate(invalid="ignore"):
+        strong = delta > np.maximum(np.maximum(10.0 * sigma1, 120.0), 0.25 * neigh)
+        jumping = delta > 4.0 * sigma1
+    n_fin = np.sum(np.isfinite(delta), axis=1)
+    frac_jumping = np.sum(jumping, axis=1) / np.maximum(n_fin, 1)
+    return np.any(strong, axis=1) & (frac_jumping < 0.25)
+
+
+def _localized_cosmic_ray_cadences(
+    flux_arr: np.ndarray,
+    idx: np.ndarray,
+    cand_r: np.ndarray,
+    cand_c: np.ndarray,
+    *,
+    flux_scale: float,
+    dt_days: float | None,
+    times: np.ndarray | None,
+) -> np.ndarray:
+    """Flag cadences in ``idx`` hit by a spatially localized cosmic ray.
+
+    20-s *TESS* data has no on-board cosmic-ray mitigation and SPOC often leaves
+    ``QUALITY = 0`` on hits of several hundred per cent in a halo pixel. Single
+    hits are tested on contiguous triplets ``(t-1, t, t+1)``; hits split over
+    two cadences use ``min(x[t], x[t+1])`` against ``(x[t-1] + x[t+2]) / 2``.
+    The scan streams bounded blocks of candidate pixels only.
+    """
+    n = idx.size
+    flags = np.zeros(n, dtype=bool)
+    if n < 4 or cand_r.size == 0:
+        return flags
+    step_ok = _contiguous_steps(idx, dt_days=dt_days, times=times, n_cad=flux_arr.shape[0])
+    sigma1 = _lag1_white_sigma(flux_arr, idx, step_ok, cand_r, cand_c, flux_scale=flux_scale)
+    single = np.zeros(n, dtype=bool)
+    single[1:-1] = step_ok[:-1] & step_ok[1:]
+    split = np.zeros(n, dtype=bool)
+    split[1:-2] = step_ok[:-2] & step_ok[1:-1] & step_ok[2:]
+    chunk = int(np.clip(_CR_CHUNK_ELEMENTS // cand_r.size, 16, _MASK_CHUNK_CADENCES))
+    for s0 in range(0, n, chunk):
+        s1 = min(s0 + chunk, n)
+        lo, hi = max(s0 - 1, 0), min(s1 + 2, n)
+        blk = _gather(flux_arr, idx[lo:hi], cand_r, cand_c) * flux_scale
+        t1 = np.arange(s0, s1)[single[s0:s1]] - lo
+        if t1.size:
+            flags[t1 + lo] |= _impulse_hits(blk[t1 - 1], blk[t1], blk[t1 + 1], sigma1)
+        t2 = np.arange(s0, s1)[split[s0:s1]] - lo
+        if t2.size:
+            pair_min = np.minimum(blk[t2], blk[t2 + 1])
+            hit2 = t2[_impulse_hits(blk[t2 - 1], pair_min, blk[t2 + 2], sigma1)] + lo
+            flags[hit2] = True
+            flags[hit2 + 1] = True
+    return flags
+
+
 def build_halo_masks(
     flux: np.ndarray,
     *,
@@ -1285,10 +1802,21 @@ def build_halo_masks(
     flux_scale: float = 1.0,
     flux_err_scale: float = 1.0,
     flux_bkg_scale: float = 1.0,
+    times: np.ndarray | None = None,
+    mask_cosmic_rays: bool = True,
+    crmiten: bool | None = None,
     config: MaskConfig | None = None,
 ) -> HaloMaskResult:
-    """Build active spatial and cadence masks without copying 3D cubes to ``float64``."""
+    """Build active spatial and cadence masks without copying 3D cubes to ``float64``.
+
+    ``times`` (length ``N_cad``, days) sharpens data-gap detection for glare
+    shoulders and cadence contiguity for the cosmic-ray scan. When
+    ``mask_cosmic_rays`` is set, fast cadences (``dt_days <= 45 s``) or cubes
+    flagged ``crmiten=False`` (no on-board cosmic-ray mitigation) are scanned
+    for single-pixel cosmic-ray impulses, which drop the affected cadences.
+    """
     if config is not None:
+        mask_cosmic_rays = config.mask_cosmic_rays
         thresh = config.thresh
         auto_sat_level = config.auto_sat_level
         bleed_dilation = config.bleed_dilation
@@ -1365,6 +1893,12 @@ def build_halo_masks(
     if not np.any(any_finite_pix & base_mask):
         raise ValueError("No finite pixels exist inside aperture_mask on valid cadences.")
 
+    bkg_arr: np.ndarray | None = None
+    if flux_bkg is not None:
+        bkg_arr = np.asarray(flux_bkg)
+        if bkg_arr.shape != (n_cad, ny, nx):
+            raise ValueError(f"flux_bkg shape {bkg_arr.shape} does not match {(n_cad, ny, nx)}.")
+
     if remove_contaminants or catalog_table is not None:
         if wcs is None or not wcs.has_celestial:
             raise ValueError(
@@ -1389,15 +1923,18 @@ def build_halo_masks(
             radius_pix=star_radius_pix,
             obs_time=obs_time,
             catalog=catalog,
+            local_flux_2d=_median_rate_image(
+                flux_arr,
+                cad_idx=good_idx,
+                bkg_arr=bkg_arr,
+                bkgsub=bkgsub,
+                flux_scale=flux_scale,
+                bkg_scale=flux_bkg_scale,
+            ),
+            mission=mission,
         )
     else:
         source_excl = np.zeros((ny, nx), dtype=bool)
-
-    bkg_arr: np.ndarray | None = None
-    if flux_bkg is not None:
-        bkg_arr = np.asarray(flux_bkg)
-        if bkg_arr.shape != (n_cad, ny, nx):
-            raise ValueError(f"flux_bkg shape {bkg_arr.shape} does not match {(n_cad, ny, nx)}.")
 
     structure_2d = np.ones(bleed_dilation, dtype=bool)
     sat_raw = np.zeros((ny, nx), dtype=bool)
@@ -1433,6 +1970,7 @@ def build_halo_masks(
                 flux_scale=flux_scale,
                 bkg_scale=flux_bkg_scale,
                 resolved_sat=resolved_sat,
+                times=times,
             )
             min_valid_cad_pre = min(60, (good_idx.size - 1) // 2)
             if np.any(is_glare) and int(np.sum(~is_glare)) >= max(2, min_valid_cad_pre):
@@ -1564,6 +2102,21 @@ def build_halo_masks(
         else all_cand_finite
     )
     cad_mask[good_idx[~keep_cad]] = False
+
+    fast_cadence = dt_days is not None and 0.0 < float(dt_days) <= _CR_FAST_CADENCE_DAYS
+    if mask_cosmic_rays and cand_r.size >= 5 and (fast_cadence or crmiten is False):
+        scan_idx = good_idx[keep_cad]
+        is_cr = _localized_cosmic_ray_cadences(
+            flux_arr,
+            scan_idx,
+            cand_r,
+            cand_c,
+            flux_scale=flux_scale,
+            dt_days=float(dt_days) if dt_days is not None else None,
+            times=times,
+        )
+        if np.any(is_cr) and int(np.sum(~is_cr)) >= max(2, min_valid_cad):
+            cad_mask[scan_idx[is_cr]] = False
 
     snr_excl = np.zeros((ny, nx), dtype=bool)
     if float(min_snr) > 0.0:

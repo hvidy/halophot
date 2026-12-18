@@ -162,6 +162,42 @@ def _safe_tpf_attr(tpf: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+# TESS cadence QUALITY bits excluded before halo fitting (SPOC SDPDD names): attitude tweak (1),
+# safe mode (2), coarse point (4), Earth point (8), Argabrightening (16), reaction-wheel desat
+# (32), manual exclude (128), discontinuity (256), collateral cosmic ray (1024), stray light
+# (2048) and scattered light (4096). Bits 64 (aperture cosmic ray) and 32768 (insufficient
+# targets) are deliberately kept: they flag 6-23% of ordinary 20-s frames.
+_TESS_EXCLUDE_CADENCE_QUALITY: int = 1 | 2 | 4 | 8 | 16 | 32 | 128 | 256 | 1024 | 2048 | 4096
+
+
+def _cadence_quality_mask(
+    tpf_obj: Any | None, times_all: np.ndarray, mission_val: Any
+) -> np.ndarray:
+    """Finite-time cadence mask, also dropping flagged *TESS* ``QUALITY`` cadences.
+
+    The ``QUALITY`` cut is skipped if it would leave fewer than 10 finite cadences.
+    """
+    cad_mask = np.isfinite(times_all)
+    if tpf_obj is None or str(mission_val or "").strip().upper() != "TESS":
+        return cad_mask
+    q_raw = _safe_tpf_attr(tpf_obj, "quality")
+    if q_raw is None:
+        return cad_mask
+    q_arr = np.asarray(getattr(q_raw, "value", q_raw))
+    if q_arr.shape != times_all.shape or not np.issubdtype(q_arr.dtype, np.integer):
+        return cad_mask
+    keep = cad_mask & ((q_arr.astype(np.int64) & _TESS_EXCLUDE_CADENCE_QUALITY) == 0)
+    return keep if int(np.sum(keep)) >= 10 else cad_mask
+
+
+def _header_crmiten(tpf_obj: Any | None) -> bool | None:
+    """Return the ``CRMITEN`` header flag (on-board cosmic-ray mitigation), or ``None``."""
+    if tpf_obj is None:
+        return None
+    raw = _header_get_first(tpf_obj, ("CRMITEN",))
+    return bool(raw) if isinstance(raw, bool | np.bool_) else None
+
+
 def _finite_smear_cols(se_arr: np.ndarray) -> np.ndarray:
     """Identify columns with finite ``SMEAR_ERR`` on valid cadences."""
     finite_rows = np.any(np.isfinite(se_arr), axis=1)
@@ -1572,7 +1608,7 @@ def extract_halo_lightcurve(
         bkgsub=aux["bkgsub"],
         pixel_quality=aux["pq_2d"],
         aperture_mask=parsed_ap,
-        cadence_quality_mask=np.isfinite(times_all),
+        cadence_quality_mask=_cadence_quality_mask(tpf_obj, times_all, aux["mission_val"]),
         pos_corr1=aux["pc1"],
         pos_corr2=aux["pc2"],
         wcs=aux["wcs_obj"],
@@ -1584,6 +1620,8 @@ def extract_halo_lightcurve(
         flux_scale=flux_scale,
         flux_err_scale=aux["flux_err_scale"],
         flux_bkg_scale=aux["flux_bkg_scale"],
+        times=times_all,
+        crmiten=_header_crmiten(tpf_obj),
         config=mask_cfg,
     )
 
