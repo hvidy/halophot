@@ -17,7 +17,7 @@ from astropy.wcs import WCS
 from lightkurve.targetpixelfile import TargetPixelFile
 from scipy.signal import savgol_filter
 
-from ._contract import resolve_cache_dir, write_lightcurve_fits
+from ._contract import resolve_cache_dir
 from .halo_tools import (
     diff_1,
     do_lc,
@@ -503,7 +503,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             compute_uncertainty=args.uncertainty,
         )
         out_fits = join(args.save_dir, f"{args.name}_halo_lc_{args.objective}.fits")
-        write_lightcurve_fits(lc, out_fits, overwrite=True)
+        # HaloLightCurve.to_fits runs the shared contract writer and then adds the
+        # HALO_QUALITY column and the solver keywords, which the contract does not carry.
+        lc.to_fits(out_fits, overwrite=True)
         if not args.quiet:
             print(f"Saved HALOCVER=1 halo light curve to {out_fits}")
 
