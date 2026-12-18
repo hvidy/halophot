@@ -15,7 +15,7 @@ from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot._contract import PixelQuality
 from halophot.halo_tools import jax_func
 from halophot.lightcurve import plot_diagnostics
-from halophot.masking import TESS_SAT_RATE_E_PER_S
+from halophot.masking import LEGACY_EXCLUDE_QUALITY, TESS_SAT_RATE_E_PER_S
 from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
 from halophot.optimise import (
     _compute_diag_scale,
@@ -250,6 +250,10 @@ def test_softmax_chain_rule_kkt_gap_two_loop_lbfgs_and_logit_floor() -> None:
     assert jax.config.jax_enable_x64 is False
 
 
+# This test fixes the pixel set the solver is exercised on: the pre-eligibility defaults.
+OLD_ELIGIBILITY = dict(exclude_quality=LEGACY_EXCLUDE_QUALITY, minflux=-100.0)
+
+
 def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> None:
     """Verify narrow TESS bleed-strip saturation masking with SAT_BLEED and multi-row halo recovery."""
     rng = np.random.default_rng(96006)
@@ -322,6 +326,7 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
         thresh=-1.0,
         mission="TESS",
         bleed_dilation=(3, 3),
+        **OLD_ELIGIBILITY,
     )
 
     expected_sat_dilated = ndimage.binary_dilation(
@@ -340,6 +345,7 @@ def test_tess_bleed_strip_saturation_masking_and_sigclip_halo_no_collapse() -> N
         auto_sat_level=0.0,
         mission="TESS",
         bleed_dilation=(3, 3),
+        **OLD_ELIGIBILITY,
     )
     assert not np.any(masks_disabled.saturated_mask)
     assert np.any(masks_disabled.pixel_mask & leaked_band)
