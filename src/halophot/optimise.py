@@ -686,6 +686,7 @@ def _maybe_lift_stalled_coords(
     eval_weights: Callable[[jax.Array], jax.Array],
     u_base: jax.Array,
     scale: jax.Array,
+    strict_viol: jax.Array,
     kkt_tol: jax.Array,
     p_bar: jax.Array | None,
     p_rms: jax.Array | None,
@@ -695,13 +696,19 @@ def _maybe_lift_stalled_coords(
     max_lifts: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run a monotone Frank-Wolfe lift on suppressed coords without wiping secant history."""
-    eff_supp = jnp.where(state.n_lifts < max_lifts // 2, 1e-1 / m_float, supp_thresh)
+    in_budget = state.n_lifts < max_lifts
+    stalled_unfreeze = (
+        (max_lifts > 0) & (state.n_lifts < max_lifts + 3) & ls_out.ok
+        & (~ls_out.was_capped) & (state.consec >= 2) & jnp.any(strict_viol)
+    )
+    use_wide = (state.n_lifts < max_lifts // 2) & (~stalled_unfreeze)
+    eff_supp = jnp.where(use_wide, 1e-1 / m_float, supp_thresh)
     eff_viol = _suppressed_kkt_violations(
         state.w, state.gw, p_bar=p_bar, p_rms=p_rms, kkt_tol=kkt_tol, supp_thresh=eff_supp
     )
     v_ls = jnp.where(ls_out.ok, ls_out.v, state.v)
     ready = (~ls_out.ok) | ((~ls_out.was_capped) & (state.lift_streak >= 2 * memory_size))
-    try_lift = ready & (state.n_lifts < max_lifts) & jnp.any(eff_viol)
+    try_lift = ready & (in_budget | stalled_unfreeze) & jnp.any(eff_viol)
 
     def _apply_lift(_: None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         u_curr = u_base + scale * state.xi
@@ -710,7 +717,7 @@ def _maybe_lift_stalled_coords(
         )
         xi_new = (u_new - u_base) / jnp.maximum(scale, 1e-30)
         moved = jnp.max(jnp.where(eff_viol, w_fin - state.w, 0.0)) > (1e-3 * supp_thresh)
-        acc = ok_lift & ((~ls_out.ok) | (v_fin < v_ls)) & moved
+        acc = ok_lift & ((~ls_out.ok) | stalled_unfreeze | (v_fin < v_ls)) & moved
         return (
             jnp.where(acc, xi_new, ls_out.xi),
             jnp.where(acc, jnp.bool_(True), ls_out.ok),
@@ -962,7 +969,7 @@ def _run_simplex_lbfgs_loop(
         )
         xi_cand, step_ok, nl_next, did_lift, streak_n = _maybe_lift_stalled_coords(
             state, ls_out, eval_weights=eval_weights, u_base=u_base, scale=scale,
-            kkt_tol=kkt_tol, p_bar=p_bar, p_rms=p_rms, m_float=m_float,
+            strict_viol=strict_v, kkt_tol=kkt_tol, p_bar=p_bar, p_rms=p_rms, m_float=m_float,
             supp_thresh=supp_thresh, memory_size=memory_size, max_lifts=max_lifts,
         )
         fin_step, xi_n, w_n, v_n, gw_n, g_n = _accept_candidate_step(
