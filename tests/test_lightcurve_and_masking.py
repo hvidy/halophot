@@ -920,12 +920,20 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
     real_cat = aq_mast.CatalogsClass()
     assert real_cat._cache_location is None
     observed_caches: list[Path] = []
+    observed_criteria: list[dict[str, object]] = []
 
     def _fake_real_query(center: object, *, radius: object, catalog: str = "TIC") -> Table:
         observed_caches.append(Path(real_cat.cache_location))
         return cat
 
+    def _fake_real_criteria(*, coordinates: object, radius: object, catalog: str, **crit: object) -> Table:
+        # Live TIC cones push the sky-limited magnitude cut server-side (never millions of G=20 stars)
+        observed_caches.append(Path(real_cat.cache_location))
+        observed_criteria.append({"catalog": catalog, **crit})
+        return cat
+
     monkeypatch.setattr(real_cat, "query_region", _fake_real_query)
+    monkeypatch.setattr(real_cat, "query_criteria", _fake_real_criteria)
     monkeypatch.setattr(aq_mast, "Catalogs", real_cat)
 
     custom_cache = tmp_path / "aphid_scratch" / "mast_cache"
@@ -941,11 +949,19 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
     assert observed_caches == [custom_cache.resolve()]
     assert real_cat._cache_location is None
     assert bool(live_mask[1, 4]) is True
+    assert len(observed_criteria) == 1 and observed_criteria[0]["catalog"] == "TIC"
+    t_lo, t_hi = observed_criteria[0]["Tmag"]
+    assert t_lo == -5.0 and t_hi == pytest.approx(14.64, abs=0.05)  # TESS 21" zodiacal sky limit
 
     def _boom_query(*args: object, **kwargs: object) -> Table:
         assert Path(real_cat.cache_location) == custom_cache.resolve()
         raise RuntimeError("simulated MAST outage")
 
+    def _criteria_unsupported(**kwargs: object) -> Table:
+        raise ValueError("criteria query not available for this catalogue")
+
+    # query_criteria failures fall back to query_region, whose own errors still propagate
+    monkeypatch.setattr(real_cat, "query_criteria", _criteria_unsupported)
     monkeypatch.setattr(real_cat, "query_region", _boom_query)
     with pytest.raises(RuntimeError, match="simulated MAST outage"):
         mask_background_stars(wcs_2d, (ny, nx), catalog_table=None, offline=False, cache_dir=custom_cache)
@@ -1397,7 +1413,11 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
             "phot_g_mean_mag": [13.5, 12.5, 13.8],
         }
     )
-    # Integrated flux ~ 2.7e7 e-/s -> estimated Tmag ~ 1.86 -> eff_mag_limit ~ 11.86 (< 12.5, 13.5, 13.8)
+    # Integrated flux ~ 2.7e7 e-/s -> estimated Tmag ~ 1.86, but the faint limit no longer tracks
+    # target_mag + 10: it is set locally from the median e-/s image (5 mag below the local wing,
+    # capped at the 14.64 mag zodiacal sky limit), so the G=13.5 neighbour is never adopted as the
+    # primary. Under this flat 1.2e5 e-/s wing the local limit is 20.44 - 12.70 + 5 = 12.74 mag:
+    # the G=12.5 field star is masked, while the G=13.8 star (0.4% of a pixel) is hidden by the wing.
     flux_sir = np.full((24, ny, nx), 1.2e5, dtype=np.float64)
     sir_path = tmp_path / "sirius_missing_gaia.fits"
     tpf_sir = _build_synthetic_halocver_tpf_file(
@@ -1409,8 +1429,8 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
         dec0=star_a.dec.deg,
     )
     tpf_cleaned = remove_stars(tpf_sir, catalog_table=gaia_no_prim, offline=True)
-    # Neither faint field star (G=12.5/13.8) should be falsely masked against bright primary!
-    assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 2, 2]))
+    assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 7, 7]))  # Target core never self-masked
+    assert np.all(np.isnan(tpf_cleaned.flux.value[:, 2, 2]))
     assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 11, 12]))
     # VizieR TIC (IV/39/tic82: TIC, RAJ2000, DEJ2000, Tmag, Gmag, pmRA, pmDE) must use J2000.0
     tbl_viz_tic = Table(
