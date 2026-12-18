@@ -106,6 +106,9 @@ _LOCAL_CONTRAST_MAG: float = 5.0  # mask stars brighter than 1e-2 of the local w
 _KEPLER_ZP_MAG: float = 25.3  # Kp of a 1 e-/s source
 _TESS_ZP_MAG: float = 20.44  # T of a 1 e-/s source (Vanderspek et al. 2018)
 _BLEND_RADIUS_PIX: float = 3.0  # catalogue stars this close to the target are the target
+# Pixels whose catalogue flux exceeds this fraction of the target halo are left out of the
+# profile refit (the lighter contamination is subtracted instead).
+_PROFILE_REFIT_PHI = 0.3
 _GLITCH_FLUX_E_PER_S: float = -100.0  # below this a background-subtracted cadence is a negative glitch
 _CROWDING_MAX_MASKED_FRAC: float = 0.70
 _CROWDING_STEP_MAG: float = 0.5
@@ -1957,17 +1960,39 @@ def _background_subtracted_median(
     return image
 
 
+_SKY_MAX_CADENCES = 2048  # cadences sampled for the sky estimate
+_SKY_QUIET_SIGMA = 3.0  # cadences within this many robust sigma of the median sky are "quiet"
+
+
 def _sky_level(
     bkg_arr: np.ndarray | None, good_idx: np.ndarray, bkg_scale: float, configured: float | None
-) -> float:
-    """Sky level (e-/s per pixel): median of ``FLUX_BKG`` when present, else the configured value."""
-    if bkg_arr is not None:
-        bkg_image = _median_rate_image(bkg_arr, cad_idx=good_idx, flux_scale=bkg_scale)
-        finite = bkg_image[np.isfinite(bkg_image)]
-        if finite.size and float(np.median(finite)) > 0.0:
-            return float(np.median(finite))
+) -> tuple[float, int, str]:
+    """Sky level (e-/s per pixel) as ``(value, n_quiet_cadences, source)``.
+
+    From ``FLUX_BKG`` when present: the spatial median of each sampled cadence, then
+    the median over the *quiet* cadences, those within 3 robust sigma of the median
+    (scattered-light episodes, which raise the sky by tens of per cent, are left out).
+    Otherwise the configured ``sky_level`` (``n_quiet_cadences`` is 0).
+    """
+    if bkg_arr is not None and good_idx.size:
+        idx = good_idx[:: max(1, good_idx.size // _SKY_MAX_CADENCES)]
+        series = np.full(idx.size, np.nan)
+        for start in range(0, idx.size, 256):
+            chunk = np.asarray(bkg_arr[idx[start : start + 256]], dtype=np.float64) * float(bkg_scale)
+            finite = np.isfinite(chunk).reshape(chunk.shape[0], -1)
+            flat = np.where(finite, chunk.reshape(chunk.shape[0], -1), np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                series[start : start + chunk.shape[0]] = np.nanmedian(flat, axis=1)
+        series = series[np.isfinite(series)]
+        if series.size:
+            centre = float(np.median(series))
+            spread = 1.4826 * float(np.median(np.abs(series - centre)))
+            quiet = series[np.abs(series - centre) <= _SKY_QUIET_SIGMA * max(spread, 1e-6 * abs(centre))]
+            if quiet.size and float(np.median(quiet)) > 0.0:
+                return float(np.median(quiet)), int(quiet.size), "FLUX_BKG quiet-cadence median"
     if configured is not None and float(configured) > 0.0:
-        return float(configured)
+        return float(configured), 0, "sky_level argument"
     raise ValueError(
         "The halo-bearing floor needs the sky level: supply the FLUX_BKG column (positive "
         "median) or set sky_level (e-/s per pixel). Set halo_fraction=None to switch the "
@@ -2009,9 +2034,9 @@ def _physical_cuts(
     fit_fraction = 0.1 if halo_fraction is None else float(halo_fraction)
     use = usable & ~sat_mask & np.isfinite(median_image)
 
-    def fit(mask: np.ndarray) -> HaloProfile | None:
+    def fit(mask: np.ndarray, image: np.ndarray = median_image) -> HaloProfile | None:
         try:
-            return fit_halo_profile(median_image, centre, mask, sky=sky, fraction=fit_fraction)
+            return fit_halo_profile(image, centre, mask, sky=sky, fraction=fit_fraction)
         except ValueError as exc:
             warnings.warn(
                 f"Halo profile fit failed ({exc}); the halo-bearing floor and the target wing "
@@ -2094,11 +2119,15 @@ def _physical_cuts(
                 sigma_pix=core_sigma,
                 flux_scale=flux_scale,
             )
-            phi = contaminant_fraction(predicted, median_image)
+            halo = None if profile is None else wing.wing(profile.radius(shape))
+            phi = contaminant_fraction(predicted, median_image, halo)
             contaminated = phi > tolerance  # NaN (no data) compares False; inf (no target light) True
             if step == 2 or profile is None:
                 break
-            refit = fit(use & ~contaminated)
+            # Refit on the image with the predicted star light removed, over every pixel that
+            # is not dominated by a star: dropping all pixels above ``tolerance`` would leave
+            # too few per radius bin and let c0 and alpha trade off.
+            refit = fit(use & ~(phi > _PROFILE_REFIT_PHI), median_image - predicted)
             if refit is None:
                 break
             profile, wing = refit, refit
@@ -2407,6 +2436,7 @@ def build_halo_masks(
             sat_mask = np.zeros((ny, nx), dtype=bool)
 
     physical: _PhysicalCuts | None = None
+    sky_source, sky_cadences = "", 0
     halo_excl = np.zeros((ny, nx), dtype=bool)
     if halo_fraction is not None or stars is not None:
         if halo_fraction is not None and not (0.0 < float(halo_fraction) < 1.0):
@@ -2429,6 +2459,7 @@ def build_halo_masks(
                if pq is not None
                else True)
         )
+        sky_value, sky_cadences, sky_source = _sky_level(bkg_arr, good_idx, flux_bkg_scale, sky_level)
         physical = _physical_cuts(
             _background_subtracted_median(
                 flux_arr,
@@ -2441,7 +2472,7 @@ def build_halo_masks(
             sat_raw,
             sat_mask,
             usable,
-            sky=_sky_level(bkg_arr, good_idx, flux_bkg_scale, sky_level),
+            sky=sky_value,
             halo_fraction=halo_fraction,
             stars=stars,
             zero_point=_KEPLER_ZP_MAG if kepler_like else _TESS_ZP_MAG,
@@ -2540,6 +2571,7 @@ def build_halo_masks(
         """Pixels removed by each criterion, counted once under the first that removes them."""
         removed = {
             "outside_aperture": ~base_mask,
+            "no_data": fin_counts == 0,  # never downlinked / NaN in every cadence
             "saturated": sat_mask,
             "quality_flags": qual_excl,
             "beyond_halo": halo_excl,
@@ -2694,6 +2726,8 @@ def build_halo_masks(
         contaminant_fraction=None if physical is None else physical.phi,
         median_image=None if physical is None else physical.median_image,
         strap_mask=strap,
+        sky_source=sky_source,
+        sky_cadences=sky_cadences,
     )
 
     return HaloMaskResult(

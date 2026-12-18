@@ -463,3 +463,130 @@ def test_target_is_centred_on_the_saturated_core_not_a_lopsided_bleed_trail() ->
     row, col = locate_target(image, sat)
     assert row == pytest.approx(129.5, abs=0.6)
     assert col == pytest.approx(12.0, abs=0.3)
+
+
+# ---------------------------------------------------------------- real-stamp faults (Pollux S20)
+
+
+def _stamp_with_bleed_and_uncollected_columns(shift_row: float, scale: float, seed: int = 3):
+    """A 471x25 median image shaped like the Pollux stamp, and the catalogue that goes with it.
+
+    Columns 0-6 and 18-24 were never downlinked (NaN) except near the target rows; a
+    saturated bleed trail at columns 11-13 runs the whole length; the field stars sit
+    beside both, so their 7x7 windows reach NaN pixels or the bleed. The catalogue positions are
+    the truth moved by the inverse of ``(shift_row, scale)``.
+    """
+    rng = np.random.default_rng(seed)
+    ny, nx, sigma = 471, 25, 1.0
+    rows, cols = np.indices((ny, nx), dtype=float)
+    img = 20.0 + rng.normal(0.0, 1.0, (ny, nx))
+    # Columns 7.4 and 16.9 put the 7x7 window against the NaN columns; the two stars at
+    # column 9.6 (rows 100 and 180) have the saturated trail in their window.
+    true_rc = np.array(
+        [[60, 7.4], [100, 9.6], [140, 16.9], [180, 9.6], [215, 16.8], [260, 7.5], [300, 16.7],
+         [330, 7.3], [360, 16.9], [400, 7.4], [430, 16.8], [455, 7.5]], dtype=float
+    )
+    true_rc[:, 1] += rng.uniform(-0.2, 0.2, true_rc.shape[0])
+    rate = 10.0 ** rng.uniform(3.3, 4.4, true_rc.shape[0])
+    for (r, c), f in zip(true_rc, rate, strict=True):
+        img += f * np.exp(-((rows - r) ** 2 + (cols - c) ** 2) / (2 * sigma**2)) / (2 * math.pi * sigma**2)
+    img[:, 11:14] = 1.3e5  # the target's bleed trail, saturated along the whole stamp
+    uncollected = (cols < 7) | (cols > 17)  # the 11 central columns were collected
+    uncollected &= np.abs(rows - 235) > 12
+    img[uncollected] = np.nan
+    mid = 0.5 * (ny - 1)
+    cat_row = (true_rc[:, 0] - shift_row + scale * mid) / (1.0 + scale)
+    return img, cat_row, true_rc[:, 1].copy(), rate
+
+
+def test_registration_uses_stars_beside_uncollected_columns_and_the_bleed_trail() -> None:
+    """Stars whose window reaches NaN pixels or a saturated trail still register the catalogue.
+
+    The earlier rule rejected any star with a NaN pixel in its 7x7 window, which on the
+    real stamp (a bleed-shaped aperture, so 70% of the outer columns are NaN) left no star.
+    """
+    img, cat_row, cat_col, rate = _stamp_with_bleed_and_uncollected_columns(1.1, -0.006)
+    blocked = ~np.isfinite(img)
+    reg, used = register_catalogue(cat_col, cat_row, rate, img, blocked, sigma_pix=0.9, sat_rate=7.5e4)
+    assert not reg.from_wcs
+    assert reg.n_stars >= 6  # the ten clean stars, not the two beside the trail
+    assert reg.shift_row == pytest.approx(1.1, abs=0.12)
+    assert reg.scale == pytest.approx(-0.006, abs=0.0015)
+    assert reg.shift_col == pytest.approx(0.0, abs=0.12)
+    # the two stars with the saturated trail in their window (column 9.6) were not used
+    assert np.all((used[:, 1] < 8.5) | (used[:, 1] > 13.5))
+
+
+def test_core_width_fit_is_not_pulled_to_its_bound_by_a_free_background() -> None:
+    """The Gaussian core width and flux scale of the real stamp came out at 2.5 px and 6."""
+    from halophot.eligibility import fit_core_width
+
+    img, cat_row, cat_col, rate = _stamp_with_bleed_and_uncollected_columns(0.4, 0.001)
+    blocked = ~np.isfinite(img)
+    reg, used = register_catalogue(cat_col, cat_row, rate, img, blocked, sigma_pix=0.9, sat_rate=7.5e4)
+    assert not reg.from_wcs
+    sigma, scale = fit_core_width(img, used, sigma0=0.9)
+    assert sigma == pytest.approx(1.0, abs=0.12)
+    assert scale == pytest.approx(1.0, abs=0.15)
+
+
+def test_contaminant_fraction_is_a_ratio_of_predictions_not_of_the_observed_flux() -> None:
+    from halophot.eligibility import contaminant_fraction
+
+    predicted = np.array([0.02, 0.02, 0.0, 0.5])
+    halo = np.array([10.0, 10.0, 10.0, 0.0])
+    observed = np.array([-5.0, 80.0, np.nan, 3.0])  # background-biased: negative and positive
+    with_halo = contaminant_fraction(predicted, observed, halo)
+    assert with_halo[0] == pytest.approx(0.002) and with_halo[1] == pytest.approx(0.002)
+    assert np.isnan(with_halo[2])  # no data
+    assert np.isinf(with_halo[3])  # star light where the model has no target halo
+    # the observed-flux ratio (no halo model) explodes at sky level
+    assert np.isinf(contaminant_fraction(predicted, observed)[0])
+
+
+def test_background_bias_does_not_flag_clean_halo_pixels_as_contaminated(scene, new_masks) -> None:
+    """Pixels whose observed flux is <= 0 (sky over-subtracted) are cut only if a star is there."""
+    rep = new_masks.eligibility
+    rr = _radius(rep)
+    rows, cols = np.indices((NY, NX), dtype=float)
+    wing_true = HALO_A * (np.square(rr) + 1.0) ** (-0.5 * HALO_ALPHA)  # the rendered halo
+    truth = scene.star_flux_image / np.maximum(wing_true, 1e-12)
+    negative = (rr < 0.95 * rep.profile.r_halo) & (rep.median_image <= 0.0) & np.isfinite(rep.median_image)
+    negative &= rr > 3.0
+    assert negative.sum() > 30  # the scene does produce over-subtracted halo pixels
+    flagged = rep.contaminant_fraction > rep.contaminant_tolerance
+    assert not np.any(flagged[negative] & (truth[negative] < rep.contaminant_tolerance / 3.0))
+    assert np.all(flagged[negative & (truth > 3.0 * rep.contaminant_tolerance)])
+
+
+def test_pixels_never_downlinked_are_reported_as_no_data_not_as_too_few_cadences(scene) -> None:
+    from dataclasses import replace
+
+    flux = scene.flux.copy()
+    never = (np.arange(NY)[:, None] > 300) & (np.arange(NX)[None, :] < 5)  # uncollected block
+    flux[:, never] = np.nan
+    res = _masks(replace(scene, flux=flux))
+    rep = res.eligibility
+    assert rep.removed["no_data"] == int(never.sum())
+    assert rep.removed["too_few_cadences"] == 0
+    assert "ELRNODT" in rep.header_cards()
+    assert sum(rep.removed.values()) + rep.n_eligible == NY * NX
+
+
+def test_sky_is_the_quiet_cadence_median_and_the_report_says_so(scene) -> None:
+    from halophot.masking import _sky_level
+
+    n = 400
+    quiet = 150.0 + np.random.default_rng(0).normal(0.0, 0.5, n)
+    series = quiet.copy()
+    series[300:] += 60.0  # a scattered-light episode over a quarter of the sector
+    bkg = np.broadcast_to(series[:, None, None], (n, 6, 6)).copy()
+    value, n_quiet, source = _sky_level(bkg, np.arange(n), 1.0, 999.0)
+    assert value == pytest.approx(150.0, abs=0.2)  # the episode is excluded, not averaged in
+    assert 280 <= n_quiet <= 300
+    assert "FLUX_BKG" in source
+    _, none_n, none_source = _sky_level(None, np.arange(n), 1.0, 123.0)
+    assert none_n == 0 and "sky_level" in none_source
+    rep = new_report = _masks(scene).eligibility
+    assert rep.sky_source.startswith("FLUX_BKG") and rep.sky_cadences > 0
+    assert new_report.header_cards()["ELSKYN"] == rep.sky_cadences

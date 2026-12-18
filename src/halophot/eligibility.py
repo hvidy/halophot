@@ -62,6 +62,9 @@ _REGISTRATION_MIN_STARS: int = 3
 _REGISTRATION_MAX_STARS: int = 100
 _REGISTRATION_MIN_PEAK: float = 50.0  # e-/s, predicted peak needed to centroid a star
 _REGISTRATION_MAX_OFFSET_PIX: float = 5.0
+_REGISTRATION_MIN_GOOD_PIXELS: int = 20  # of the 49 in a 7x7 window
+_REGISTRATION_MAX_FLUX_FACTOR: float = 1.6  # measured/catalogue flux must agree with the median to this factor
+_REGISTRATION_MIN_SNR: float = 10.0  # peak over background noise needed to trust a centroid
 #: A stamp longer than this (pixels) gets a scale along its long axis as well as a shift.
 _REGISTRATION_SCALE_MIN_LENGTH: int = 100
 _CORE_WIDTH_FRACTION = 0.7  # rows at least this fraction of the widest row belong to the core
@@ -139,9 +142,11 @@ class EligibilityReport:
     criteria are applied in the order listed (a pixel is counted once, under the
     first criterion that removes it). ``profile`` and ``registration`` are
     ``None`` when that stage did not run. ``contaminant_fraction`` is the
-    per-pixel ``phi`` (predicted catalogue flux over observed flux; ``NaN``
-    where not computed) and ``median_image`` the background-subtracted median
-    image both were measured against.
+    per-pixel ``phi`` (predicted catalogue flux over the predicted target halo
+    flux; ``NaN`` where not computed) and ``median_image`` the background-subtracted median
+    image both were measured against. ``sky_source`` says how ``profile.sky`` (the sky
+    level that sets ``r_halo``) was obtained and ``sky_cadences`` how many quiet
+    cadences its median used.
     """
 
     removed: dict[str, int]
@@ -158,6 +163,8 @@ class EligibilityReport:
     contaminant_fraction: np.ndarray | None = field(default=None, repr=False)
     median_image: np.ndarray | None = field(default=None, repr=False)
     strap_mask: np.ndarray | None = field(default=None, repr=False)
+    sky_source: str = ""
+    sky_cadences: int = 0
 
     def header_cards(self) -> dict[str, float | int]:
         """Scalar summary for ``lc.meta`` and the primary FITS header (finite values only)."""
@@ -188,6 +195,8 @@ class EligibilityReport:
             cards["CONTEPS"] = self.contaminant_tolerance
         if self.core_sigma_pix is not None:
             cards["COREPSIG"] = self.core_sigma_pix
+        if self.sky_source:
+            cards["ELSKYN"] = self.sky_cadences  # quiet cadences in the sky median; 0 = sky_level argument
         for name, count in self.removed.items():
             cards[_REMOVED_CARD[name]] = count
         for i, count in enumerate(self.band_counts):
@@ -198,6 +207,7 @@ class EligibilityReport:
 # Criteria in the order they are counted, and their FITS keywords.
 REMOVED_CRITERIA: tuple[str, ...] = (
     "outside_aperture",
+    "no_data",
     "saturated",
     "quality_flags",
     "beyond_halo",
@@ -210,6 +220,7 @@ REMOVED_CRITERIA: tuple[str, ...] = (
 )
 _REMOVED_CARD: dict[str, str] = {
     "outside_aperture": "ELRAPER",
+    "no_data": "ELRNODT",
     "saturated": "ELRSAT",
     "quality_flags": "ELRQUAL",
     "beyond_halo": "ELRHALO",
@@ -361,41 +372,72 @@ def fit_halo_profile(
 
 
 def _star_window(image: np.ndarray, blocked: np.ndarray, row: float, col: float, half: int = 3):
-    """Cut a ``(2 half + 1)^2`` window; ``None`` if it leaves the stamp or is blocked/non-finite."""
+    """Cut a ``(2 half + 1)^2`` window around a star; ``None`` if it leaves the stamp.
+
+    Returns ``(r0, c0, window, good)``: ``good`` marks the finite, unblocked pixels. A
+    star next to a NaN column or the saturated bleed still has a usable window; only
+    its good pixels are used.
+    """
     r0, c0 = int(round(row)), int(round(col))
     ny, nx = image.shape
     if r0 - half < 0 or c0 - half < 0 or r0 + half >= ny or c0 + half >= nx:
         return None
     sl = (slice(r0 - half, r0 + half + 1), slice(c0 - half, c0 + half + 1))
     win = image[sl]
-    if blocked[sl].any() or not np.isfinite(win).all():
-        return None
-    return r0, c0, win
+    return r0, c0, win, np.isfinite(win) & ~blocked[sl]
 
 
-def _centroid(image: np.ndarray, blocked: np.ndarray, row: float, col: float):
-    """Background-subtracted centroid and excess flux of a star near ``(row, col)``."""
+def _gaussian_window(shape: tuple[int, int], row: float, col: float, sigma: float) -> np.ndarray:
+    """Unit-integral circular Gaussian evaluated on a window's pixel grid."""
+    yy, xx = np.indices(shape, dtype=np.float64)
+    return np.exp(-((yy - row) ** 2 + (xx - col) ** 2) / (2.0 * sigma**2)) / (2.0 * math.pi * sigma**2)
+
+
+def _centroid(
+    image: np.ndarray, blocked: np.ndarray, row: float, col: float, sigma: float, sat_rate: float = np.inf
+):
+    """Position and flux of the star near ``(row, col)``, from a masked Gaussian fit.
+
+    A window pixel counts only if it is finite and not blocked, so a star beside a
+    NaN column is measured from the pixels it has instead of being discarded (a
+    centroid of the remaining pixels would be pulled away from the gap). The model
+    is ``flux G(sigma) + background`` with the position free within the window.
+    Returns ``None`` if too few pixels are good or the star is not detected.
+    """
     cut = _star_window(image, blocked, row, col)
     if cut is None:
         return None
-    r0, c0, win = cut
+    r0, c0, win, good = cut
+    if np.any(win[np.isfinite(win)] > 0.5 * sat_rate):
+        return None  # a saturated core or bleed trail is in the window: not a clean star
+    half = win.shape[0] // 2
+    centre = (slice(half - 1, half + 2),) * 2
+    if int(good.sum()) < _REGISTRATION_MIN_GOOD_PIXELS or int(good[centre].sum()) < 6:
+        return None
     ring = np.ones(win.shape, dtype=bool)
     ring[1:-1, 1:-1] = False
-    background = float(np.median(win[ring]))
-    noise = 1.4826 * float(np.median(np.abs(win[ring] - background)))
-    excess = np.maximum(win - background, 0.0)
-    yy, xx = np.indices(win.shape)
-    r_est, c_est = float(row) - (r0 - 3), float(col) - (c0 - 3)
-    for _ in range(3):  # re-centre a 5x5 box on the current centroid estimate
-        box = (np.abs(yy - r_est) <= 2.0) & (np.abs(xx - c_est) <= 2.0)
-        w = np.where(box, excess, 0.0)
-        total = float(w.sum())
-        if total <= 0.0:
-            return None
-        r_est, c_est = float((w * yy).sum() / total), float((w * xx).sum() / total)
-    if total < 10.0 * max(noise, 1e-3) * 5.0:
+    ring &= good
+    if int(ring.sum()) < 6:
         return None
-    return r_est + (r0 - 3), c_est + (c0 - 3), total
+    background = float(np.median(win[ring]))
+    noise = max(1.4826 * float(np.median(np.abs(win[ring] - background))), 1e-3)
+    r_nom, c_nom = float(row) - (r0 - half), float(col) - (c0 - half)
+    excess = np.where(good, win - background, 0.0)
+    flux0 = max(float(excess.sum()), 1.0)
+
+    def residual(p: np.ndarray) -> np.ndarray:
+        model = p[2] * _gaussian_window(win.shape, p[0], p[1], sigma) + p[3]
+        return ((model - win)[good]) / noise
+
+    lo = [r_nom - 3.0, c_nom - 3.0, 0.0, -np.inf]
+    hi = [r_nom + 3.0, c_nom + 3.0, np.inf, np.inf]
+    sol = optimize.least_squares(
+        residual, [r_nom, c_nom, flux0, background], bounds=(lo, hi), x_scale=[1.0, 1.0, flux0, noise]
+    )
+    flux = float(sol.x[2])
+    if not sol.success or flux < _REGISTRATION_MIN_SNR * noise * 2.0 * math.pi * sigma**2:
+        return None
+    return float(sol.x[0]) + (r0 - half), float(sol.x[1]) + (c0 - half), flux
 
 
 def register_catalogue(
@@ -429,19 +471,21 @@ def register_catalogue(
     )
     candidates = candidates[np.argsort(-rate[candidates])][: 4 * _REGISTRATION_MAX_STARS]
     pred_row, pred_col, obs_row, obs_col, used_rate, used_peak = [], [], [], [], [], []
+    flux_ratio: list[float] = []
     for k in candidates:
         others = np.hypot(col - col[k], row - row[k]) < 5.0
         others[k] = False
         if np.any(rate[others] > 0.1 * rate[k]):
             continue  # blended with a comparable neighbour
-        found = _centroid(image, blocked, row[k], col[k])
+        found = _centroid(image, blocked, row[k], col[k], sigma_pix, sat_rate)
         if found is None:
             continue
-        r_obs, c_obs, _ = found
+        r_obs, c_obs, flux_obs = found
         if math.hypot(r_obs - row[k], c_obs - col[k]) > _REGISTRATION_MAX_OFFSET_PIX:
             continue
         pred_row.append(row[k])
         pred_col.append(col[k])
+        flux_ratio.append(flux_obs / rate[k])
         obs_row.append(r_obs)
         obs_col.append(c_obs)
         used_rate.append(rate[k])
@@ -453,7 +497,10 @@ def register_catalogue(
 
     pr, pc = np.array(pred_row), np.array(pred_col)
     dr, dc = np.array(obs_row) - pr, np.array(obs_col) - pc
-    keep = np.ones(pr.size, dtype=bool)
+    # A star measured at much more (a blend) or less (a wrong match) than its catalogue
+    # flux, relative to the other stars, is not a clean registration point.
+    ratio = np.array(flux_ratio)
+    keep = np.abs(np.log(ratio / np.median(ratio))) < math.log(_REGISTRATION_MAX_FLUX_FACTOR)
     d_long, x_long = (dr, pr) if long_axis == "row" else (dc, pc)
     d_short = dc if long_axis == "row" else dr
     mid = 0.5 * (shape[0 if long_axis == "row" else 1] - 1)
@@ -496,8 +543,9 @@ def fit_core_width(
     """Fit the Gaussian core width and a global flux scale from measured catalogue stars.
 
     ``stars`` is the second return of :func:`register_catalogue`. Each star's 7x7
-    cutout is modelled as ``a G(sigma) + b`` (unit-integral Gaussian at the measured
-    centroid); ``sigma`` minimises the summed squared residual relative to ``a``.
+    cutout, minus its edge-ring median, is modelled as ``a G(sigma)`` (unit-integral
+    Gaussian at the measured centroid); ``sigma`` minimises the summed squared
+    residual relative to the measured flux.
     The flux scale is the median of ``a / catalogue_rate`` (it absorbs a zero-point
     error in the catalogue magnitudes). With fewer than three stars returns
     ``(sigma0, 1.0)``.
@@ -510,15 +558,23 @@ def fit_core_width(
             r0, c0 = int(round(r_obs)), int(round(c_obs))
             r_lo, c_lo = max(r0 - 3, 0), max(c0 - 3, 0)
             win = image[r_lo : r0 + 4, c_lo : c0 + 4]
+            good = np.isfinite(win)
+            if int(good.sum()) < _REGISTRATION_MIN_GOOD_PIXELS:
+                continue
             yy = (r_lo + np.arange(win.shape[0]))[:, None] - r_obs
             xx = (c_lo + np.arange(win.shape[1]))[None, :] - c_obs
             gauss = np.exp(-(yy**2 + xx**2) / (2.0 * sigma**2)) / (2.0 * math.pi * sigma**2)
-            design = np.column_stack([gauss.ravel(), np.ones(gauss.size)])
-            coef = np.linalg.lstsq(design, win.ravel(), rcond=None)[0]
-            resid = win.ravel() - design @ coef
-            if coef[0] > 0.0:
-                cost += float(np.sum(resid**2)) / coef[0] ** 2
-                amps.append(coef[0] / rate)
+            ring = np.ones(win.shape, dtype=bool)
+            ring[1:-1, 1:-1] = False
+            ring &= good
+            excess = win - (float(np.median(win[ring])) if int(ring.sum()) >= 6 else 0.0)
+            g, e = gauss[good], excess[good]
+            amp = float(g @ e / (g @ g))
+            if amp > 0.0:
+                # Residual relative to the measured flux (not the fitted amplitude, which
+                # a free background lets grow without bound as the model widens).
+                cost += float(np.sum((e - amp * g) ** 2)) / max(float(e.sum()), 1e-9) ** 2
+                amps.append(amp / rate)
         return cost, np.array(amps)
 
     sol = optimize.minimize_scalar(lambda s: per_star(s)[0], bounds=(0.5, 2.5), method="bounded")
@@ -563,11 +619,23 @@ def predict_contaminant_flux(
     return out
 
 
-def contaminant_fraction(predicted: np.ndarray, observed: np.ndarray) -> np.ndarray:
-    """``phi``: predicted catalogue flux over observed flux (infinite where observed <= 0)."""
-    positive = np.isfinite(observed) & (observed > 0.0)
+def contaminant_fraction(
+    predicted: np.ndarray, observed: np.ndarray, target_halo: np.ndarray | None = None
+) -> np.ndarray:
+    """``phi``: predicted catalogue flux over the target's halo flux in each pixel.
+
+    The denominator is the *predicted* target halo ``target_halo`` (the fitted
+    ``A r^-alpha`` term, without the offset ``c0``), so ``phi`` is a ratio of two
+    model quantities and does not move with a background bias: the observed
+    flux is the halo plus sky residual plus contaminants and is close to zero, or
+    negative, where the halo is faint. ``observed`` only marks pixels with no data
+    (``NaN``). Without a halo model (``target_halo=None``) the observed flux is the
+    denominator, infinite where it is not positive.
+    """
+    denominator = observed if target_halo is None else target_halo
+    positive = np.isfinite(denominator) & (denominator > 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
-        phi = np.where(positive, predicted / np.where(positive, observed, 1.0), np.inf)
+        phi = np.where(positive, predicted / np.where(positive, denominator, 1.0), np.inf)
     phi[predicted <= 0.0] = 0.0
     phi[~np.isfinite(observed)] = np.nan
     return phi
