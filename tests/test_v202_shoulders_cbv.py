@@ -12,7 +12,11 @@ from astropy.table import Table
 from astropy.wcs import WCS
 
 from halophot.cbv import build_ensemble_cbvs, cotrend_lightcurve, load_tess_spoc_cbvs
-from halophot.lightcurve import _TESS_EXCLUDE_CADENCE_QUALITY, _cadence_quality_mask
+from halophot.lightcurve import (
+    _TESS_EXCLUDE_CADENCE_QUALITY,
+    _cadence_quality_mask,
+    extract_halo_lightcurve,
+)
 from halophot.masking import (
     MaskConfig,
     _hysteretic_glare_mask,
@@ -38,19 +42,30 @@ def _star_table(wcs: WCS, pix: list[tuple[float, float]], tmag: list[float]) -> 
 
 
 def test_bleed_stamp_masks_faint_eclipsing_binary_far_down_the_wing() -> None:
-    """Sirius-like 300-row bleed stamp: a T=11.5 star 230 rows away is masked (old cut: 9.11)."""
+    """Sirius-like 300-row bleed stamp with an unsaturated wing (peak 5e4 e-/s).
+
+    A T=11.5 binary 230 rows away is masked (old cut: 9.11), and so is a T=14.5
+    star far down the column, while the same T=14.5 star 5 px from the core sits
+    under a 3e4 e-/s wing and is hidden by the 5-mag local contrast.
+    """
     ny, nx = 300, 11
     wcs = _tess_wcs(ny, nx)
-    cat = _star_table(wcs, [(5.0, 20.0), (5.0, 250.0), (8.0, 200.0)], [-0.89, 11.5, 15.5])
+    pix = [(5.0, 20.0), (5.0, 250.0), (8.0, 200.0), (8.0, 24.0), (2.0, 280.0)]
+    cat = _star_table(wcs, pix, [-0.89, 11.5, 15.5, 14.5, 14.5])
     tgt = wcs.pixel_to_world(5.0, 20.0)
     rr, cc = np.mgrid[0:ny, 0:nx]
-    wing = 3.0e6 / (1.0 + (np.hypot(rr - 20.0, cc - 5.0) / 1.5) ** 2) + 200.0
+    wing = 5.0e4 / (1.0 + (np.hypot(rr - 20.0, cc - 5.0) / 6.0) ** 2) + 200.0
+    assert float(wing.max()) <= 6.5e4  # physical: below TESS full well (7.5e4 e-/s)
 
     kw = {"catalog_table": cat, "offline": True, "target_coord": (tgt.ra.deg, tgt.dec.deg)}
     m_local = mask_background_stars(wcs, (ny, nx), target_mag=-0.89, local_flux_2d=wing, **kw)
     assert bool(m_local[250, 5]) is True  # T=11.5 eclipsing binary masked
+    assert bool(m_local[280, 2]) is True  # T=14.5 far down the wing: sky-limited, masked
+    assert bool(m_local[24, 8]) is False  # T=14.5 inside the bright inner wing: local cut binds
     assert bool(m_local[200, 8]) is False  # T=15.5 is fainter than the 14.64 mag sky limit
     assert bool(m_local[20, 5]) is False  # Primary never self-masks
+    m_flat = mask_background_stars(wcs, (ny, nx), target_mag=-0.89, **kw)
+    assert bool(m_flat[24, 8]) is True  # Without the wing image the flat sky cut masks it
     # The old stamp-wide cut (target_mag + 10 = 9.11 mag) left the binary in the halo
     m_old = mask_background_stars(wcs, (ny, nx), mag_limit=9.11, **kw)
     assert bool(m_old[250, 5]) is False
@@ -59,19 +74,27 @@ def test_bleed_stamp_masks_faint_eclipsing_binary_far_down_the_wing() -> None:
 
 
 def test_local_contrast_limit_uses_smoothed_wing_not_the_contaminant_peak() -> None:
-    """The 5x5 median ignores a star's own peak; a bright local wing raises the bar."""
+    """The 5x5 median ignores a star's own peak; a bright (unsaturated) wing raises the bar."""
     local = np.full((30, 30), 300.0)
-    local[5, 5] = 1.0e6  # contaminant's own peak pixel
-    local[18:30, 18:30] = 1.0e6  # extended very bright wing
+    local[5, 5] = 5.0e4  # contaminant's own peak pixel
+    local[18:30, 18:30] = 5.0e4  # extended bright wing, below TESS full well
     lims = _local_contrast_limits(np.array([5.0, 24.0]), np.array([5.0, 24.0]), local, zp=20.44)
-    assert lims[0] == pytest.approx(20.44 - 2.5 * np.log10(300.0) + 7.5, abs=1e-9)
-    assert lims[1] == pytest.approx(20.44 - 15.0 + 7.5, abs=1e-9)
+    m_wing = 20.44 - 2.5 * np.log10(5.0e4) + 5.0  # 13.69 mag
+    assert lims[0] == pytest.approx(20.44 - 2.5 * np.log10(300.0) + 5.0, abs=1e-9)
+    assert lims[1] == pytest.approx(m_wing, abs=1e-9)
 
     wcs = _tess_wcs(30, 30)
-    cat = _star_table(wcs, [(5.0, 5.0), (24.0, 24.0)], [13.5, 13.5])
+    cat = _star_table(wcs, [(5.0, 5.0), (24.0, 24.0)], [13.5, 13.9])
     m = mask_background_stars(wcs, (30, 30), catalog_table=cat, offline=True, local_flux_2d=local)
-    assert bool(m[5, 5]) is True  # 13.5 <= min(m_loc + 7.5, 14.64)
-    assert bool(m[24, 24]) is False  # 13.5 > 20.44 - 15 + 7.5 = 12.94
+    assert bool(m[5, 5]) is True  # 13.5 <= min(m_loc + 5, 14.64)
+    assert bool(m[24, 24]) is False  # 13.9 > 20.44 - 2.5 log10(5e4) + 5 = 13.69
+
+    # A NaN (saturated) core is ignored by the median rather than read as zero flux:
+    # at (col 25, row 19) the 5x5 window holds 5 sky, 10 wing and 10 NaN pixels.
+    cored = local.copy()
+    cored[20:30, 20:30] = np.nan
+    lim_core = _local_contrast_limits(np.array([25.0]), np.array([19.0]), cored, zp=20.44)
+    assert lim_core[0] == pytest.approx(m_wing, abs=1e-9)  # NaN -> 0 fill gave the 300 e-/s sky
 
 
 def test_crowding_guard_keeps_thirty_percent_of_pixels() -> None:
@@ -149,6 +172,61 @@ def test_fast_cadence_cosmic_rays_masked_but_flares_and_eclipses_kept() -> None:
     assert np.all(build_halo_masks(cube, mission="TESS", dt_days=dt2m).cadence_mask)
     no_mit = build_halo_masks(cube, mission="TESS", dt_days=dt2m, crmiten=False)
     assert not no_mit.cadence_mask[100]
+
+
+def test_fast_cadence_cosmic_ray_pixel_repair_keeps_cadences_and_stellar_signals() -> None:
+    """Poisson space cosmic rays on a 255x11 20-s stamp are repaired pixel by pixel.
+
+    At 2e-4 hits per pixel per cadence about 40% of frames are struck somewhere,
+    so dropping every hit cadence would lose 20-60% of the data. Instead at
+    least 97% of cadences survive, no cosmic-ray spike reaches the light curve,
+    and a coherent flare, delta Scuti pulsation and Algol eclipse are untouched.
+    """
+    rng = np.random.default_rng(2026)
+    n_cad, ny, nx = 4000, 255, 11
+    dt20 = 20.0 / 86400.0
+    times = 3000.0 + np.arange(n_cad) * dt20
+    rr, cc = np.mgrid[0:ny, 0:nx]
+    img = 3.0e4 / (1.0 + (np.hypot(rr - 40.0, cc - 5.0) / 6.0) ** 2) + 300.0
+    model = 1.0 + 0.05 * np.sin(2.0 * np.pi * (times - times[0]) / 0.05)  # delta Scuti
+    ramp = np.clip(np.abs(np.arange(n_cad) - 2500.0) - 60.0, 0.0, 30.0) / 30.0
+    model *= 1.0 - 0.7 * (1.0 - ramp)  # 70%-deep Algol eclipse with 30-cadence ingress
+    model[20] *= 1.5  # coherent single-cadence stellar flare
+    clean = (img[None, :, :] * model[:, None, None]).astype(np.float32)  # float32 like real TPFs
+    clean += (rng.standard_normal(clean.shape, dtype=np.float32) * np.sqrt(clean * 20.0) / 20.0)
+
+    cube = clean.copy()
+    n_hit = int(rng.poisson(2e-4 * cube.size))
+    ti = rng.integers(1, n_cad - 2, n_hit)
+    keep = np.abs(ti - 20) > 3  # keep the flare cadence itself free of hits
+    ti, yi, xi = ti[keep], rng.integers(0, ny, n_hit)[keep], rng.integers(0, nx, n_hit)[keep]
+    dep = np.minimum(rng.lognormal(np.log(2000.0), 1.0, ti.size), 1.0e5)  # e-/s
+    split = rng.random(ti.size) < 0.2  # hits straddling two cadences
+    np.add.at(cube, (ti, yi, xi), np.where(split, 0.5 * dep, dep))
+    np.add.at(cube, (ti[split] + 1, yi[split], xi[split]), 0.5 * dep[split])
+    for t_trk, frac in zip((700, 1500, 2200, 3100, 3700), (1.0, 1.5, 2.0, 3.0, 4.0), strict=True):
+        pix = rng.choice(ny * nx, 40, replace=False)  # +100% to +400% of the stamp sum
+        cube[t_trk].flat[pix] += frac * float(clean[t_trk].sum()) / 40.0
+
+    lc = extract_halo_lightcurve(cube, times=times)
+    flux = np.asarray(lc.flux.value, dtype=np.float64)
+    fin = np.isfinite(flux)
+    assert float(np.mean(fin)) >= 0.97
+    assert int(lc.meta["NCRPIX"]) > 0
+
+    wmap = np.asarray(lc.meta["WEIGHTMAP"], dtype=np.float64)
+    ref = np.tensordot(clean, wmap, axes=([1, 2], [0, 1]))  # same weights, no cosmic rays
+    raw = np.tensordot(cube, wmap, axes=([1, 2], [0, 1]))
+    scale = float(np.median(flux[fin] / ref[fin]))
+    rel = flux / (scale * ref) - 1.0
+    assert float(np.max(raw / ref - 1.0)) > 1.0  # unrepaired, the tracks spike by > +100%
+    assert float(np.mean(np.abs(raw / ref - 1.0) > 1e-3)) > 0.05  # and > 5% of frames by > 0.1%
+    assert float(np.nanmax(np.abs(rel))) < 0.01  # every spike above 1% is gone
+    assert float(np.nanpercentile(np.abs(rel), 99.0)) < 2e-4
+    assert fin[20] and abs(rel[20]) < 1e-4  # flare kept at full amplitude
+    assert np.all(fin[2380:2620]) and float(np.max(np.abs(rel[2380:2620]))) < 2e-4  # eclipse kept
+    pulse = flux[fin] / np.median(flux[fin])
+    assert float(np.percentile(pulse, 99.0) - np.percentile(pulse, 30.0)) > 0.05  # pulsation kept
 
 
 def test_tess_quality_bits_excluded_except_collateral_and_insufficient_targets() -> None:
@@ -318,3 +396,53 @@ def test_cotrend_lightcurve_recovers_systematics_and_preserves_eclipses() -> Non
     assert float(np.nanmedian(out.flux.value)) == pytest.approx(float(np.nanmedian(lc.flux.value)), rel=5e-3)
     with pytest.raises(ValueError, match="does not match"):
         cotrend_lightcurve(lc, cbvs[:, :10])
+
+
+def test_cotrend_inlier_mask_exclusions_never_reenter_the_fit() -> None:
+    """Excluding cadences via ``inlier_mask`` gives the same fit as deleting them."""
+    rng = np.random.default_rng(904)
+    n = 2000
+    t = np.linspace(0.0, 10.0, n)
+    v1, v2 = np.sin(2 * np.pi * t / 7.3), (t - 5.0) / 5.0
+    cbvs = np.vstack([v1 / np.linalg.norm(v1), v2 / np.linalg.norm(v2)])
+    rel = 1.0 + cbvs.T @ np.array([0.4, -0.25]) + rng.normal(0.0, 5e-4, n)
+    rel[600:900] += 1.2e-3  # a 2.4-sigma bump: excluded by the user, too small to clip
+    flux = 3.0e4 * rel
+    keep = np.ones(n, dtype=bool)
+    keep[600:900] = False
+
+    lc_mask = lk.LightCurve(time=t, flux=flux, flux_err=np.full(n, 15.0))
+    lc_mask["inlier_mask"] = keep
+    lc_del = lk.LightCurve(time=t, flux=np.where(keep, flux, np.nan), flux_err=np.full(n, 15.0))
+    out_mask, out_del = cotrend_lightcurve(lc_mask, cbvs), cotrend_lightcurve(lc_del, cbvs)
+    beta_mask = np.asarray(out_mask.meta["CBV_COEFFS"]) * float(np.median(flux))
+    beta_del = np.asarray(out_del.meta["CBV_COEFFS"]) * float(np.nanmedian(lc_del.flux.value))
+    assert np.allclose(beta_mask, beta_del, rtol=1e-9, atol=0.0)
+
+
+def test_spoc_2min_cbvs_cotrend_20s_lightcurve_via_time_fallback() -> None:
+    """A 2-min CBV table matches no 20-s cadence numbers, so ``time_btjd`` interpolation is used."""
+    hdul = _cbv_hdul(50, header_type=True)
+    t_cbv = np.asarray(hdul[2].data["TIME"], dtype=np.float64)
+    vecs = np.vstack([np.asarray(hdul[2].data[f"VECTOR_{k}"], dtype=np.float64) for k in (1, 2, 3)])
+    t20 = 2000.0 + np.arange(49 * 6 + 1) * (20.0 / 86400.0)
+    cad20 = 900_000 + np.arange(t20.size)
+
+    assert np.all(np.isnan(load_tess_spoc_cbvs(hdul, cadenceno=cad20, n_components=3)))  # no time
+    cbv20 = load_tess_spoc_cbvs(hdul, cadenceno=cad20, time_btjd=t20, n_components=3)
+    assert cbv20.shape == (3, t20.size)
+    gap = (t20 > t_cbv[4]) & (t20 < t_cbv[6])  # CBV cadence 5 is flagged GAP
+    assert np.all(np.isnan(cbv20[:, gap])) and np.all(np.isfinite(cbv20[:, ~gap]))
+    for k in range(3):
+        assert np.allclose(cbv20[k, ~gap], np.interp(t20[~gap], t_cbv, vecs[k]), atol=1e-12)
+
+    rng = np.random.default_rng(615)
+    truth = 1.0 + 0.02 * np.nan_to_num(cbv20[0]) - 0.015 * np.nan_to_num(cbv20[1])
+    flux = 8.0e4 * (truth + rng.normal(0.0, 1e-4, t20.size))
+    lc = lk.LightCurve(time=t20, flux=flux, flux_err=np.full(t20.size, 8.0))
+    out = cotrend_lightcurve(lc, cbv20)
+    corrected = np.asarray(out.flux.value, dtype=np.float64)
+    assert np.all(np.isfinite(corrected))  # CBV gap cadences are left uncorrected, not NaN
+    assert np.array_equal(corrected[gap], flux[gap]) and out.meta["CBV_NGAP"] == int(np.sum(gap))
+    resid = corrected[~gap] / np.median(corrected[~gap]) - 1.0
+    assert float(np.std(resid)) < 2e-4  # 0.02 and 0.015 CBV trends reduced to the 1e-4 noise

@@ -74,7 +74,7 @@ KEPLER_SAT_RATE_E_PER_S: float = 1.0e6 / 6.02  # 1.661e5 e-/s (Van Cleve & Caldw
 _DETECTOR_PRF_SIGMA_PIX: float = float(0.5 / (math.sqrt(2.0) * erfinv(math.sqrt(0.5))))
 _OPTICAL_CORE_SIGMA_ARCSEC: float = 2.0
 _ZODIACAL_SKY_MU_MAG_ARCSEC2: float = 22.0
-_LOCAL_CONTRAST_MAG: float = 7.5  # mask stars brighter than 1e-3 of the local wing flux
+_LOCAL_CONTRAST_MAG: float = 5.0  # mask stars brighter than 1e-2 of the local wing flux
 _KEPLER_ZP_MAG: float = 25.3  # Kp of a 1 e-/s source
 _TESS_ZP_MAG: float = 20.44  # T of a 1 e-/s source (Vanderspek et al. 2018)
 _CROWDING_MAX_MASKED_FRAC: float = 0.70
@@ -554,9 +554,11 @@ def mask_background_stars(
     zodiacal sky surface brightness per pixel (about 14.6 mag for *TESS*, 18.2
     mag for *Kepler*/*K2*), and when ``local_flux_2d`` (the median total
     e-/s image, shape ``(ny, nx)``) is given, each star is masked only if it
-    is within 7.5 mag of the smoothed flux at its own position. A bright
-    target's wing therefore hides faint stars near the core, while faint
-    eclipsing binaries hundreds of rows down a bleed stamp are still masked.
+    is within 5 mag of the smoothed flux at its own position. This local term
+    binds above about 2.1e4 e-/s (*TESS*) or 6.6e4 e-/s (*Kepler*/*K2*), i.e.
+    inside the unsaturated inner wing, so a bright target's wing hides faint
+    stars near the core, while faint eclipsing binaries hundreds of rows down
+    a bleed stamp are still masked at the sky limit.
     A crowding guard keeps at least 30% of unsaturated pixels unmasked.
     ``mission`` selects the *Kepler*/*TESS* zero point and saturation rate
     (inferred from the plate scale when ``None``).
@@ -856,22 +858,38 @@ def _local_contrast_limits(
     *,
     zp: float,
 ) -> np.ndarray:
-    """Per-star faint limit ``m_loc + 7.5`` from the local wing surface brightness.
+    """Per-star faint limit ``m_loc + 5.0`` from the local wing surface brightness.
 
     ``local_flux_2d`` (e-/s per pixel) is median-filtered over 5x5 pixels so a
     contaminant's own peak cannot raise its local background and hide itself.
+    Non-finite pixels (e.g. saturated cores) are ignored by the median rather
+    than filled with zero, which would drag the wing level down beside them.
     Each star reads the nearest in-bounds pixel, converts it to a surface
     brightness ``m_loc = zp - 2.5 log10(max(F_loc, 1))``, and is kept if it is
-    within 7.5 mag (a ``1e-3`` flux ratio) of that pixel.
+    within 5 mag (a ``1e-2`` flux ratio) of that pixel.
     """
-    lf = np.asarray(local_flux_2d, dtype=np.float64)
-    clean = np.where(np.isfinite(lf), np.maximum(lf, 0.0), 0.0)
-    smooth = ndimage.median_filter(clean, size=5, mode="nearest")
+    smooth = _nan_median_5x5(np.asarray(local_flux_2d, dtype=np.float64))
     ny, nx = smooth.shape
     ci = np.clip(np.rint(np.nan_to_num(col_pix)), 0, nx - 1).astype(np.int64)
     ri = np.clip(np.rint(np.nan_to_num(row_pix)), 0, ny - 1).astype(np.int64)
     m_loc = zp - 2.5 * np.log10(np.maximum(smooth[ri, ci], 1.0))
     return m_loc + _LOCAL_CONTRAST_MAG
+
+
+def _nan_median_5x5(img: np.ndarray) -> np.ndarray:
+    """NaN-ignoring 5x5 median (edge-replicated borders; all-NaN windows give 0)."""
+    clean = np.where(np.isfinite(img), np.maximum(img, 0.0), np.nan)
+    padded = np.pad(clean, 2, mode="edge")
+    out = np.zeros(clean.shape, dtype=np.float64)
+    rows = max(1, 1_000_000 // (25 * max(clean.shape[1], 1)))
+    for r0 in range(0, clean.shape[0], rows):
+        r1 = min(r0 + rows, clean.shape[0])
+        win = np.lib.stride_tricks.sliding_window_view(padded[r0 : r1 + 4], (5, 5))
+        win = win.reshape(r1 - r0, clean.shape[1], 25)
+        has = np.any(np.isfinite(win), axis=-1)
+        if np.any(has):
+            out[r0:r1][has] = np.nanmedian(win[has], axis=-1)
+    return out
 
 
 def _unsaturated_pixels(
@@ -1703,13 +1721,14 @@ def _lag1_white_sigma(
 
 def _impulse_hits(
     prev: np.ndarray, cur: np.ndarray, nxt: np.ndarray, sigma1: np.ndarray
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Flag cadences (rows) where a few pixels spike upward but the stamp does not.
 
     ``delta = cur - (prev + nxt) / 2`` is each pixel's upward impulse. A cosmic
     ray needs (a) at least one pixel above ``max(10 sigma, 120 e-/s, 25%`` of
     its neighbours``)`` and (b) fewer than 25% of pixels above ``4 sigma``. A
     flare or eclipse moves every pixel together, so it always fails (b).
+    Also returns each row's summed impulse over the strong pixels (e-/s).
     """
     delta = cur - 0.5 * (prev + nxt)
     neigh = np.maximum(np.abs(prev), np.abs(nxt))
@@ -1718,7 +1737,9 @@ def _impulse_hits(
         jumping = delta > 4.0 * sigma1
     n_fin = np.sum(np.isfinite(delta), axis=1)
     frac_jumping = np.sum(jumping, axis=1) / np.maximum(n_fin, 1)
-    return np.any(strong, axis=1) & (frac_jumping < 0.25)
+    hit = np.any(strong, axis=1) & (frac_jumping < 0.25)
+    impulse = np.where(hit, np.sum(np.where(strong, delta, 0.0), axis=1), 0.0)
+    return hit, impulse
 
 
 def _localized_cosmic_ray_cadences(
@@ -1730,19 +1751,23 @@ def _localized_cosmic_ray_cadences(
     flux_scale: float,
     dt_days: float | None,
     times: np.ndarray | None,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Flag cadences in ``idx`` hit by a spatially localized cosmic ray.
 
     20-s *TESS* data has no on-board cosmic-ray mitigation and SPOC often leaves
     ``QUALITY = 0`` on hits of several hundred per cent in a halo pixel. Single
     hits are tested on contiguous triplets ``(t-1, t, t+1)``; hits split over
     two cadences use ``min(x[t], x[t+1])`` against ``(x[t-1] + x[t+2]) / 2``.
-    The scan streams bounded blocks of candidate pixels only.
+    The scan streams bounded blocks of candidate pixels only. Returns
+    ``(flags, impulse, stamp_sum)``: the hit flags, each hit's summed impulse
+    over its struck pixels, and each cadence's summed candidate-pixel flux.
     """
     n = idx.size
     flags = np.zeros(n, dtype=bool)
+    impulse = np.zeros(n, dtype=np.float64)
+    stamp_sum = np.full(n, np.nan, dtype=np.float64)
     if n < 4 or cand_r.size == 0:
-        return flags
+        return flags, impulse, stamp_sum
     step_ok = _contiguous_steps(idx, dt_days=dt_days, times=times, n_cad=flux_arr.shape[0])
     sigma1 = _lag1_white_sigma(flux_arr, idx, step_ok, cand_r, cand_c, flux_scale=flux_scale)
     single = np.zeros(n, dtype=bool)
@@ -1754,16 +1779,49 @@ def _localized_cosmic_ray_cadences(
         s1 = min(s0 + chunk, n)
         lo, hi = max(s0 - 1, 0), min(s1 + 2, n)
         blk = _gather(flux_arr, idx[lo:hi], cand_r, cand_c) * flux_scale
+        stamp_sum[s0:s1] = np.nansum(blk[s0 - lo : s1 - lo], axis=1)
         t1 = np.arange(s0, s1)[single[s0:s1]] - lo
         if t1.size:
-            flags[t1 + lo] |= _impulse_hits(blk[t1 - 1], blk[t1], blk[t1 + 1], sigma1)
+            hit1, imp1 = _impulse_hits(blk[t1 - 1], blk[t1], blk[t1 + 1], sigma1)
+            flags[t1 + lo] |= hit1
+            impulse[t1 + lo] = np.maximum(impulse[t1 + lo], imp1)
         t2 = np.arange(s0, s1)[split[s0:s1]] - lo
         if t2.size:
             pair_min = np.minimum(blk[t2], blk[t2 + 1])
-            hit2 = t2[_impulse_hits(blk[t2 - 1], pair_min, blk[t2 + 2], sigma1)] + lo
-            flags[hit2] = True
-            flags[hit2 + 1] = True
-    return flags
+            hit2, imp2 = _impulse_hits(blk[t2 - 1], pair_min, blk[t2 + 2], sigma1)
+            pos2 = t2[hit2] + lo
+            for p in (pos2, pos2 + 1):
+                flags[p] = True
+                impulse[p] = np.maximum(impulse[p], imp2[hit2])
+    return flags, impulse, stamp_sum
+
+
+_CR_DROP_IMPULSE_FRAC: float = 0.01  # whole-cadence drop only if the hit adds > 1% of the stamp sum
+_CR_MAX_DROP_FRAC: float = 0.03  # never drop more than 3% of the scanned cadences
+
+
+def _stamp_dominating_cosmic_rays(
+    is_cr: np.ndarray, impulse: np.ndarray, stamp_sum: np.ndarray
+) -> np.ndarray:
+    """Subset of ``is_cr`` worth dropping whole: the strongest hits, capped at 3% of cadences.
+
+    On a 2,600-pixel 20-s stamp a cosmic ray lands somewhere in most frames, so
+    dropping every hit cadence would discard 20-60% of the data. Only hits whose
+    summed impulse exceeds 1% of the median stamp sum are dropped here, keeping
+    at most the top 3% by impulse; the smaller hits are repaired pixel by pixel
+    in :func:`halophot.lightcurve.extract_halo_lightcurve`.
+    """
+    drop = np.zeros(is_cr.shape, dtype=bool)
+    fin = np.isfinite(stamp_sum)
+    ref = float(np.median(stamp_sum[fin])) if np.any(fin) else np.nan
+    if not np.isfinite(ref) or ref <= 0.0:
+        return drop
+    cand = np.flatnonzero(is_cr & (impulse > _CR_DROP_IMPULSE_FRAC * ref))
+    n_max = int(math.floor(_CR_MAX_DROP_FRAC * is_cr.size))
+    if cand.size > n_max:
+        cand = cand[np.argsort(-impulse[cand], kind="stable")[:n_max]]
+    drop[cand] = True
+    return drop
 
 
 def build_halo_masks(
@@ -1813,7 +1871,10 @@ def build_halo_masks(
     shoulders and cadence contiguity for the cosmic-ray scan. When
     ``mask_cosmic_rays`` is set, fast cadences (``dt_days <= 45 s``) or cubes
     flagged ``crmiten=False`` (no on-board cosmic-ray mitigation) are scanned
-    for single-pixel cosmic-ray impulses, which drop the affected cadences.
+    for single-pixel cosmic-ray impulses. Only stamp-dominating hits (summed
+    impulse above 1% of the median stamp sum) drop their cadences, capped at
+    the strongest 3% of scanned cadences; smaller hits are left for the
+    per-pixel repair in :func:`~halophot.lightcurve.extract_halo_lightcurve`.
     """
     if config is not None:
         mask_cosmic_rays = config.mask_cosmic_rays
@@ -2106,7 +2167,7 @@ def build_halo_masks(
     fast_cadence = dt_days is not None and 0.0 < float(dt_days) <= _CR_FAST_CADENCE_DAYS
     if mask_cosmic_rays and cand_r.size >= 5 and (fast_cadence or crmiten is False):
         scan_idx = good_idx[keep_cad]
-        is_cr = _localized_cosmic_ray_cadences(
+        is_cr, impulse, stamp_sum = _localized_cosmic_ray_cadences(
             flux_arr,
             scan_idx,
             cand_r,
@@ -2115,8 +2176,9 @@ def build_halo_masks(
             dt_days=float(dt_days) if dt_days is not None else None,
             times=times,
         )
-        if np.any(is_cr) and int(np.sum(~is_cr)) >= max(2, min_valid_cad):
-            cad_mask[scan_idx[is_cr]] = False
+        drop_cr = _stamp_dominating_cosmic_rays(is_cr, impulse, stamp_sum)
+        if np.any(drop_cr) and int(np.sum(~drop_cr)) >= max(2, min_valid_cad):
+            cad_mask[scan_idx[drop_cr]] = False
 
     snr_excl = np.zeros((ny, nx), dtype=bool)
     if float(min_snr) > 0.0:

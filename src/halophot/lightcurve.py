@@ -35,9 +35,14 @@ from ._contract import (
 )
 from ._precision import in_float64
 from .masking import (
+    _CR_CHUNK_ELEMENTS,
+    _CR_FAST_CADENCE_DAYS,
+    _CR_SIGMA_PAIRS,
+    _LAG1_GAUSS_MAD_SCALE,
     KEPLER_SAT_RATE_E_PER_S,
     TESS_SAT_RATE_E_PER_S,
     MaskConfig,
+    _contiguous_steps,
     _estimate_target_mag,
     _integrated_to_rate_unit,
     _is_integrated_count_unit,
@@ -46,6 +51,7 @@ from .masking import (
     _resolve_tpf_column_unit,
     _resolve_tpf_obs_time,
     _resolve_tpf_wcs,
+    _safe_col_nanmedian,
     build_halo_masks,
 )
 from .optimise import OptimConfig, optimise_halo
@@ -1497,6 +1503,83 @@ def _resolve_w_init_vector(
     raise ValueError(f"w_init must be 1D (M,) or 2D (ny, nx), got shape {w_arr.shape}.")
 
 
+def _localized_strong_pixels(
+    prev: np.ndarray, cur: np.ndarray, nxt: np.ndarray, sigma1: np.ndarray
+) -> np.ndarray:
+    """``(M, T)`` pixels struck by a cosmic ray at cadences where the stamp does not move.
+
+    Same test as :func:`halophot.masking._impulse_hits`, transposed to the
+    ``(pixel, cadence)`` layout: ``delta = cur - (prev + nxt) / 2`` must exceed
+    ``max(10 sigma, 120 e-/s, 25%`` of the neighbours``)`` while fewer than 25%
+    of pixels exceed ``4 sigma``, so coherent flares and eclipses never match.
+    """
+    delta = cur - 0.5 * (prev + nxt)
+    neigh = np.maximum(np.abs(prev), np.abs(nxt))
+    sig = sigma1[:, None]
+    with np.errstate(invalid="ignore"):
+        strong = delta > np.maximum(np.maximum(10.0 * sig, 120.0), 0.25 * neigh)
+        jumping = delta > 4.0 * sig
+    n_fin = np.sum(np.isfinite(delta), axis=0)
+    localized = np.sum(jumping, axis=0) / np.maximum(n_fin, 1) < 0.25
+    return strong & localized[None, :]
+
+
+def _repair_fast_cosmic_ray_pixels(
+    pixels_active: np.ndarray, times_active: np.ndarray, dt_days: float
+) -> int:
+    """Repair localized cosmic-ray hits in ``(M, N)`` halo pixels in place; return the count.
+
+    On a 2,600-pixel 20-s stamp a cosmic ray strikes somewhere in most frames,
+    so only the struck pixels are fixed instead of dropping the cadence. Hits
+    split over two contiguous cadences are tested first (``min(x[t], x[t+1])``
+    against ``x[t-1]`` and ``x[t+2]``) and replaced by the straight line between
+    those neighbours; single hits are then replaced by ``(x[t-1] + x[t+1]) / 2``.
+    Contiguity uses ``times_active`` (steps up to ``2.5 dt_days``) and the white
+    noise is the lag-1 ``MAD`` per pixel, as in the cadence-level scan.
+    """
+    m, n = pixels_active.shape
+    if n < 4 or m == 0:
+        return 0
+    step_ok = _contiguous_steps(np.arange(n), dt_days=dt_days, times=times_active, n_cad=n)
+    pairs = np.flatnonzero(step_ok)
+    if pairs.size == 0:
+        return 0
+    if pairs.size > _CR_SIGMA_PAIRS:
+        pairs = pairs[np.linspace(0, pairs.size - 1, _CR_SIGMA_PAIRS).astype(np.int64)]
+    diffs = (pixels_active[:, pairs + 1] - pixels_active[:, pairs]).T
+    med = _safe_col_nanmedian(diffs)
+    sigma1 = np.nan_to_num(_safe_col_nanmedian(np.abs(diffs - med)) / _LAG1_GAUSS_MAD_SCALE, nan=0.0)
+
+    split = np.zeros(n, dtype=bool)
+    split[1:-2] = step_ok[:-2] & step_ok[1:-1] & step_ok[2:]
+    single = np.zeros(n, dtype=bool)
+    single[1:-1] = step_ok[:-1] & step_ok[1:]
+    chunk = int(np.clip(_CR_CHUNK_ELEMENTS // m, 16, _ERR_CHUNK_CADENCES))
+    n_fixed = 0
+    for s0 in range(0, n, chunk):  # Two-cadence hits first, so a half-repaired pair is never used
+        s1 = min(s0 + chunk, n)
+        t = np.arange(s0, s1)[split[s0:s1]]
+        if t.size:
+            base0, base3 = pixels_active[:, t - 1], pixels_active[:, t + 2]
+            pair_min = np.minimum(pixels_active[:, t], pixels_active[:, t + 1])
+            hit = _localized_strong_pixels(base0, pair_min, base3, sigma1)
+            if np.any(hit):
+                step = (base3 - base0) / 3.0
+                pixels_active[:, t] = np.where(hit, base0 + step, pixels_active[:, t])
+                pixels_active[:, t + 1] = np.where(hit, base0 + 2.0 * step, pixels_active[:, t + 1])
+                n_fixed += 2 * int(np.sum(hit))
+    for s0 in range(0, n, chunk):
+        s1 = min(s0 + chunk, n)
+        t = np.arange(s0, s1)[single[s0:s1]]
+        if t.size:
+            prev, cur, nxt = pixels_active[:, t - 1], pixels_active[:, t], pixels_active[:, t + 1]
+            hit = _localized_strong_pixels(prev, cur, nxt, sigma1)
+            if np.any(hit):
+                pixels_active[:, t] = np.where(hit, 0.5 * (prev + nxt), cur)
+                n_fixed += int(np.sum(hit))
+    return n_fixed
+
+
 @in_float64
 def extract_halo_lightcurve(
     tpf: Any,
@@ -1601,6 +1684,7 @@ def extract_halo_lightcurve(
         mask_cfg=mask_cfg,
     )
 
+    crmiten = _header_crmiten(tpf_obj)
     mask_res = build_halo_masks(
         flux_view,
         flux_err=aux["flux_err_view"],
@@ -1621,7 +1705,7 @@ def extract_halo_lightcurve(
         flux_err_scale=aux["flux_err_scale"],
         flux_bkg_scale=aux["flux_bkg_scale"],
         times=times_all,
-        crmiten=_header_crmiten(tpf_obj),
+        crmiten=crmiten,
         config=mask_cfg,
     )
 
@@ -1641,6 +1725,14 @@ def extract_halo_lightcurve(
             ch = ch * flux_scale
         pixels_active[:, start:stop] = ch.T
     times_active = times_all[act_idx]
+
+    n_cr_pix: int | None = None
+    if (
+        mask_cfg.mask_cosmic_rays
+        and pixels_active.shape[0] >= 5
+        and (0.0 < dt_days <= _CR_FAST_CADENCE_DAYS or crmiten is False)
+    ):
+        n_cr_pix = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
 
     w_init_vec = _resolve_w_init_vector(w_init, rows_h, cols_h, ny, nx)
     fit = optimise_halo(pixels_active, times_active, w_init=w_init_vec, config=optim_cfg)
@@ -1727,6 +1819,8 @@ def extract_halo_lightcurve(
     }
     if aux["bkg_order"] is not None:
         extra_meta["BKG_ORD"] = int(aux["bkg_order"])
+    if n_cr_pix is not None:
+        extra_meta["NCRPIX"] = int(n_cr_pix)
     if optim_cfg.compute_uncertainty and fit.weight_std is not None:
         werr_2d = (
             np.full((ny, nx), np.nan, dtype=np.float64)

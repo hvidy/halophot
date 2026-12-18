@@ -1414,9 +1414,10 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
         }
     )
     # Integrated flux ~ 2.7e7 e-/s -> estimated Tmag ~ 1.86, but the faint limit no longer tracks
-    # target_mag + 10: it is set locally from the median e-/s image (7.5 mag below the local wing,
+    # target_mag + 10: it is set locally from the median e-/s image (5 mag below the local wing,
     # capped at the 14.64 mag zodiacal sky limit), so the G=13.5 neighbour is never adopted as the
-    # primary and genuine G=12.5/13.8 field stars are masked rather than silently left in the halo.
+    # primary. Under this flat 1.2e5 e-/s wing the local limit is 20.44 - 12.70 + 5 = 12.74 mag:
+    # the G=12.5 field star is masked, while the G=13.8 star (0.4% of a pixel) is hidden by the wing.
     flux_sir = np.full((24, ny, nx), 1.2e5, dtype=np.float64)
     sir_path = tmp_path / "sirius_missing_gaia.fits"
     tpf_sir = _build_synthetic_halocver_tpf_file(
@@ -1430,7 +1431,7 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
     tpf_cleaned = remove_stars(tpf_sir, catalog_table=gaia_no_prim, offline=True)
     assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 7, 7]))  # Target core never self-masked
     assert np.all(np.isnan(tpf_cleaned.flux.value[:, 2, 2]))
-    assert np.all(np.isnan(tpf_cleaned.flux.value[:, 11, 12]))
+    assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 11, 12]))
     # VizieR TIC (IV/39/tic82: TIC, RAJ2000, DEJ2000, Tmag, Gmag, pmRA, pmDE) must use J2000.0
     tbl_viz_tic = Table(
         {

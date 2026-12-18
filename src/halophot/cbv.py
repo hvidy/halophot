@@ -101,6 +101,31 @@ def _align_columns(native: np.ndarray, src_key: np.ndarray, dst_key: np.ndarray,
     return out
 
 
+def _interp_columns(native: np.ndarray, src_time: np.ndarray, dst_time: np.ndarray) -> np.ndarray:
+    """Linearly interpolate each finite CBV row onto ``dst_time`` across steps <= 1.5 cadences."""
+    out = np.full((native.shape[0], dst_time.size), np.nan, dtype=np.float64)
+    t_fin = np.sort(src_time[np.isfinite(src_time)])
+    steps = np.diff(t_fin)
+    if not np.any(steps > 0.0):
+        return out
+    max_step = 1.5 * float(np.median(steps[steps > 0.0]))
+    for k, row in enumerate(native):
+        ok = np.isfinite(src_time) & np.isfinite(row)
+        if np.sum(ok) < 2:
+            continue
+        order = np.argsort(src_time[ok], kind="stable")
+        ts, vs = src_time[ok][order], row[ok][order]
+        right = np.clip(np.searchsorted(ts, dst_time, side="right"), 1, ts.size - 1)
+        left = right - 1
+        with np.errstate(invalid="ignore"):
+            exact = (dst_time == ts[left]) | (dst_time == ts[right])
+            short = (ts[right] - ts[left] <= max_step) | exact
+            inside = (dst_time >= ts[left]) & (dst_time <= ts[right]) & short
+        frac = (dst_time[inside] - ts[left[inside]]) / (ts[right[inside]] - ts[left[inside]])
+        out[k, inside] = vs[left[inside]] + frac * (vs[right[inside]] - vs[left[inside]])
+    return out
+
+
 def load_tess_spoc_cbvs(
     cbv_fits: str | os.PathLike[str] | fits.HDUList,
     *,
@@ -112,9 +137,12 @@ def load_tess_spoc_cbvs(
     """Read ``VECTOR_1 .. VECTOR_K`` from a *TESS* SPOC CBV file, aligned onto target cadences.
 
     Cadences are matched exactly on ``cadenceno`` when given, otherwise to the
-    nearest CBV ``TIME`` within half a cadence. Unmatched or gapped (``GAP``)
-    cadences are ``NaN``. With neither key the native ``(K, N_cbv)`` vectors
-    are returned.
+    nearest CBV ``TIME`` within half a cadence. If ``cadenceno`` matches no CBV
+    cadence at all (e.g. a 2-min CBV file paired with a 20-s TPF) and
+    ``time_btjd`` is given, each vector is instead interpolated linearly onto
+    ``time_btjd`` across CBV steps of at most ``1.5`` median cadences.
+    Unmatched or gapped (``GAP``) cadences are ``NaN``. With neither key the
+    native ``(K, N_cbv)`` vectors are returned.
     """
     is_hdul = isinstance(cbv_fits, fits.HDUList)
     with contextlib.nullcontext(cbv_fits) if is_hdul else fits.open(cbv_fits, memmap=False) as hdul:
@@ -130,8 +158,12 @@ def load_tess_spoc_cbvs(
             native[:, np.asarray(data[names["GAP"]]).astype(bool)] = np.nan
         keys = {k: np.asarray(data[names[k]], dtype=np.float64) for k in ("CADENCENO", "TIME") if k in names}
 
-    if cadenceno is not None:
-        return _align_columns(native, keys["CADENCENO"], np.asarray(cadenceno, dtype=np.float64), tol=0.0)
+    if cadenceno is not None and "CADENCENO" in keys:
+        cad = np.asarray(cadenceno, dtype=np.float64)
+        matched = np.isin(cad, keys["CADENCENO"][np.isfinite(keys["CADENCENO"])])
+        if np.any(matched) or time_btjd is None or "TIME" not in keys:
+            return _align_columns(native, keys["CADENCENO"], cad, tol=0.0)
+        return _interp_columns(native, keys["TIME"], np.asarray(time_btjd, dtype=np.float64))
     if time_btjd is not None:
         steps = np.diff(np.sort(keys["TIME"][np.isfinite(keys["TIME"])]))
         half = 0.5 * float(np.median(steps[steps > 0.0])) if np.any(steps > 0.0) else 0.0
@@ -169,9 +201,12 @@ def cotrend_lightcurve(
     by ridge-regularized weighted least squares (weights ``1 / flux_err^2``),
     starting from ``lc["inlier_mask"]`` when present and clipping
     ``|resid| > sigma_clip * 1.4826 * MAD`` for ``n_iter`` rounds so eclipses and
-    flares do not drag the fit. Only the zero-median CBV component is subtracted.
-    The input flux is kept in ``raw_flux``; ``meta["CBV_COEFFS"]`` and
-    ``meta["CBV_NCOMP"]`` record the fit.
+    flares do not drag the fit; cadences excluded by ``inlier_mask`` stay out of
+    every round. Only the zero-median CBV component is subtracted, and cadences
+    where the CBVs are ``NaN`` (``GAP`` or unmatched) keep their flux
+    uncorrected rather than becoming ``NaN``. The input flux is kept in
+    ``raw_flux``; ``meta["CBV_COEFFS"]``, ``meta["CBV_NCOMP"]`` and
+    ``meta["CBV_NGAP"]`` (finite cadences left uncorrected) record the fit.
     """
     flux = np.asarray(getattr(lc.flux, "value", lc.flux), dtype=np.float64)
     basis = np.atleast_2d(np.asarray(cbvs, dtype=np.float64))
@@ -196,23 +231,27 @@ def cotrend_lightcurve(
     mask = mask if np.sum(mask) > k_eff + 1 else valid
     if np.sum(mask) <= k_eff + 1:
         raise ValueError("Too few valid cadences to fit the CBVs.")
+    base_mask = mask.copy()  # inlier_mask exclusions persist through every clipping round
     design = np.column_stack([np.ones(flux.size), np.where(valid[None, :], basis, 0.0).T])
     beta = _ridge_wls(design[mask], y[mask], w[mask], l2_reg)
     for _ in range(int(n_iter)):
         resid = y - design @ beta
         scale, centre = _robust_sigma(resid[mask]), np.median(resid[mask])
-        new_mask = valid & (np.abs(resid - centre) <= sigma_clip * scale)
+        new_mask = base_mask & (np.abs(resid - centre) <= sigma_clip * scale)
         if not np.isfinite(scale) or scale <= 0.0 or np.sum(new_mask) <= k_eff + 1:
             break
         mask = new_mask
         beta = _ridge_wls(design[mask], y[mask], w[mask], l2_reg)
 
     beta_cbv = beta[1:]
-    systematic = basis.T @ beta_cbv
+    basis_ok = np.all(np.isfinite(basis), axis=0)
+    systematic = np.where(basis_ok[None, :], basis, 0.0).T @ beta_cbv
     systematic -= np.median(systematic[valid])
+    systematic[~basis_ok] = 0.0  # CBV gaps: leave the flux uncorrected rather than NaN
     lc_out = lc.copy()
     lc_out["raw_flux"] = lc.flux.copy()
     lc_out.flux = lc.flux - med_flux * systematic * getattr(lc.flux, "unit", 1.0)
     lc_out.meta["CBV_COEFFS"] = beta_cbv.tolist()
     lc_out.meta["CBV_NCOMP"] = int(k_eff)
+    lc_out.meta["CBV_NGAP"] = int(np.sum(~basis_ok & np.isfinite(flux)))
     return lc_out
