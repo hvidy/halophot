@@ -43,7 +43,6 @@ dependencies = [
   "matplotlib>=3.8",
   "pyarrow>=15.0",
   "jax>=0.4.30",
-  "optax>=0.2.2",
   "tqdm>=4.66",
 ]
 

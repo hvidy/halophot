@@ -100,9 +100,29 @@ def my_tv(flux, step_mask):
 lc = halophot.extract_halo_lightcurve(tpf, objective="my_tv")
 ```
 
+### Migrating from v1 & Custom JAX Objectives
+
+`halophot` v2 uses zero-dependency pure-JAX optimization (`jax` + `numpy`/`scipy`/`astropy`/`lightkurve`, with no `optax`, `equinox`, or `optimistix` requirement). Legacy v1 `halo_tpf`, `do_lc`, and `deathstar=...` calls remain supported (emitting `DeprecationWarning`; `deathstar` maps directly to `remove_contaminants`):
+
+```python
+import jax.numpy as jnp
+import halophot
+
+
+def my_obj(flux, *, step_mask):
+    diffs = flux[1:] - flux[:-1]
+    step_loss = jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)
+    return jnp.sum(step_loss) / jnp.maximum(jnp.sum(step_mask), 1)
+
+
+lc = halophot.extract_halo_lightcurve(tpf, objective=my_obj, remove_contaminants=True, sigclip=True)
+```
+
+Structured configuration dataclasses expose masking and solver controls directly: `halophot.MaskConfig(exclude_zero_mean_sky=True, ...)` (set `exclude_zero_mean_sky=False` to retain sky-dominated pixels on faint *K2* stamps) and `halophot.OptimConfig(du_max=1.5, memory_size=20, max_lifts=6, ...)` (logit step trust cap, L-BFGS secant history depth, and monotone Frank–Wolfe coordinate-lifting budget). Direct `halophot.optimise_halo(...)` calls return a `HaloFitResult` including `kkt_gap`, `fw_gap`, and `exit_reason` (`"kkt"`, `"stagnation"`, `"line_search"`, `"maxiter"`, or `"failed"`).
+
 ### Key features
 
-- **Direct Physical Simplex Core**: Zero-mean softmax logits (`w = softmax(u - mean(u))`) optimized in locally scoped `float64` via `optax.lbfgs` + zoom line search without mutating global `jax_enable_x64`.
+- **Direct Physical Simplex Core**: Zero-mean softmax logits (`w = softmax(u - mean(u))`) optimized in locally scoped `float64` via a pure-JAX trust-capped two-loop L-BFGS solver with a Strong–Wolfe zoom line search, diagonal preconditioning, and monotone Frank–Wolfe coordinate lifting without mutating global `jax_enable_x64`.
 - **Scale-Invariant Smooth L1 & $\mathcal{O}(N)$ `tv_exp`**: Cancellation-free Charbonnier smoothing scales dynamically to `eps_eff = epsilon * median(|df_init|)` across `0.1 ppm` to `10%` targets, strictly masks spacecraft downlink gaps, and evaluates multi-lag `tv_exp` via `jax.lax.scan` in `< 10 MB` RAM.
 - **Unified Coherent `flux_err` & Low-RAM 20-s Processing**: Keeps 3D TPF arrays as `float32` views (`< 2 GiB` host RAM on 20-s *TESS* sectors), excludes `PIXEL_QUALITY` bad pixels, flags `sigclip` outliers in `lc["inlier_mask"]` without discarding astrophysical eclipses, and propagates uncorrelated pixel noise, exact WLS oblique `SMEAR_ERR`, and `BKG_CHOL` / `BKG_BASIS` covariance without double-counting.
 - **HPC Templates**: Root-mapped Apptainer (`halo.sif` via `hpc/virgil_halophot.def` and `hpc/build_halo_sif.sbatch`) and CPU/A100 Slurm templates (`hpc/halophot_survey_cpu.sbatch`, `hpc/halophot_survey_gpu.sbatch`) for Swinburne Ngarrgu Tindebeek (`tooarrana` / `trevor`) are provided in `hpc/`.

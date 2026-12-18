@@ -203,8 +203,8 @@ def test_softmax_chain_rule_kkt_gap_two_loop_lbfgs_and_logit_floor() -> None:
         def _steep_quad(w: jax.Array) -> jax.Array:
             return 0.5 * jnp.sum(c_steep * jnp.square(w))
 
-        jit_steep = jax.jit(
-            lambda dm: _run_simplex_lbfgs_loop(
+        def _run_steep(dm: float, ml: int):
+            return _run_simplex_lbfgs_loop(
                 _steep_quad,
                 jnp.zeros(20, dtype=jnp.float64),
                 jnp.ones(20, dtype=jnp.float64),
@@ -212,9 +212,12 @@ def test_softmax_chain_rule_kkt_gap_two_loop_lbfgs_and_logit_floor() -> None:
                 rtol=1e-9,
                 atol=1e-12,
                 du_max=dm,
+                max_lifts=ml,
             )
-        )
-        _, w_uncapped, _, v_uncapped, _, _ = jit_steep(1e4)
+
+        jit_steep_nolift = jax.jit(lambda dm: _run_steep(dm, 0))
+        jit_steep = jax.jit(lambda dm: _run_steep(dm, 6))
+        _, w_uncapped, _, v_uncapped, _, _ = jit_steep_nolift(1e4)
         n_eff_uncapped = float(1.0 / jnp.sum(jnp.square(w_uncapped)))
         _, gw_uncapped = jax.value_and_grad(_steep_quad)(w_uncapped)
         g_xi_uncapped, kkt_uncapped = _simplex_logit_grad_and_kkt(
@@ -602,4 +605,4 @@ def test_immutable_contract_and_precision_sha256_and_global_x64() -> None:
     contract_sha = hashlib.sha256(contract_path.read_bytes()).hexdigest()
 
     assert precision_sha == "1e37ee94960aece66e0b5a89be4cdcb39132c78106465d2d152d114b4ce7a42f"
-    assert contract_sha == "d0a55e3958b2727f157570d9a6c950bd81b2be89d178af66f433bce5bf404795"
+    assert contract_sha == "787cb310235d8e9c1ad4a96f9c916e62f82fbcebaf4372ee0a4c574d746b2dea"

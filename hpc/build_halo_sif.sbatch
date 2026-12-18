@@ -18,11 +18,11 @@ set -eo pipefail  # omit -u: Lmod reads unset variables (PS1) inside `module loa
 : "${MYFRED:=/fred/${OZ_PROJECT:-oz440}/$USER}"
 : "${SCRATCH:=/aphid/scratch-3month/$USER}"
 
-# Default to immutable v2.0.1 release tags; for pre-tag branch/commit builds override via:
+# Default to immutable v2.0.2 release tags; for pre-tag branch/commit builds override via:
 #   MUNDEY_REF=dev TESSBKGD_REF=dev HALOPHOT_REF=dev sbatch hpc/build_halo_sif.sbatch
-MUNDEY_REF="${MUNDEY_REF:-v2.0.1}"
-TESSBKGD_REF="${TESSBKGD_REF:-v2.0.1}"
-HALOPHOT_REF="${HALOPHOT_REF:-v2.0.1}"
+MUNDEY_REF="${MUNDEY_REF:-v2.0.2}"
+TESSBKGD_REF="${TESSBKGD_REF:-v2.0.2}"
+HALOPHOT_REF="${HALOPHOT_REF:-v2.0.2}"
 
 SUBMIT_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 if [ -n "${DEF_FILE:-}" ]; then
@@ -95,7 +95,7 @@ for cuda_pkg in ("jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt"):
             f"JAX/CUDA ABI version mismatch: jax={md.version('jax')} vs {cuda_pkg}={pkg_ver}"
         )
 
-for pkg in ("optax", "lightkurve", "mundey", "tessbkgd", "halophot"):
+for pkg in ("lightkurve", "mundey", "tessbkgd", "halophot"):
     print(pkg, md.version(pkg))
 PY
 JAX_PLATFORMS=cpu apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" halo --help >/dev/null

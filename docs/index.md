@@ -97,7 +97,25 @@ def l2_entropy(flux, *, step_mask, weights):
 lc = halophot.extract_halo_lightcurve(tpf, objective="l2_entropy")
 ```
 
-Structured options can be grouped into `halophot.MaskConfig(...)` and `halophot.OptimConfig(...)` or passed directly as keyword arguments. Legacy `halo_tpf` / `halo_tpf_tess` shims remain available (emitting `DeprecationWarning`).
+Structured options can be grouped into `halophot.MaskConfig(...)` (including `exclude_zero_mean_sky=True` and `remove_contaminants=...`) and `halophot.OptimConfig(...)` (including `du_max=1.5`, `memory_size=20`, and `max_lifts=6`) or passed directly as keyword arguments.
+
+### Migrating from v1 & Custom JAX Objectives
+
+`halophot` v2 uses zero-dependency pure-JAX optimization (`jax` + `numpy`/`scipy`/`astropy`/`lightkurve`, with no `optax`, `equinox`, or `optimistix` requirement). Legacy v1 `halo_tpf`, `halo_tpf_tess`, `do_lc`, and `deathstar=...` calls remain supported (emitting `DeprecationWarning`; `deathstar` maps directly to `remove_contaminants`):
+
+```python
+import jax.numpy as jnp
+import halophot
+
+
+def my_obj(flux, *, step_mask):
+    diffs = flux[1:] - flux[:-1]
+    step_loss = jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)
+    return jnp.sum(step_loss) / jnp.maximum(jnp.sum(step_mask), 1)
+
+
+lc = halophot.extract_halo_lightcurve(tpf, objective=my_obj, remove_contaminants=True, sigclip=True)
+```
 
 ### Command-line usage
 

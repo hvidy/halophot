@@ -32,7 +32,8 @@ from ._contract import (
 from ._precision import in_float64
 from .lightcurve import compute_coherent_flux_err
 from .masking import remove_stars as remove_stars
-from .optimise import _run_simplex_lbfgs_loop
+from .optimise import _compute_diag_scale, _run_simplex_lbfgs_loop
+from .simplex import initial_logits, logits_to_weights
 
 """-----------------------------------------------------------------
 halo_tools.py
@@ -439,7 +440,13 @@ def _get_cached_minimiser(objective: str, lag: int):
     weight_callable = objectives.weight_mapping[objective]
 
     @jax.jit
-    def _run(w0: jax.Array, pvec: jax.Array, max_steps: int):
+    def _run(
+        w0: jax.Array,
+        pvec: jax.Array,
+        d_scale: jax.Array,
+        u_cold: jax.Array,
+        max_steps: int,
+    ):
         if objective == "owl":
 
             def _eval_w(w: jax.Array) -> jax.Array:
@@ -456,12 +463,13 @@ def _get_cached_minimiser(objective: str, lag: int):
         u_final, _, v0, best_v, conv, n_steps = _run_simplex_lbfgs_loop(
             _eval_w,
             u_start,
-            jnp.ones_like(u_start),
+            d_scale,
             max_steps,
             1e-7,
             1e-12,
             p_bar=p_bar,
             p_rms=p_rms,
+            u_ref=u_cold,
         )
         return u_final, v0, best_v, conv, n_steps
 
@@ -483,10 +491,10 @@ def jax_func(pixelvector_jax, w_init, objective, maxiter, lag):
         raise ValueError(f"lag must be an integer >= 1, got {lag!r}.")
     lag_int = int(lag)
 
-    pvec = jnp.asarray(pixelvector_jax, dtype=jnp.float64)
-    if pvec.ndim != 2:
-        raise ValueError(f"pixelvector_jax must be 2D (npix, n_cad), got shape {pvec.shape}.")
-    npix, n_cad = pvec.shape
+    pvec_np = np.asarray(pixelvector_jax, dtype=np.float64)
+    if pvec_np.ndim != 2:
+        raise ValueError(f"pixelvector_jax must be 2D (npix, n_cad), got shape {pvec_np.shape}.")
+    npix, n_cad = pvec_np.shape
     if npix < 1:
         raise ValueError(f"pixelvector_jax must contain at least 1 pixel, got npix={npix}.")
     min_cad = _min_cadences_for_objective(objective, lag_int)
@@ -495,19 +503,35 @@ def jax_func(pixelvector_jax, w_init, objective, maxiter, lag):
             f"Objective {objective!r} with lag={lag_int} requires at least {min_cad} cadences, "
             f"got n_cad={n_cad}."
         )
-    if not bool(jnp.all(jnp.isfinite(pvec))):
+    if not np.all(np.isfinite(pvec_np)):
         raise ValueError("pixelvector_jax contains non-finite values.")
-    if not bool(jnp.any(jnp.abs(pvec) > 1e-30)):
+    if not np.any(np.abs(pvec_np) > 1e-30):
         raise ValueError("pixelvector_jax has zero flux (non-finite normalized objective).")
 
+    pvec = jnp.asarray(pvec_np, dtype=jnp.float64)
     w0 = jnp.asarray(w_init, dtype=jnp.float64)
     if w0.shape != (npix,):
         raise ValueError(f"w_init shape {w0.shape} does not match (npix,) = ({npix},).")
     if not bool(jnp.all(jnp.isfinite(w0))):
         raise ValueError("w_init contains non-finite values.")
 
+    p_bar_np = np.mean(pvec_np, axis=1)
+    u_ref = initial_logits(p_bar_np, w_init=None)
+    if npix > 1:
+        w_ref_np = np.asarray(logits_to_weights(u_ref), dtype=np.float64)
+        step_len = max(n_cad - lag_int, 0)
+        step_mask_np = np.ones(step_len, dtype=bool)
+        d_scale = jnp.asarray(
+            _compute_diag_scale(w_ref_np, pvec_np, step_mask_np, lag_int),
+            dtype=jnp.float64,
+        )
+    else:
+        d_scale = jnp.ones(1, dtype=jnp.float64)
+
     runner = _get_cached_minimiser(objective, lag_int)
-    best_logits, loss_init, final_loss, converged, n_steps = runner(w0, pvec, maxiter_int)
+    best_logits, loss_init, final_loss, converged, n_steps = runner(
+        w0, pvec, d_scale, u_ref, maxiter_int
+    )
     if not bool(jnp.all(jnp.isfinite(best_logits))) or not bool(jnp.isfinite(final_loss)):
         raise ValueError(
             f"Optimization for objective={objective!r} produced a non-finite solution or loss."
@@ -571,7 +595,7 @@ def tv_tpf(
     npix = pixelvector_np.shape[0]
 
     if w_init is None:
-        logits_init = jnp.zeros(npix, dtype=jnp.float64)
+        logits_init = initial_logits(np.mean(pixelvector_np, axis=1), w_init=None)
     else:
         w_arr = jnp.asarray(w_init, dtype=jnp.float64)
         if w_arr.shape != (npix,):
@@ -1042,6 +1066,14 @@ def plot_all(ts, image, weightmap, save_file=None, formal_name="test", title=Tru
 # =========================================================================
 
 
+def _safe_tpf_attr(tpf_obj: object, attr: str) -> Any:
+    """Read an optional Lightkurve TPF attribute, returning ``None`` on ``AttributeError``/``KeyError``."""
+    try:
+        return getattr(tpf_obj, attr, None)
+    except (AttributeError, KeyError):
+        return None
+
+
 def _compute_legacy_tpf_flux_err(
     tpf_obj,
     weightmap_dict: dict[str, object],
@@ -1052,7 +1084,18 @@ def _compute_legacy_tpf_flux_err(
 ) -> np.ndarray:
     """Propagate coherent normalized ``flux_err`` on ``halo_tpf`` / ``halo_tpf_tess``."""
     n_total = len(corr_flux)
-    fe_obj = getattr(tpf_obj, "flux_err", None)
+    raw_f_obj = _safe_tpf_attr(tpf_obj, "flux")
+    full_flux_arr = (
+        np.asarray(
+            raw_f_obj.value if hasattr(raw_f_obj, "value") else raw_f_obj,
+            dtype=np.float64,
+        )
+        if raw_f_obj is not None
+        else None
+    )
+    if full_flux_arr is None or full_flux_arr.shape != flux_arr.shape:
+        full_flux_arr = flux_arr
+    fe_obj = _safe_tpf_attr(tpf_obj, "flux_err")
     fe_arr = (
         np.asarray(fe_obj.value if hasattr(fe_obj, "value") else fe_obj, dtype=np.float64)
         if fe_obj is not None
@@ -1061,7 +1104,7 @@ def _compute_legacy_tpf_flux_err(
     if fe_arr is not None and not np.any(np.isfinite(fe_arr) & (fe_arr > 0.0)):
         fe_arr = None
 
-    fbe_obj = getattr(tpf_obj, "flux_bkg_err", None)
+    fbe_obj = _safe_tpf_attr(tpf_obj, "flux_bkg_err")
     fbe_arr = (
         np.asarray(fbe_obj.value if hasattr(fbe_obj, "value") else fbe_obj, dtype=np.float64)
         if fbe_obj is not None
@@ -1120,6 +1163,7 @@ def _compute_legacy_tpf_flux_err(
             seg_err = compute_coherent_flux_err(
                 w_ny_nx,
                 flux_err=None if fe_arr is None else fe_arr[sl],
+                flux=full_flux_arr[sl],
                 smear_err=None if se_arr is None else se_arr[sl],
                 bkg_cov=bkg_cov_seg,
                 flux_bkg_err=None if fbe_arr is None else fbe_arr[sl],
@@ -1149,6 +1193,7 @@ def _compute_legacy_tpf_flux_err(
     err_out = compute_coherent_flux_err(
         w_ny_nx,
         flux_err=fe_arr,
+        flux=full_flux_arr,
         smear_err=se_arr,
         bkg_cov=bkg_cov,
         flux_bkg_err=fbe_arr,
@@ -1235,12 +1280,15 @@ def _run_legacy_tpf_halo(
     mission = "tess" if tpf_obj.mission == "TESS" else "kepler"
 
     cent_col, cent_row = tpf_obj.estimate_centroids(aperture_mask=ap_mask)
+    pc1 = _safe_tpf_attr(tpf_obj, "pos_corr1")
+    pc2 = _safe_tpf_attr(tpf_obj, "pos_corr2")
+    n_q = len(tpf_obj.time.value)
     ts = Table(
         {
             "time": tpf_obj.time.value,
             "cadence": tpf_obj.cadenceno,
-            "x": tpf_obj.hdu[1].data["POS_CORR1"][tpf_obj.quality_mask],
-            "y": tpf_obj.hdu[1].data["POS_CORR2"][tpf_obj.quality_mask],
+            "x": np.zeros(n_q, dtype=np.float64) if pc1 is None else np.asarray(pc1),
+            "y": np.zeros(n_q, dtype=np.float64) if pc2 is None else np.asarray(pc2),
             "quality": tpf_obj.quality,
         }
     )
@@ -1296,8 +1344,10 @@ def _run_legacy_tpf_halo(
         flux_err=flux_err_lc,
         **keys,
     )
-    lc_out["pos_corr1"] = tpf_obj.pos_corr1
-    lc_out["pos_corr2"] = tpf_obj.pos_corr2
+    if pc1 is not None:
+        lc_out["pos_corr1"] = pc1
+    if pc2 is not None:
+        lc_out["pos_corr2"] = pc2
     lc_out.meta = dict(lc_out.meta)
     if use_tpf_headers:
         object.__setattr__(lc_out, "primary_header", tpf_obj.hdu[0].header)
