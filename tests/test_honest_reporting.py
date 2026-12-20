@@ -17,15 +17,14 @@ import pytest
 from astropy.io import fits
 
 import halophot.optimise as opt
+from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot.lightcurve import (
     HaloQuality,
     PixelRepairs,
     _halo_quality_flags,
     _repair_fast_cosmic_ray_pixels,
     compute_coherent_flux_err,
-    extract_halo_lightcurve,
 )
-from halophot.masking import build_halo_masks
 from halophot.optimise import EXIT_REASONS, optimise_halo
 
 DT_20S = 20.0 / 86400.0

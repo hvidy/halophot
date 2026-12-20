@@ -29,7 +29,7 @@ from .halo_tools import (
     stitch,
     translate_greek,
 )
-from .lightcurve import extract_halo_lightcurve, write_lightcurve_fits
+from .lightcurve import extract_halo_lightcurve
 from .masking import _estimate_target_mag
 from .optimise import cadence_scaled_savgol_window
 
