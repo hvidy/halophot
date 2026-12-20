@@ -720,9 +720,13 @@ def test_gaia_stars_missing_from_the_catalogue_are_added_down_to_the_magnitude_l
     new["phot_g_mean_mag"] = 8.0  # bright enough to matter, and absent from the catalogue
     from astropy.table import vstack
 
-    gaia = vstack([base, new])
+    blank = new.copy()  # a source with no G photometry: NaN in a CSV, a masked value once read into a Table
+    blank["source_id"] = 1000
+    blank["phot_g_mean_mag"] = np.ma.masked_array([0.0], mask=[True])
+    gaia = vstack([base, new, blank])
     without = _per_star_masks(sc, gaia_table=gaia, gaia_mag_limit=None)
     with_extra = _per_star_masks(sc, gaia_table=gaia, gaia_mag_limit=16.0)
+    # The source without a magnitude is left out (not read as G = 0, which would be the brightest star in the sky).
     assert with_extra.eligibility.n_catalogue_stars == without.eligibility.n_catalogue_stars + 1
     assert with_extra.source_excluded_mask.sum() > without.source_excluded_mask.sum()
 

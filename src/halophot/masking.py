@@ -74,6 +74,7 @@ from .variability import (
     DEFAULT_VARIABILITY_FLOOR,
     assign_variability,
     classify_gaia,
+    gaia_column,
     gaia_to_tmag,
     load_gaia_table,
 )
@@ -979,15 +980,18 @@ def _with_gaia(
     near_primary, dist_to_target = stars.near_primary, stars.dist_to_target
     a_j, label = var.value, var.label
     if gaia is not None and gaia_mag_limit is not None and mag is not None:
-        g_ra = np.asarray(gaia["ra"], dtype=float)
-        g_dec = np.asarray(gaia["dec"], dtype=float)
+        def gcol(name: str, default: float = np.nan) -> np.ndarray:
+            data = gaia_column(gaia, name)  # masked entries (NaN in the source file) come back as NaN
+            return np.full(len(gaia), default) if data is None else np.asarray(data, dtype=float)
+
+        g_ra, g_dec = gcol("ra"), gcol("dec")
         dt = 0.0 if epoch is None else epoch - 2016.0
-        pm_ra = np.nan_to_num(np.asarray(gaia["pmra"], dtype=float)) if "pmra" in gaia.colnames else 0.0 * g_ra
-        pm_dec = np.nan_to_num(np.asarray(gaia["pmdec"], dtype=float)) if "pmdec" in gaia.colnames else 0.0 * g_ra
+        pm_ra = np.nan_to_num(gcol("pmra", 0.0))
+        pm_dec = np.nan_to_num(gcol("pmdec", 0.0))
         g_ra = g_ra + pm_ra / np.cos(np.deg2rad(g_dec)) * dt / 3.6e6
         g_dec = g_dec + pm_dec * dt / 3.6e6
-        g_mag = np.asarray(gaia["phot_g_mean_mag"], dtype=float)
-        bp_rp = np.asarray(gaia["bp_rp"], dtype=float) if "bp_rp" in gaia.colnames else np.full(len(gaia), np.nan)
+        g_mag = gcol("phot_g_mean_mag")
+        bp_rp = gcol("bp_rp")
         cand = np.isfinite(g_ra) & np.isfinite(g_dec) & np.isfinite(g_mag) & (g_mag < float(gaia_mag_limit))
         if np.any(cand) and ra.size:
             gc = SkyCoord(ra=g_ra[cand] * u.deg, dec=g_dec[cand] * u.deg)

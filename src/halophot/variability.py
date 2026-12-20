@@ -37,6 +37,7 @@ __all__ = [
     "StarVariability",
     "assign_variability",
     "classify_gaia",
+    "gaia_column",
     "gaia_to_tmag",
     "load_gaia_table",
 ]
@@ -79,10 +80,10 @@ class StarVariability:
     n_fallback: int  # stars given ``variability_class`` for want of Gaia information
 
 
-def _column(table: Table, name: str) -> np.ndarray | None:
+def gaia_column(table: Table, name: str) -> np.ndarray | None:
     lowered = {c.lower(): c for c in table.colnames}
     if name.lower() not in lowered:
-        return None
+        return None  # absent column; masked entries of a present one come back as NaN
     col = table[lowered[name.lower()]]
     data = col.filled(np.nan) if hasattr(col, "filled") and np.issubdtype(col.dtype, np.floating) else col
     return np.asarray(data)
@@ -131,10 +132,10 @@ def classify_gaia(
     nan = np.full(n, np.nan)
 
     def col(name: str) -> np.ndarray:
-        data = _column(gaia, name)
+        data = gaia_column(gaia, name)
         return nan if data is None else np.asarray(data, dtype=float)
 
-    flag = _column(gaia, "phot_variable_flag")
+    flag = gaia_column(gaia, "phot_variable_flag")
     is_var = np.zeros(n, dtype=bool) if flag is None else np.char.upper(np.asarray(flag).astype(str)) == "VARIABLE"
     g_mag, bp_rp, plx = col("phot_g_mean_mag"), col("bp_rp"), col("parallax")
     plx_err = col("parallax_error")
@@ -189,10 +190,10 @@ def assign_variability(
     label = np.full(n, "no_gaia_match", dtype=object)
     if gaia is not None and len(gaia) > 0 and n > 0:
         classes = gaia_classes or classify_gaia(gaia, band_uhz=band_uhz, floor=floor, value=value)
-        ra = np.asarray(_column(gaia, "ra"), dtype=float)
-        dec = np.asarray(_column(gaia, "dec"), dtype=float)
+        ra = np.asarray(gaia_column(gaia, "ra"), dtype=float)
+        dec = np.asarray(gaia_column(gaia, "dec"), dtype=float)
         dt = 0.0 if epoch_jyear is None else float(epoch_jyear) - 2016.0
-        pmra, pmdec = _column(gaia, "pmra"), _column(gaia, "pmdec")
+        pmra, pmdec = gaia_column(gaia, "pmra"), gaia_column(gaia, "pmdec")
         if pmra is not None and pmdec is not None and dt != 0.0:
             pmra = np.nan_to_num(np.asarray(pmra, dtype=float))
             pmdec = np.nan_to_num(np.asarray(pmdec, dtype=float))
