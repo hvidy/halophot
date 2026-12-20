@@ -1,0 +1,309 @@
+"""Pollux (TIC 423088367) sector 20 contained-column superpixel regression. Not a CI test.
+
+Runs ``extract_halo_lightcurve`` on Pollux S20 with ``superpixels="none"`` and
+``superpixels="contained"``, checks the expected contained/EDGE column split,
+verifies that high-frequency lag-1 scatter is not degraded relative to halo-only,
+and checks that the solar-like oscillation peak frequency ``nu_max`` and
+integrated excess RMS amplitude agree within the bootstrap uncertainty.
+
+Pass ``--data-dir`` pointing either to a directory containing ``sub_flux.npy``,
+``cal_flux.npy``, and ``meta.npz`` (or a single ``*.fits`` TPF), or directly to
+a *TESS* TPF FITS file:
+
+    python scripts/pollux_superpixel_regression.py --data-dir /path/to/pollux_s20
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+from pathlib import Path
+from typing import Any
+
+import lightkurve as lk
+import numpy as np
+from astropy.io import fits
+from astropy.timeseries import LombScargle
+from lightkurve.targetpixelfile import TessTargetPixelFile
+
+from halophot.lightcurve import extract_halo_lightcurve
+
+EXPECTED_CONTAINED_COLS: list[int] = [9, 10, 11, 12, 15, 16]
+EXPECTED_EDGE_COLS: list[int] = [13, 14]
+DAY_TO_MUHZ: float = 1e6 / 86400.0
+
+
+def load_pollux_s20_tpf(data_path: str | Path) -> TessTargetPixelFile:
+    """Load Pollux S20 from a FITS TPF file or a directory with ``sub_flux.npy``/``cal_flux.npy``/``meta.npz``."""
+    path = Path(data_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Pollux S20 data path does not exist: {path}")
+
+    if path.is_file():
+        tpf = lk.read(path)
+        if not isinstance(tpf, TessTargetPixelFile):
+            raise TypeError(f"Expected TessTargetPixelFile, got {type(tpf).__name__}.")
+        return tpf
+
+    sub_path = path / "sub_flux.npy"
+    cal_path = path / "cal_flux.npy"
+    meta_path = path / "meta.npz"
+    if sub_path.is_file() and cal_path.is_file() and meta_path.is_file():
+        sub_flux = np.asarray(np.load(sub_path), dtype=np.float32)
+        cal_flux = np.asarray(np.load(cal_path), dtype=np.float32)
+        bkg_flux = (cal_flux - sub_flux).astype(np.float32)
+        n_cad, ny, nx = sub_flux.shape
+        meta = np.load(meta_path, allow_pickle=True)
+
+        def _pick(keys: tuple[str, ...]) -> np.ndarray | None:
+            for k in keys:
+                if k in meta.files:
+                    return np.asarray(meta[k])
+            return None
+
+        times_raw = _pick(("time", "times", "times_btjd", "btjd"))
+        if times_raw is None:
+            times = 1842.0 + np.arange(n_cad, dtype=np.float64) * (120.0 / 86400.0)
+        else:
+            times = np.asarray(times_raw, dtype=np.float64)
+
+        flux_err_raw = _pick(("flux_err", "FLUX_ERR"))
+        if flux_err_raw is not None and flux_err_raw.shape == sub_flux.shape:
+            flux_err = np.asarray(flux_err_raw, dtype=np.float32)
+        else:
+            dt_sec = 120.0
+            pos_diffs = np.diff(times[np.isfinite(times)])
+            pos_diffs = pos_diffs[pos_diffs > 0.0]
+            if pos_diffs.size > 0:
+                dt_sec = float(np.median(pos_diffs)) * 86400.0
+            flux_err = np.sqrt(np.maximum(cal_flux, 0.0) / max(dt_sec, 1.0)).astype(np.float32)
+
+        pc1 = _pick(("pos_corr1", "POS_CORR1"))
+        pc2 = _pick(("pos_corr2", "POS_CORR2"))
+        qual = _pick(("quality", "QUALITY"))
+        cadno = _pick(("cadenceno", "CADENCENO"))
+
+        dim_str = f"({nx},{ny})"
+        cols = [
+            fits.Column("TIME", "D", unit="BJD - 2457000, days", array=times),
+            fits.Column(
+                "CADENCENO",
+                "J",
+                array=np.asarray(cadno, dtype=np.int32)
+                if cadno is not None
+                else np.arange(1, n_cad + 1, dtype=np.int32),
+            ),
+            fits.Column(
+                "FLUX", f"{ny * nx}E", unit="e-/s", dim=dim_str, array=sub_flux
+            ),
+            fits.Column(
+                "FLUX_ERR", f"{ny * nx}E", unit="e-/s", dim=dim_str, array=flux_err
+            ),
+            fits.Column(
+                "FLUX_BKG", f"{ny * nx}E", unit="e-/s", dim=dim_str, array=bkg_flux
+            ),
+            fits.Column(
+                "QUALITY",
+                "J",
+                array=np.asarray(qual, dtype=np.int32)
+                if qual is not None
+                else np.zeros(n_cad, dtype=np.int32),
+            ),
+            fits.Column(
+                "POS_CORR1",
+                "E",
+                unit="pixel",
+                array=np.asarray(pc1, dtype=np.float32)
+                if pc1 is not None
+                else np.zeros(n_cad, dtype=np.float32),
+            ),
+            fits.Column(
+                "POS_CORR2",
+                "E",
+                unit="pixel",
+                array=np.asarray(pc2, dtype=np.float32)
+                if pc2 is not None
+                else np.zeros(n_cad, dtype=np.float32),
+            ),
+        ]
+        prim = fits.PrimaryHDU()
+        prim.header["MISSION"] = "TESS"
+        prim.header["TELESCOP"] = "TESS"
+        prim.header["INSTRUME"] = "TESS Photometer"
+        prim.header["OBJECT"] = "TIC 423088367"
+        prim.header["TICID"] = 423088367
+        prim.header["SECTOR"] = 20
+        prim.header["HALOCVER"] = 1
+        prim.header["BKGSUB"] = True
+
+        tbl_hdu = fits.BinTableHDU.from_columns(cols, name="PIXELS")
+        tbl_hdu.header["BJDREFI"] = 2457000
+        tbl_hdu.header["BJDREFF"] = 0.0
+        tbl_hdu.header["TIMEDEL"] = 120.0 / 86400.0
+        tbl_hdu.header["HALOCVER"] = 1
+        tbl_hdu.header["BKGSUB"] = True
+
+        ap_hdu = fits.ImageHDU(data=np.ones((ny, nx), dtype=np.int32), name="APERTURE")
+        return TessTargetPixelFile(fits.HDUList([prim, tbl_hdu, ap_hdu]))
+
+    fits_files = sorted(path.glob("*.fits"))
+    if len(fits_files) == 1:
+        tpf = lk.read(fits_files[0])
+        if not isinstance(tpf, TessTargetPixelFile):
+            raise TypeError(f"Expected TessTargetPixelFile, got {type(tpf).__name__}.")
+        return tpf
+
+    raise FileNotFoundError(
+        f"Expected sub_flux.npy + cal_flux.npy + meta.npz or a single .fits TPF in {path}."
+    )
+
+
+def _sigma_hf(times: np.ndarray, flux: np.ndarray) -> float:
+    ok = np.isfinite(times) & np.isfinite(flux)
+    t = times[ok]
+    f = flux[ok]
+    f = f / float(np.median(f))
+    dt = np.diff(t)
+    dt_med = float(np.median(dt[dt > 0.0]))
+    step_ok = (dt > 0.0) & (dt <= 1.25 * dt_med)
+    dy = np.diff(f)[step_ok]
+    med = float(np.median(dy))
+    return float(1.482602218505602 * np.median(np.abs(dy - med)) / math.sqrt(2.0))
+
+
+def _oscillation_metrics(
+    times: np.ndarray,
+    flux: np.ndarray,
+    *,
+    n_boot: int = 200,
+    seed: int = 20261220,
+) -> tuple[float, float, np.ndarray]:
+    """Return ``(nu_max_uhz, excess_rms_ppm, boot_rms_ppm)`` from Lomb-Scargle PSD."""
+    ok = np.isfinite(times) & np.isfinite(flux)
+    t = times[ok]
+    y = flux[ok]
+    y = (y / float(np.median(y)) - 1.0) * 1e6
+
+    t_span_days = float(t[-1] - t[0])
+    df_day = 1.0 / (4.0 * max(t_span_days, 1.0))
+    freqs_day = np.arange(20.0 / DAY_TO_MUHZ, 450.0 / DAY_TO_MUHZ, df_day)
+    freqs_uhz = freqs_day * DAY_TO_MUHZ
+    df_uhz = float(freqs_uhz[1] - freqs_uhz[0])
+
+    ls = LombScargle(t, y, normalization="psd")
+    power = ls.power(freqs_day)
+    psd = power * (float(np.var(y)) / max(float(np.sum(power) * df_uhz), 1e-30))
+
+    bg_mask = (freqs_uhz >= 250.0) & (freqs_uhz <= 400.0)
+    white_bg = float(np.median(psd[bg_mask]))
+
+    nu_mask = (freqs_uhz >= 40.0) & (freqs_uhz <= 160.0)
+    f_nu = freqs_uhz[nu_mask]
+    ex_nu = np.maximum(psd[nu_mask] - white_bg, 0.0)
+    # Gaussian smoothing (sigma = 8 uHz) for robust peak centroid.
+    dist2 = np.square(f_nu[:, None] - f_nu[None, :])
+    kern = np.exp(-0.5 * dist2 / (8.0**2))
+    kern /= np.sum(kern, axis=1, keepdims=True)
+    smooth_ex = kern @ ex_nu
+    nu_max = float(f_nu[int(np.argmax(smooth_ex))])
+
+    amp_mask = (freqs_uhz >= 60.0) & (freqs_uhz <= 120.0)
+    ex_band = psd[amp_mask] - white_bg
+    excess_var = max(float(np.sum(ex_band) * df_uhz), 0.0)
+    excess_rms = math.sqrt(excess_var)
+
+    # Frequency-bin block bootstrap (blocks of 4 oversampled bins = 1 independent resolution element).
+    rng = np.random.default_rng(seed)
+    blk = 4
+    n_blocks = max(1, ex_band.size // blk)
+    blocks = ex_band[: n_blocks * blk].reshape(n_blocks, blk)
+    boot_rms = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        draw = rng.integers(0, n_blocks, size=n_blocks)
+        b_var = max(float(np.sum(blocks[draw]) * df_uhz), 0.0)
+        boot_rms[b] = math.sqrt(b_var)
+
+    return nu_max, excess_rms, boot_rms
+
+
+def run_pollux_regression(data_path: str | Path) -> dict[str, Any]:
+    """Run the Pollux S20 T-S2 regression and return all measured metrics."""
+    tpf = load_pollux_s20_tpf(data_path)
+    lc_halo = extract_halo_lightcurve(tpf, superpixels="none")
+    lc_sp = extract_halo_lightcurve(tpf, superpixels="contained")
+
+    report = lc_sp.meta["SUPERPIXEL_REPORT"]
+    offered_cols = [u.col for u in report.units if u.offered]
+    edge_cols = [u.col for u in report.units if u.classification == "EDGE"]
+
+    t_h = np.asarray(lc_halo.time.value, dtype=np.float64)
+    f_h = np.asarray(getattr(lc_halo.flux, "value", lc_halo.flux), dtype=np.float64)
+    inl_h = np.asarray(lc_halo["inlier_mask"], dtype=bool)
+
+    t_s = np.asarray(lc_sp.time.value, dtype=np.float64)
+    f_s = np.asarray(getattr(lc_sp.flux, "value", lc_sp.flux), dtype=np.float64)
+    inl_s = np.asarray(lc_sp["inlier_mask"], dtype=bool)
+
+    sig_halo = _sigma_hf(t_h[inl_h], f_h[inl_h])
+    sig_sp = _sigma_hf(t_s[inl_s], f_s[inl_s])
+
+    nu_halo, amp_halo, boot_halo = _oscillation_metrics(t_h[inl_h], f_h[inl_h])
+    nu_sp, amp_sp, boot_sp = _oscillation_metrics(t_s[inl_s], f_s[inl_s])
+    sigma_boot = float(math.hypot(np.std(boot_halo), np.std(boot_sp)))
+
+    return {
+        "offered_cols": offered_cols,
+        "edge_cols": edge_cols,
+        "spncont": int(lc_sp.meta["SPNCONT"]),
+        "spnedge": int(lc_sp.meta["SPNEDGE"]),
+        "sigma_hf_halo_ppm": sig_halo * 1e6,
+        "sigma_hf_sp_ppm": sig_sp * 1e6,
+        "nu_max_halo_uhz": nu_halo,
+        "nu_max_sp_uhz": nu_sp,
+        "amp_halo_ppm": amp_halo,
+        "amp_sp_ppm": amp_sp,
+        "sigma_boot_ppm": sigma_boot,
+        "lc_halo": lc_halo,
+        "lc_sp": lc_sp,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "--data-dir",
+        required=True,
+        help="Path to the Pollux S20 data directory or TPF FITS file.",
+    )
+    args = ap.parse_args()
+    res = run_pollux_regression(args.data_dir)
+
+    print(f"Offered contained columns ({res['spncont']}): {res['offered_cols']}")
+    print(f"Excluded EDGE columns ({res['spnedge']}): {res['edge_cols']}")
+    print(
+        f"sigma_HF: contained = {res['sigma_hf_sp_ppm']:.1f} ppm, "
+        f"halo-only = {res['sigma_hf_halo_ppm']:.1f} ppm"
+    )
+    print(
+        f"nu_max: contained = {res['nu_max_sp_uhz']:.1f} uHz, "
+        f"halo-only = {res['nu_max_halo_uhz']:.1f} uHz"
+    )
+    print(
+        f"Excess RMS [60, 120] uHz: contained = {res['amp_sp_ppm']:.1f} ppm, "
+        f"halo-only = {res['amp_halo_ppm']:.1f} ppm "
+        f"(combined sigma_boot = {res['sigma_boot_ppm']:.1f} ppm)"
+    )
+
+    assert res["offered_cols"] == EXPECTED_CONTAINED_COLS
+    assert res["edge_cols"] == EXPECTED_EDGE_COLS
+    assert res["spncont"] == 6 and res["spnedge"] == 2
+    assert res["sigma_hf_sp_ppm"] <= 1.00 * res["sigma_hf_halo_ppm"]
+    assert 65.0 <= res["nu_max_sp_uhz"] <= 115.0
+    assert abs(res["amp_sp_ppm"] - res["amp_halo_ppm"]) <= 2.0 * res["sigma_boot_ppm"]
+    print("Pollux S20 T-S2 regression PASSED.")
+
+
+if __name__ == "__main__":
+    main()

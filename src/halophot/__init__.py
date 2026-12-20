@@ -43,6 +43,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "objectives",
         "optimise",
         "simplex",
+        "superpixels",
     }
 )
 
@@ -70,7 +71,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "BkgCovariance": ("._contract", "BkgCovariance"),
     "HALOCVER": ("._contract", "HALOCVER"),
     "HaloMaskResult": (".masking", "HaloMaskResult"),
+    "SuperpixelReport": (".superpixels", "SuperpixelReport"),
+    "SuperpixelUnit": (".superpixels", "SuperpixelUnit"),
     "build_halo_masks": (".masking", "build_halo_masks"),
+    "build_superpixel_units": (".superpixels", "build_superpixel_units"),
     "cadence_scaled_savgol_window": (".optimise", "cadence_scaled_savgol_window"),
     "cadence_scaled_sigclip_mask": (".optimise", "cadence_scaled_sigclip_mask"),
     "cast_tree": ("._precision", "cast_tree"),

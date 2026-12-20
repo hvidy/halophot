@@ -198,6 +198,23 @@ class MaskConfig:
     star_radius_pix: float | None = None
     exclude_zero_mean_sky: bool = True
     mask_cosmic_rays: bool = True
+    superpixels: str = "none"
+    full_well_rate: float | None = None
+
+    def __post_init__(self) -> None:
+        mode = str(self.superpixels).strip().lower()
+        if mode not in ("none", "contained"):
+            raise ValueError(
+                f"MaskConfig.superpixels must be 'none' or 'contained', got {self.superpixels!r}."
+            )
+        object.__setattr__(self, "superpixels", mode)
+        if self.full_well_rate is not None:
+            fw = float(self.full_well_rate)
+            if not np.isfinite(fw) or fw <= 0.0:
+                raise ValueError(
+                    f"MaskConfig.full_well_rate must be finite and > 0, got {self.full_well_rate!r}."
+                )
+            object.__setattr__(self, "full_well_rate", fw)
 
 
 @dataclass(frozen=True)

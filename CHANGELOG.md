@@ -4,6 +4,13 @@ All notable changes to `halophot` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Opt-in contained-column superpixel mode (`superpixels.py`, `masking.py`, `lightcurve.py`, `cli.py`, `__init__.py`, `scripts/pollux_superpixel_regression.py`)**:
+  - Added `superpixels="none" | "contained"` (default `"none"`) and `full_well_rate: float | None = None` on `MaskConfig`, `superpixels` keyword argument on `extract_halo_lightcurve`, and `--superpixels none|contained` / `--full-well-rate` CLI flags in `--hlsp-fits` mode (*TESS* 20-s and 2-min cadences only).
+  - Implemented fixed rule-E1 row-envelope detection, full-sector and half-sector out-of-sample containment and outer-5-row validity checks (dropping $\le 5\%$ invalid cadences with `HaloQuality.SUPERPIXEL_INVALID = 256` and rejecting columns above $5\%$), CCD-edge and multi-run exclusion, memory-bounded streaming extraction, per-unit coherent photon/background/smear error budgets, and $\varepsilon_{\mathrm{eff}}$-matched flux-contribution-space optimization (`solve_in_contribution_space`) without modifying `optimise.py` or `_contract.py`.
+  - Serialized primary FITS `SP*` summary cards, `FLUX_ERR_EMP` (`lc["flux_err_empirical"]`), and a `SUPERPIXELS` `BinTableHDU` in `write_lightcurve_fits` / `HaloLightCurve.to_fits` when `superpixels="contained"`, while remaining bit-for-bit identical to halo-only extraction when `superpixels="none"` or when zero units are offered.
+  - Added `compare_binned_fast_vs_2min_units` and standalone Pollux S20 regression script `scripts/pollux_superpixel_regression.py` (with required `--data-dir`).
+
 ### Changed
 - **Physical pixel eligibility (`eligibility.py`, `masking.py`, `lightcurve.py`, `cli.py`)**: which pixels may carry weight is now decided by physical criteria upstream of the optimiser, which is unchanged (pure total variation on the simplex).
   - `STRAP_COL` is no longer fatal: `DEFAULT_EXCLUDE_QUALITY` drops it (`LEGACY_EXCLUDE_QUALITY` restores the old set). The number of eligible strap-column pixels is reported.
