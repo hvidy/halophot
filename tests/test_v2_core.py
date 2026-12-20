@@ -265,7 +265,9 @@ def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
         fit_k2 = optimise_halo(pix_k2, t_c, objective="tv", maxiter=1200)
     sm = compute_step_mask(t_c)
     std_diff_ppm = float(np.std(np.diff(fit_k2.norm_flux)[sm]) * 1e6)
-    assert fit_k2.converged is True
+    # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
+    assert fit_k2.exit_reason in ("kkt", "stagnation", "line_search")
+    assert fit_k2.converged is (fit_k2.exit_reason == "kkt")
     assert not any(issubclass(w.category, RuntimeWarning) for w in caught_k2)
     assert fit_k2.n_steps > 10
     assert fit_k2.loss_final < 0.1 * fit_k2.loss_init
@@ -309,7 +311,9 @@ def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
     assert ppm_sir_tv < 150.0
 
     fit_sir_l2 = optimise_halo(pix_sir, t_sir, objective="l2v", maxiter=200)
-    assert fit_sir_l2.converged is True
+    # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
+    assert fit_sir_l2.exit_reason in ("kkt", "stagnation", "line_search")
+    assert fit_sir_l2.converged is (fit_sir_l2.exit_reason == "kkt")
     assert 1 < fit_sir_l2.n_steps < 200
     assert fit_sir_l2.loss_final < 1e-3 * fit_sir_l2.loss_init
 

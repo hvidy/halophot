@@ -407,7 +407,9 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
         n_eff = float(1.0 / np.sum(np.square(fit_ald.weights)))
         in_sm = compute_step_mask(t_act[fit_ald.inlier_mask], lag=1, dt_nom=dt)
         mdv_ppm = float(np.median(np.abs(np.diff(fit_ald.norm_flux[fit_ald.inlier_mask])[in_sm])) * 1e6)
-        assert fit_ald.converged is True
+        # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
+        assert fit_ald.exit_reason in ("kkt", "stagnation", "line_search")
+        assert fit_ald.converged is (fit_ald.exit_reason == "kkt")
         assert n_eff > 30.0
         assert mdv_ppm < 350.0
 
@@ -427,7 +429,9 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
             ref_fit = optimise_halo(
                 pix_strip, t_strip, objective="tv", rtol=5e-9, maxiter=3000
             )
-        assert ref_fit.converged is True
+        # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
+        assert ref_fit.exit_reason in ("kkt", "stagnation", "line_search")
+        assert ref_fit.converged is (ref_fit.exit_reason == "kkt")
         v_ref = ref_fit.loss_final
         ep_s = _compute_charbonnier_eps_eff(
             pix_strip, t_strip, dt, obj_name="tv", lag=1, epsilon=1e-2, gap_tol=0.25
@@ -486,8 +490,9 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
             fit_s = optimise_halo(
                 pix_strip, t_strip, w_init=w_start, objective="tv", maxiter=mx_strip
             )
-            assert fit_s.converged is True
+            # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
             assert fit_s.exit_reason in ("kkt", "stagnation", "line_search")
+            assert fit_s.converged is (fit_s.exit_reason == "kkt")
             assert np.isfinite(fit_s.kkt_gap) and 0.0 <= fit_s.kkt_gap < 0.025 * kkt0_f
             assert np.isfinite(fit_s.fw_gap) and 0.0 <= fit_s.fw_gap < 0.015 * fw0_f
             assert float(1.0 / np.sum(np.square(fit_s.weights))) > 25.0
@@ -582,7 +587,10 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
         )
     finally:
         opt_mod._solve_single_pass = orig_single_pass  # type: ignore[assignment]
-    assert fit_unc.converged is True and fit_unc.weight_std is not None
+    # Stopped by itself, not on maxiter. Stagnation is not convergence: see converged.
+    assert fit_unc.exit_reason in ("kkt", "stagnation", "line_search")
+    assert fit_unc.converged is (fit_unc.exit_reason == "kkt")
+    assert fit_unc.weight_std is not None
     assert np.all(np.isfinite(fit_unc.weight_std))
     assert len(seen_fixed_eps) == 6
     assert all(fe is not None and fe == pytest.approx(anchor_eps, rel=1e-14) for fe in seen_fixed_eps)
