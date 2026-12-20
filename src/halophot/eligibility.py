@@ -36,7 +36,10 @@ __all__ = [
     "fit_core_width",
     "fit_halo_profile",
     "locate_target",
+    "estimate_sigma_phot",
+    "per_star_ratios",
     "predict_contaminant_flux",
+    "predict_contaminant_terms",
     "register_catalogue",
     "weight_diagnostics",
 ]
@@ -147,6 +150,18 @@ class EligibilityReport:
     image both were measured against. ``sky_source`` says how ``profile.sky`` (the sky
     level that sets ``r_halo``) was obtained and ``sky_cadences`` how many quiet
     cadences its median used.
+
+    With ``contaminant_rule == "per_star"`` the contaminant cut has two limits:
+    ``dilution_limit`` on ``phi`` (the summed contaminant-to-halo ratio) and
+    ``variability_limit`` on ``psi`` (its variability-weighted quadrature sum, see
+    :func:`per_star_ratios`). ``removed_by`` counts the pixels the ``contaminated``
+    criterion removed, by which limit failed (``dilution``, ``variability`` or
+    ``both``); ``contaminated_band_counts`` splits the same pixels by radius band
+    (as ``band_counts``); ``star_classes`` counts catalogue stars by assumed
+    variability class and ``n_fallback_stars`` those given the fallback value for lack of a
+    Gaia match; ``min_dilution`` and ``min_variability`` are the smallest ``phi`` and
+    ``psi`` over the pixels that passed every earlier criterion, i.e. the best any
+    pixel could do. ``target_halo`` is the predicted target halo (e-/s) behind ``phi``.
     """
 
     removed: dict[str, int]
@@ -165,6 +180,19 @@ class EligibilityReport:
     strap_mask: np.ndarray | None = field(default=None, repr=False)
     sky_source: str = ""
     sky_cadences: int = 0
+    contaminant_rule: str = ""
+    dilution_limit: float | None = None
+    variability_limit: float | None = None
+    sigma_phot: float | None = None
+    sigma_phot_source: str = ""
+    removed_by: dict[str, int] = field(default_factory=dict)
+    contaminated_band_counts: tuple[int, ...] = ()
+    star_classes: dict[str, int] = field(default_factory=dict)
+    n_fallback_stars: int = 0
+    min_dilution: float | None = None
+    min_variability: float | None = None
+    target_halo: np.ndarray | None = field(default=None, repr=False)
+    contaminant_psi: np.ndarray | None = field(default=None, repr=False)
 
     def header_cards(self) -> dict[str, float | int]:
         """Scalar summary for ``lc.meta`` and the primary FITS header (finite values only)."""
@@ -193,8 +221,26 @@ class EligibilityReport:
             )
         if self.contaminant_tolerance is not None:
             cards["CONTEPS"] = self.contaminant_tolerance
+        if reg is not None:
+            cards["CATFROMW"] = int(reg.from_wcs)  # 1: too few stars, WCS positions kept
         if self.core_sigma_pix is not None:
             cards["COREPSIG"] = self.core_sigma_pix
+        if self.contaminant_rule == "per_star":
+            cards.update(
+                DILLIM=self.dilution_limit,
+                VARLIM=self.variability_limit,
+                SIGPHOT=self.sigma_phot,
+                ELCMINDL=self.min_dilution,
+                ELCMINVR=self.min_variability,
+                ELNFALLB=self.n_fallback_stars,
+            )
+            for key, name in (("ELCBYDIL", "dilution"), ("ELCBYVAR", "variability"), ("ELCBYBTH", "both")):
+                if name in self.removed_by:
+                    cards[key] = self.removed_by[name]
+            for key, name in (("ELNCVARF", "variable_flag"), ("ELNCSTRP", "instability_strip"),
+                              ("ELNCGIANT", "giant_in_band"), ("ELNCQUIET", "quiet")):
+                if name in self.star_classes:
+                    cards[key] = self.star_classes[name]
         if self.sky_source:
             cards["ELSKYN"] = self.sky_cadences  # quiet cadences in the sky median; 0 = sky_level argument
         for name, count in self.removed.items():
@@ -603,7 +649,33 @@ def predict_contaminant_flux(
     saturated core cannot be used, but its wing can). The wing of a bright
     neighbour hundreds of rows away is therefore included, not just its core.
     """
-    out = np.zeros(shape, dtype=np.float64)
+    return predict_contaminant_terms(
+        col, row, rate, shape=shape, profile=profile, target_rate=target_rate,
+        sigma_pix=sigma_pix, flux_scale=flux_scale,
+    )[0]
+
+
+def predict_contaminant_terms(
+    col: np.ndarray,
+    row: np.ndarray,
+    rate: np.ndarray,
+    *,
+    shape: tuple[int, int],
+    profile: HaloProfile,
+    target_rate: float,
+    sigma_pix: float = DEFAULT_CORE_SIGMA_PIX,
+    flux_scale: float = 1.0,
+    variability: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel ``(sum_j c_ij, sum_j (a_j c_ij)^2)`` over the catalogue stars.
+
+    ``c_ij`` is the predicted flux of star ``j`` in pixel ``i`` (see
+    :func:`predict_contaminant_flux`) and ``a_j = variability[j]`` its assumed
+    fractional variability; the second array is zero when ``variability`` is not
+    given. Stars are processed in chunks, so the star-by-pixel matrix is never stored.
+    """
+    total = np.zeros(shape, dtype=np.float64)
+    var_sq = np.zeros(shape, dtype=np.float64)
     yy, xx = np.indices(shape, dtype=np.float64)
     chunk = max(1, 4_000_000 // max(shape[0] * shape[1], 1))
     ratio = rate / float(target_rate)
@@ -614,9 +686,11 @@ def predict_contaminant_flux(
         r2 = dx * dx + dy * dy
         core = (flux_scale * rate[sl])[:, None, None] / (2.0 * math.pi * sigma_pix**2)
         core = core * np.exp(-r2 / (2.0 * sigma_pix**2))
-        wing = ratio[sl, None, None] * profile.wing(np.sqrt(r2))
-        out += np.sum(core + wing, axis=0)
-    return out
+        contribution = core + ratio[sl, None, None] * profile.wing(np.sqrt(r2))
+        total += np.sum(contribution, axis=0)
+        if variability is not None:
+            var_sq += np.einsum("j,jyx->yx", np.square(variability[sl]), np.square(contribution))
+    return total, var_sq
 
 
 def contaminant_fraction(
@@ -639,6 +713,37 @@ def contaminant_fraction(
     phi[predicted <= 0.0] = 0.0
     phi[~np.isfinite(observed)] = np.nan
     return phi
+
+
+def per_star_ratios(
+    flux_sum: np.ndarray, var_sq: np.ndarray, target_halo: np.ndarray, observed: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(phi, psi)``: summed contaminant-to-halo ratio and its variability-weighted quadrature sum.
+
+    ``phi_i = sum_j phi_ij`` and ``psi_i = sqrt(sum_j (phi_ij a_j)^2)`` with
+    ``phi_ij = c_ij / H_i`` (``H_i`` the predicted target halo). Both are infinite
+    where star light falls on a pixel with no predicted target halo, and ``NaN``
+    where the pixel has no data.
+    """
+    phi = contaminant_fraction(flux_sum, observed, target_halo)
+    with np.errstate(invalid="ignore"):
+        psi = contaminant_fraction(np.sqrt(var_sq), observed, target_halo)
+    return phi, psi
+
+
+def estimate_sigma_phot(flux_rate: np.ndarray, usable: np.ndarray, exposure_s: float) -> float:
+    """Photon-limited fractional noise per cadence of the best weighted sum of ``usable`` pixels.
+
+    A weighted sum ``sum_i w_i f_i`` has photon noise ``sqrt(sum_i w_i^2 f_i t) / (t sum_i w_i f_i)``;
+    it is smallest for weights proportional to the flux, where it equals
+    ``1 / sqrt(t sum_i f_i)``. This is the bound the light curve cannot beat, so it is the
+    conservative (smallest) value to use in the variability limit when the caller gives none.
+    """
+    flux = np.where(usable & np.isfinite(flux_rate), np.maximum(flux_rate, 0.0), 0.0)
+    total = float(flux.sum()) * float(exposure_s)
+    if not total > 0.0:
+        raise ValueError("No positive flux among the usable pixels; cannot estimate sigma_phot.")
+    return 1.0 / math.sqrt(total)
 
 
 # --------------------------------------------------------------------------- reporting
@@ -680,7 +785,9 @@ def weight_diagnostics(
     optimiser was offered. Returned fractions are of the total weight.
     ``ELWSPIKE`` is the weight on the brightest 5% of the eligible pixels (the
     diffraction spikes), ``ELCONT`` the contaminant fraction of the weighted flux
-    ``sum_i w_i phi_i p_i / sum_i w_i p_i``, and ``ELPCORR1/2`` the Pearson
+    ``sum_i w_i phi_i p_i / sum_i w_i p_i``, ``ELDIL`` the realised dilution
+    ``sum_i w_i C_i / sum_i w_i H_i`` of the light curve (``C`` predicted contaminant flux, ``H``
+    predicted target halo; weights that are all-finite only), and ``ELPCORR1/2`` the Pearson
     correlation of the light curve with ``POS_CORR1/2`` when those exist.
     """
     w = np.asarray(weights, dtype=np.float64)
@@ -707,6 +814,14 @@ def weight_diagnostics(
         denom = float(np.sum(w * flux))
         if denom > 0.0:
             out["ELCONT"] = float(np.sum(w * np.nan_to_num(phi) * flux) / denom)
+    if report.contaminant_fraction is not None and report.target_halo is not None:
+        # Realised dilution of the light curve: sum_i w_i C_i / sum_i w_i H_i, with
+        # C_i = phi_i H_i the predicted contaminant flux and H_i the predicted target halo.
+        halo = report.target_halo[rows, cols]
+        phi = report.contaminant_fraction[rows, cols]
+        denom = float(np.sum(w * halo))
+        if denom > 0.0 and np.all(np.isfinite(phi)):
+            out["ELDIL"] = float(np.sum(w * phi * halo) / denom)
     if lightcurve is not None:
         lc = np.asarray(lightcurve, dtype=np.float64)
         for name, series in zip(("ELPCORR1", "ELPCORR2"), pos_corr, strict=True):

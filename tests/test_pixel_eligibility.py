@@ -89,7 +89,9 @@ class Scene:
     target_coord: tuple[float, float]
 
 
-def _build_scene(n_cad: int = 240, seed: int = 7) -> Scene:
+def _build_scene(
+    n_cad: int = 240, seed: int = 7, far_mag_override: float | None = None, twin_far_stars: bool = False
+) -> Scene:
     rng = np.random.default_rng(seed)
     times = 2.0 + np.arange(n_cad) * (120.0 / 86400.0)
     rows, cols = np.indices((NY, NX), dtype=float)
@@ -102,6 +104,11 @@ def _build_scene(n_cad: int = 240, seed: int = 7) -> Scene:
           (1, 190, 20.0), (1, 225, 9.0), (1, 205, 14.5), (-1, 195, 8.0)]]
     )
     far_mag = np.array([8.2, 9.5, 10.8, 8.9, 10.1, 9.2, 8.6, 10.4])
+    if twin_far_stars:  # two stars of the same flux, mirror images across the target
+        far = np.array([[TARGET_ROW - 150.0, 5.0], [TARGET_ROW + 150.0, 18.2]])
+        far_mag = np.array([9.0, 9.0])
+    if far_mag_override is not None:
+        far_mag = np.full(far_mag.shape, far_mag_override)
     near = np.array([[TARGET_ROW + 12.0, 3.0], [TARGET_ROW - 15.0, 18.5]])
     near_mag = np.array([9.5, 10.5])
     stars = np.vstack([far, near])
@@ -202,6 +209,12 @@ def new_masks(scene):
         return _masks(scene)
 
 
+@pytest.fixture(scope="module")
+def tol_masks(scene):
+    """The single-tolerance rule, for the tests of that rule."""
+    return _masks(scene, contaminant_rule="tolerance")
+
+
 def _radius(rep) -> np.ndarray:
     return rep.profile.radius((NY, NX))
 
@@ -219,8 +232,7 @@ def test_strap_pixels_inside_the_halo_are_eligible_and_counted(scene, new_masks)
     r = _radius(rep)
     inside = strap & (r <= rep.profile.r_halo) & ~new_masks.saturated_mask
     assert inside.sum() > 50  # strap block is 8 columns; bleed dilation clears the columns next to the core
-    contaminated = rep.contaminant_fraction > rep.contaminant_tolerance
-    clean_inside = inside & ~contaminated & ((scene.pq & np.uint16(PixelQuality.SAT_BLEED)) == 0)
+    clean_inside = inside & ~new_masks.source_excluded_mask & ((scene.pq & np.uint16(PixelQuality.SAT_BLEED)) == 0)
     assert np.all(new_masks.pixel_mask[clean_inside])
     assert rep.n_eligible_strap == int(np.sum(new_masks.pixel_mask & strap)) > 50
 
@@ -286,7 +298,7 @@ def test_the_report_accounts_for_every_pixel(new_masks) -> None:
     assert rep.band_counts[-1] == 0  # nothing beyond r_halo
     assert rep.n_catalogue_stars >= 10
     cards = rep.header_cards()
-    for key in ("HALORH", "HALOC0", "CATDROW", "ELNSTRAP", "ELRHALO", "CONTEPS"):
+    for key in ("HALORH", "HALOC0", "CATDROW", "ELNSTRAP", "ELRHALO", "DILLIM", "VARLIM", "SIGPHOT", "ELNFALLB"):
         assert key in cards
     assert rep.removed["contaminated"] > 0 and rep.removed["saturated"] > 0
 
@@ -544,9 +556,9 @@ def test_contaminant_fraction_is_a_ratio_of_predictions_not_of_the_observed_flux
     assert np.isinf(contaminant_fraction(predicted, observed)[0])
 
 
-def test_background_bias_does_not_flag_clean_halo_pixels_as_contaminated(scene, new_masks) -> None:
+def test_background_bias_does_not_flag_clean_halo_pixels_as_contaminated(scene, tol_masks) -> None:
     """Pixels whose observed flux is <= 0 (sky over-subtracted) are cut only if a star is there."""
-    rep = new_masks.eligibility
+    rep = tol_masks.eligibility
     rr = _radius(rep)
     rows, cols = np.indices((NY, NX), dtype=float)
     wing_true = HALO_A * (np.square(rr) + 1.0) ** (-0.5 * HALO_ALPHA)  # the rendered halo
@@ -590,3 +602,168 @@ def test_sky_is_the_quiet_cadence_median_and_the_report_says_so(scene) -> None:
     rep = new_report = _masks(scene).eligibility
     assert rep.sky_source.startswith("FLUX_BKG") and rep.sky_cadences > 0
     assert new_report.header_cards()["ELSKYN"] == rep.sky_cadences
+
+
+# --------------------------------------------------------------------------- per-star rule
+
+SIGMA_PHOT = 5.0e-5 / math.sqrt(0.2)  # variability limit sqrt(0.2) sigma_phot = 5e-5
+GAIA_COLUMNS = ("phot_variable_flag", "phot_g_mean_mag", "bp_rp", "parallax", "parallax_error")
+
+
+def _gaia_table(sc: Scene, variable: set[int] | None = None, all_variable: bool = False) -> Table:
+    """A Gaia-like table at the catalogue positions (row 0 is the target and is left out).
+
+    The stars are far-field dwarfs without a parallax signal, so only ``phot_variable_flag`` decides.
+    """
+    n = len(sc.catalogue) - 1
+    flags = ["VARIABLE" if all_variable or (variable and i in variable) else "NOT_AVAILABLE" for i in range(n)]
+    return Table(
+        {
+            "source_id": np.arange(n) + 1,
+            "ra": np.asarray(sc.catalogue["ra"][1:]),
+            "dec": np.asarray(sc.catalogue["dec"][1:]),
+            "pmra": np.zeros(n),
+            "pmdec": np.zeros(n),
+            "parallax": np.full(n, np.nan),
+            "parallax_error": np.full(n, np.nan),
+            "phot_g_mean_mag": np.asarray(sc.catalogue["Tmag"][1:]) + 0.5,
+            "bp_rp": np.full(n, 1.0),
+            "phot_variable_flag": flags,
+            "teff_gspphot": np.full(n, np.nan),
+            "logg_gspphot": np.full(n, np.nan),
+        }
+    )
+
+
+@pytest.fixture(scope="module")
+def equal_scene() -> Scene:
+    """Two far field stars of the same Tmag, mirrored across the target, so they differ only in their class."""
+    return _build_scene(twin_far_stars=True)
+
+
+def _per_star_masks(sc: Scene, **kw):
+    kw.setdefault("halo_fraction", None)  # the far stars lie beyond the halo: use the catalogue cut alone
+    kw.setdefault("sky_level", SKY)
+    kw.setdefault("sigma_phot", SIGMA_PHOT)
+    kw.setdefault("gaia_mag_limit", None)
+    return _masks(sc, **kw)
+
+
+def test_a_flagged_variable_star_loses_pixels_at_a_ratio_where_a_quiet_star_keeps_them(equal_scene) -> None:
+    sc = equal_scene
+    # far star 0 (150 rows above the target) is flagged variable; star 1 (150 rows below) is quiet.
+    gaia = _gaia_table(sc, variable={0})
+    res = _per_star_masks(sc, gaia_table=gaia)
+    rep = res.eligibility
+    assert rep.contaminant_rule == "per_star"
+    assert rep.variability_limit == pytest.approx(5.0e-5) and rep.dilution_limit == pytest.approx(0.02)
+    assert rep.n_fallback_stars == 0
+    assert rep.star_classes.get("variable_flag") == 1 and rep.star_classes.get("quiet") == 3
+    phi = rep.contaminant_fraction
+    rows = np.arange(NY)[:, None] * np.ones((1, NX))
+    # The scene is mirror-symmetric, so a ratio is reached at the same distance from either star.
+    band = (phi > 0.012) & (phi < 0.018) & ~res.saturated_mask  # variable star's limit 0.01 < phi < 0.02
+    var_pix = band & (rows < TARGET_ROW - 30)
+    quiet_pix = band & (rows > TARGET_ROW + 30)
+    assert var_pix.sum() > 20 and quiet_pix.sum() > 20
+    assert np.all(res.source_excluded_mask[var_pix])  # removed by the variability limit
+    assert not np.any(res.source_excluded_mask[quiet_pix])  # same ratio, quiet star: kept
+    assert rep.removed_by["variability"] > 0 and rep.removed_by["dilution"] > 0
+    assert sum(rep.removed_by.values()) == rep.removed["contaminated"]
+    assert sum(rep.contaminated_band_counts) == rep.removed["contaminated"]
+    assert rep.min_dilution is not None and rep.min_variability is not None
+
+
+def test_per_star_rule_reduces_to_the_single_tolerance_when_one_star_dominates(equal_scene) -> None:
+    sc = equal_scene
+    a = 5.0e-3
+    tol = 6.0e-3  # = variability limit / a, below the dilution limit
+    kw = dict(variability_floor=a, variability_class=a, sigma_phot=tol * a / math.sqrt(0.2))
+    per_star = _per_star_masks(sc, **kw)
+    single = _per_star_masks(sc, contaminant_rule="tolerance", contaminant_tolerance=tol)
+    rep = per_star.eligibility
+    assert rep.variability_limit == pytest.approx(tol * a)
+    phi, psi = rep.contaminant_fraction, rep.contaminant_psi
+    ok = np.isfinite(phi) & np.isfinite(psi) & (phi > 0)
+    assert np.all(psi[ok] <= a * phi[ok] * (1 + 1e-9))  # quadrature sum never exceeds the plain sum
+    # Where one star supplies all of a pixel's light the two rules are the same rule.
+    dominated = ok & (psi >= 0.98 * a * phi) & (np.abs(phi - tol) > 0.03 * tol)
+    assert dominated.sum() > 200
+    assert np.array_equal(per_star.source_excluded_mask[dominated], single.source_excluded_mask[dominated])
+    assert not np.any(per_star.source_excluded_mask & ~single.source_excluded_mask)  # never stricter
+
+
+def test_without_gaia_information_every_star_is_assumed_variable(equal_scene) -> None:
+    sc = equal_scene
+    offline = _per_star_masks(sc)  # no Gaia table at all
+    rep = offline.eligibility
+    assert rep.n_fallback_stars == rep.n_catalogue_stars > 0
+    assert rep.star_classes == {"no_gaia_match": rep.n_catalogue_stars}
+    assert rep.header_cards()["ELNFALLB"] == rep.n_catalogue_stars
+    everywhere = _per_star_masks(sc, gaia_table=_gaia_table(sc, all_variable=True))
+    assert everywhere.eligibility.n_fallback_stars == 0
+    assert np.array_equal(offline.source_excluded_mask, everywhere.source_excluded_mask)
+    assert np.array_equal(offline.pixel_mask, everywhere.pixel_mask)
+    # A Gaia table that matches only some stars sends the rest to the same fallback.
+    partial = _per_star_masks(sc, gaia_table=_gaia_table(sc)[:4])
+    assert partial.eligibility.n_fallback_stars == rep.n_catalogue_stars - 4
+
+
+def test_gaia_stars_missing_from_the_catalogue_are_added_down_to_the_magnitude_limit(equal_scene) -> None:
+    sc = equal_scene
+    base = _gaia_table(sc)
+    extra_row, extra_col = TARGET_ROW + 120.0, 12.0
+    sky = sc.wcs.pixel_to_world(extra_col, extra_row)
+    new = base[:1].copy()
+    new["source_id"] = 999
+    new["ra"], new["dec"] = sky.ra.deg, sky.dec.deg
+    new["phot_g_mean_mag"] = 8.0  # bright enough to matter, and absent from the catalogue
+    from astropy.table import vstack
+
+    gaia = vstack([base, new])
+    without = _per_star_masks(sc, gaia_table=gaia, gaia_mag_limit=None)
+    with_extra = _per_star_masks(sc, gaia_table=gaia, gaia_mag_limit=16.0)
+    assert with_extra.eligibility.n_catalogue_stars == without.eligibility.n_catalogue_stars + 1
+    assert with_extra.source_excluded_mask.sum() > without.source_excluded_mask.sum()
+
+
+def test_a_crowded_field_fails_loudly_and_says_which_limit_removed_the_pixels(equal_scene) -> None:
+    with pytest.raises(ValueError) as err:
+        _per_star_masks(equal_scene, sigma_phot=1.0e-9, gaia_table=_gaia_table(equal_scene))
+    msg = str(err.value)
+    assert "No valid halo pixels survived" in msg and "contaminated=" in msg
+    assert "variability limit binds" in msg and "smallest" in msg
+    with pytest.raises(ValueError, match="dilution limit binds"):
+        _per_star_masks(equal_scene, dilution_limit=1.0e-9, gaia_table=_gaia_table(equal_scene))
+
+
+def test_too_few_registration_stars_fall_back_to_the_wcs_and_say_so(equal_scene) -> None:
+    from dataclasses import replace
+
+    few = replace(equal_scene, catalogue=equal_scene.catalogue[:3])  # target plus two stars
+    with pytest.warns(UserWarning, match="WCS"):
+        res = _per_star_masks(few)
+    rep = res.eligibility
+    assert rep.registration.from_wcs
+    assert rep.header_cards()["CATFROMW"] == 1
+    assert rep.n_eligible > 0
+
+
+def test_realised_dilution_is_reported_for_the_weights_the_optimiser_chose(new_masks) -> None:
+    rep = new_masks.eligibility
+    rows, cols = np.where(new_masks.pixel_mask)
+    w = np.ones(rows.size)
+    diag = weight_diagnostics(w, rows, cols, rep, new_masks.pixel_mask, rep.median_image[rows, cols])
+    halo = rep.target_halo[rows, cols]
+    expect = float(np.sum(rep.contaminant_fraction[rows, cols] * halo) / np.sum(halo))
+    assert diag["ELDIL"] == pytest.approx(expect)
+    assert 0.0 <= diag["ELDIL"] <= rep.dilution_limit  # a convex combination of per-pixel ratios
+
+
+def test_single_tolerance_rule_is_available_by_name_and_old_name(scene, tol_masks) -> None:
+    assert tol_masks.eligibility.contaminant_rule == "tolerance"
+    assert tol_masks.eligibility.header_cards()["CONTEPS"] == pytest.approx(4.0e-3)
+    alias = _masks(scene, contaminant_rule="flux_fraction")
+    assert np.array_equal(alias.pixel_mask, tol_masks.pixel_mask)
+    with pytest.raises(ValueError, match="contaminant_rule"):
+        _masks(scene, contaminant_rule="nonsense")
