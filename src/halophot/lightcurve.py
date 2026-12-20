@@ -7,7 +7,8 @@ import os
 import tempfile
 import threading
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from enum import IntFlag
 from pathlib import Path
 from typing import Any
 
@@ -54,12 +55,14 @@ from .masking import (
     _safe_col_nanmedian,
     build_halo_masks,
 )
-from .optimise import OptimConfig, optimise_halo
+from .optimise import HaloFitResult, OptimConfig, optimise_halo
 
 __all__ = [
     "HaloKeplerLightCurve",
     "HaloLightCurve",
+    "HaloQuality",
     "HaloTessLightCurve",
+    "PixelRepairs",
     "column_orthogonal_smear_weights",
     "compute_coherent_flux_err",
     "extract_halo_lightcurve",
@@ -76,13 +79,147 @@ _OPTIM_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fie
 _IN_WRITE_FITS = threading.local()
 
 
+class HaloQuality(IntFlag):
+    """Per-cadence ``HALO_QUALITY`` bits: why halophot dropped or altered a cadence.
+
+    The TPF's own ``QUALITY`` column is passed through unchanged; these bits
+    record what halophot itself did. A dropped cadence has ``flux = NaN``; a
+    sigma-clip outlier or a repaired cadence keeps a finite flux.
+    """
+
+    NONE = 0
+    #: Dropped: scattered-light (Earthshine) glare mask.
+    GLARE = 1
+    #: Dropped: a cosmic ray dominated the whole stamp at this cadence.
+    COSMIC_RAY_CADENCE = 2
+    #: Kept, but left out of the weight fit and the normalisation (sigma clipping).
+    SIGCLIP_OUTLIER = 4
+    #: Kept: one or more halo pixels were interpolated across a cosmic-ray hit.
+    PIXEL_REPAIRED = 8
+    #: Dropped before masking: non-finite time or an excluded TESS ``QUALITY`` bit.
+    INPUT_EXCLUDED = 16
+    #: Dropped by the masking stage without a stated cause. A safety net so that
+    #: every missing cadence carries a bit; ``build_halo_masks`` itemises all its cuts.
+    MASK_DROPPED = 32
+    #: Dropped: a halo pixel was non-finite or below ``minflux`` at this cadence.
+    PIXEL_GLITCH = 64
+    #: Dropped: pointing far from the median, or a non-finite ``POS_CORR``.
+    POINTING_OUTLIER = 128
+
+
+# Solver diagnostics stored in ``lc.meta`` and written to the primary header.
+_SOLVER_HEADER_CARDS: tuple[tuple[str, str], ...] = (
+    ("HALOCONV", "Halo solver met its KKT tolerance"),
+    ("HALOEXIT", "Why the solver stopped (kkt = converged)"),
+    ("HALONIT", "Solver steps in the final pass"),
+    ("HALOKKT", "Final KKT gap (optimal if <= HALOKTOL)"),
+    ("HALOKTOL", "KKT tolerance the solver had to reach"),
+    ("HALOLINI", "Objective at the start of the final pass"),
+    ("HALOLFIN", "Objective at the end of the final pass"),
+    ("HALONPAS", "Solver passes (2 = refit after sigma clip)"),
+    ("HALO1CNV", "Pass 1 met its KKT tolerance"),
+    ("HALO1EXT", "Why pass 1 stopped"),
+    ("HALO1NIT", "Solver steps in pass 1"),
+    ("HALO1KKT", "Pass 1 final KKT gap"),
+    ("HALO1LIN", "Objective at the cold start of pass 1"),
+    ("HALO1LFN", "Objective at the end of pass 1"),
+    ("HALONSEG", "Segments fitted; solver cards = worst one"),
+    ("NCRPIX", "Halo pixel samples repaired (cosmic rays)"),
+)
+_HALO_QUALITY_COMMENT = (
+    "HALO_QUALITY bits: 1 glare, 2 cosmic-ray cadence, 4 sigma-clip outlier, "
+    "8 pixel repaired, 16 excluded on input, 32 dropped (cause not stated), "
+    "64 bad halo pixel, 128 pointing outlier"
+)
+# Which ``HaloMaskResult`` field reports which kind of dropped cadence.
+_MASK_STEP_BITS: tuple[tuple[str, HaloQuality], ...] = (
+    ("pointing_cadence_mask", HaloQuality.POINTING_OUTLIER),
+    ("glare_cadence_mask", HaloQuality.GLARE),
+    ("glitch_cadence_mask", HaloQuality.PIXEL_GLITCH),
+    ("cosmic_ray_cadence_mask", HaloQuality.COSMIC_RAY_CADENCE),
+)
+# Worst first, to pick which segment's solver diagnostics describe a stitched light curve.
+_EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt")
+
+
+def _solver_meta(fit: HaloFitResult) -> dict[str, Any]:
+    """Flatten a fit's solver diagnostics into FITS-ready ``lc.meta`` entries."""
+    meta: dict[str, Any] = {
+        "HALOCONV": bool(fit.converged),
+        "HALOEXIT": str(fit.exit_reason),
+        "HALONIT": int(fit.n_steps),
+        "HALOKKT": float(fit.kkt_gap),
+        "HALOKTOL": float(fit.kkt_tol),
+        "HALOLINI": float(fit.loss_init),
+        "HALOLFIN": float(fit.loss_final),
+        "HALONPAS": 1 if fit.pass1 is None else 2,
+    }
+    if fit.pass1 is not None:
+        meta.update(
+            HALO1CNV=bool(fit.pass1.converged),
+            HALO1EXT=str(fit.pass1.exit_reason),
+            HALO1NIT=int(fit.pass1.n_steps),
+            HALO1KKT=float(fit.pass1.kkt_gap),
+            HALO1LIN=float(fit.pass1.loss_init),
+            HALO1LFN=float(fit.pass1.loss_final),
+        )
+    return meta
+
+
+def _add_halo_diagnostics(lc: Any, hdul: fits.HDUList) -> bool:
+    """Add the solver cards and the ``HALO_QUALITY`` column to ``hdul``; return whether it changed.
+
+    The shared ``HALOCVER = 1`` writer only emits the columns and keywords the
+    three packages agree on. These are halophot's own extras, appended here so
+    that the shared contract module stays untouched.
+    """
+    changed = False
+    meta = getattr(lc, "meta", None)
+    if isinstance(meta, Mapping):
+        for key, comment in _SOLVER_HEADER_CARDS:
+            value = meta.get(key)
+            if value is None or (isinstance(value, float) and not np.isfinite(value)):
+                continue  # FITS cannot store NaN or Inf in a header card
+            hdul[0].header[key] = (value, comment)
+            changed = True
+    colnames = {str(c).lower() for c in (getattr(lc, "colnames", ()) or ())}
+    table = hdul[1] if len(hdul) > 1 else None
+    if "halo_quality" in colnames and isinstance(table, fits.BinTableHDU):
+        flags = np.asarray(getattr(lc["halo_quality"], "value", lc["halo_quality"]))
+        present = {c.name.upper() for c in table.columns}
+        if "HALO_QUALITY" not in present and flags.size == len(table.data):
+            column = fits.Column("HALO_QUALITY", "J", array=flags.astype(np.int32))
+            header = table.header.copy()
+            hdul[1] = fits.BinTableHDU.from_columns(
+                table.columns + fits.ColDefs([column]), header, name=table.name
+            )
+            hdul[1].header["COMMENT"] = _HALO_QUALITY_COMMENT
+            changed = True
+    return changed
+
+
+def _write_halo_fits(
+    lc: Any, path: str | os.PathLike[str], *, overwrite: bool
+) -> fits.HDUList:
+    """Write ``lc`` with the shared contract writer, then append halophot's diagnostics."""
+    write_lightcurve_fits(lc, path, overwrite=overwrite)
+    with fits.open(path) as on_disk:
+        hdul = fits.HDUList([hdu.copy() for hdu in on_disk])
+    if _add_halo_diagnostics(lc, hdul):
+        hdul.writeto(path, overwrite=True)
+    return hdul
+
+
 class HaloLightCurve(lk.LightCurve):
     """``lightkurve.LightCurve`` subclass whose ``.to_fits()`` preserves ``HALOCVER = 1`` extensions.
 
     Delegates :meth:`to_fits` to :func:`~halophot._contract.write_lightcurve_fits`
     so ``WEIGHTMAP``, ``WEIGHTMAP_ERR``, ``SPLIT_TIMES``, ``SEGMENT_SCALES``,
     ``INLIER_MASK``, ``POS_CORR1``/``POS_CORR2``, and physical rate units
-    round-trip losslessly.
+    round-trip losslessly, then appends halophot's own diagnostics: the
+    per-cadence ``HALO_QUALITY`` bit column (see :class:`HaloQuality`) and the
+    solver keywords ``HALOCONV``, ``HALOEXIT``, ``HALONIT``, ``HALOKKT``,
+    ``HALOKTOL`` and friends in the primary header.
     """
 
     def to_fits(
@@ -97,14 +234,9 @@ class HaloLightCurve(lk.LightCurve):
         _IN_WRITE_FITS.active = True
         try:
             if path is not None:
-                write_lightcurve_fits(self, path, overwrite=overwrite)
-                with fits.open(path) as hdul:
-                    return fits.HDUList([hdu.copy() for hdu in hdul])
+                return _write_halo_fits(self, path, overwrite=overwrite)
             with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_path = Path(tmpdir) / "halo_lc.fits"
-                write_lightcurve_fits(self, tmp_path, overwrite=True)
-                with fits.open(tmp_path) as hdul:
-                    return fits.HDUList([hdu.copy() for hdu in hdul])
+                return _write_halo_fits(self, Path(tmpdir) / "halo_lc.fits", overwrite=True)
         finally:
             _IN_WRITE_FITS.active = False
 
@@ -397,6 +529,99 @@ def _compute_bkg_overlap_crosscov(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class PixelRepairs:
+    """Record of pixel samples replaced by a straight line between two neighbouring cadences.
+
+    Entry ``k`` says that pixel ``pixel[k]`` at cadence ``cadence[k]`` was set to
+    ``coef_a[k] * x[src_a[k]] + coef_b[k] * x[src_b[k]]``, where ``x`` is the
+    same pixel at the two neighbouring cadences ``src_a[k]`` and ``src_b[k]``.
+    The indices refer to whichever array was repaired: the ``(M, N)`` active
+    halo pixels as returned by the repair, or the full cube after
+    :meth:`in_cube` (flat pixel index ``row * nx + col``, cube cadences).
+    """
+
+    pixel: np.ndarray
+    cadence: np.ndarray
+    src_a: np.ndarray
+    src_b: np.ndarray
+    coef_a: np.ndarray
+    coef_b: np.ndarray
+
+    @property
+    def count(self) -> int:
+        """Number of repaired pixel samples."""
+        return int(self.pixel.size)
+
+    def in_cube(
+        self, rows: np.ndarray, cols: np.ndarray, cadence_index: np.ndarray, nx: int
+    ) -> PixelRepairs:
+        """Re-express active-array indices as full-cube indices.
+
+        ``rows``/``cols`` give each active pixel's position in the stamp and
+        ``cadence_index`` gives each active cadence's index in the cube.
+        """
+        return PixelRepairs(
+            pixel=rows[self.pixel] * int(nx) + cols[self.pixel],
+            cadence=cadence_index[self.cadence],
+            src_a=cadence_index[self.src_a],
+            src_b=cadence_index[self.src_b],
+            coef_a=self.coef_a,
+            coef_b=self.coef_b,
+        )
+
+
+def _concat_repairs(parts: list[PixelRepairs]) -> PixelRepairs:
+    """Join repair records (an empty list gives an empty record)."""
+    def _join(name: str, dtype: type) -> np.ndarray:
+        if not parts:
+            return np.empty(0, dtype=dtype)
+        return np.concatenate([np.asarray(getattr(part, name), dtype=dtype) for part in parts])
+
+    return PixelRepairs(
+        pixel=_join("pixel", np.int64),
+        cadence=_join("cadence", np.int64),
+        src_a=_join("src_a", np.int64),
+        src_b=_join("src_b", np.int64),
+        coef_a=_join("coef_a", np.float64),
+        coef_b=_join("coef_b", np.float64),
+    )
+
+
+def _repairs_on_weighted_pixels(
+    repairs: PixelRepairs | None, rows_h: np.ndarray, cols_h: np.ndarray, nx: int, ny: int
+) -> PixelRepairs | None:
+    """Keep the repairs that fall on weighted halo pixels, indexed like ``rows_h``/``cols_h``."""
+    if repairs is None or repairs.count == 0:
+        return None
+    position = np.full(ny * nx, -1, dtype=np.int64)
+    position[rows_h * nx + cols_h] = np.arange(rows_h.size)
+    halo_index = position[np.asarray(repairs.pixel, dtype=np.int64)]
+    keep = halo_index >= 0
+    if not np.any(keep):
+        return None
+    return PixelRepairs(
+        pixel=halo_index[keep],
+        cadence=np.asarray(repairs.cadence, dtype=np.int64)[keep],
+        src_a=np.asarray(repairs.src_a, dtype=np.int64)[keep],
+        src_b=np.asarray(repairs.src_b, dtype=np.int64)[keep],
+        coef_a=np.asarray(repairs.coef_a, dtype=np.float64)[keep],
+        coef_b=np.asarray(repairs.coef_b, dtype=np.float64)[keep],
+    )
+
+
+def _gather_at(
+    values: np.ndarray, start: int, cadence: np.ndarray, pixel: np.ndarray, out: np.ndarray
+) -> None:
+    """Copy ``values[cadence - start, pixel]`` into ``out`` for the entries in this chunk.
+
+    ``values`` holds the cadences ``start .. start + len(values)``; entries of
+    ``cadence`` outside that range are left for another chunk.
+    """
+    here = np.flatnonzero((cadence >= start) & (cadence < start + values.shape[0]))
+    out[here] = values[cadence[here] - start, pixel[here]]
+
+
 @in_float64
 def compute_coherent_flux_err(
     weightmap_2d: np.ndarray,
@@ -414,6 +639,7 @@ def compute_coherent_flux_err(
     flux_scale: float = 1.0,
     flux_err_scale: float = 1.0,
     flux_bkg_err_scale: float = 1.0,
+    repairs: PixelRepairs | None = None,
 ) -> np.ndarray:
     """Propagate coherent halo light-curve uncertainties ``sigma_{f,t}`` in ``float64``.
 
@@ -422,9 +648,22 @@ def compute_coherent_flux_err(
     (falling back to finite-``SMEAR_ERR``-restricted Chebyshev orthogonal
     projection), and ``BKG_CHOL`` / ``BKG_BASIS`` background covariance (including
     the exact Gauss-Markov pixel-background overlap cross-covariance) without
-    double-counting or copying full 3D error cubes to ``float64``. Note that on
-    flank-clamped bleed columns, ``SMEAR_ERR`` includes static spatial
-    smear-pedestal uncertainty alongside per-cadence shot noise.
+    double-counting or copying full 3D error cubes to ``float64``.
+
+    ``SMEAR_ERR`` is per-cadence smear noise only. Since ``mundey``
+    ``SMEARVER = 3`` the static flank-clamp smear pedestal on bleed columns is
+    no longer folded into it: that systematic is reported once, as the
+    primary-header scalar ``SMEARPED`` (e-/s), and is not part of the
+    ``flux_err`` returned here.
+
+    ``repairs`` lists halo pixel samples that were replaced by a straight line
+    between two neighbouring cadences (see :class:`PixelRepairs`, with
+    ``pixel`` the flat index ``row * nx + col`` and cadences indexing the
+    cube). For those samples the uncorrelated pixel variance is the one the
+    interpolation implies, ``coef_a**2 * var[src_a] + coef_b**2 * var[src_b]``,
+    instead of the struck sample's own ``flux_err``. The smear and background
+    terms are left at the repaired cadence's own values, which change slowly
+    between neighbouring cadences.
     """
     w2d = np.asarray(weightmap_2d, dtype=np.float64)
     if w2d.ndim != 2:
@@ -505,6 +744,14 @@ def compute_coherent_flux_err(
     var_total = np.zeros(n_cad, dtype=np.float64)
     pix_var_total = np.zeros(n_cad, dtype=np.float64)
 
+    # Repaired samples need three pixel variances each: the struck sample's own
+    # (to take out) and its two neighbours' (to put the interpolation in).
+    rep = _repairs_on_weighted_pixels(repairs, rows_h, cols_h, nx, ny)
+    if rep is not None:
+        var_struck = np.full(rep.count, np.nan, dtype=np.float64)
+        var_src_a = np.full(rep.count, np.nan, dtype=np.float64)
+        var_src_b = np.full(rep.count, np.nan, dtype=np.float64)
+
     # 1. Uncorrelated pixel-noise term in bounded chunks.
     if fe_view is not None:
         for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
@@ -559,7 +806,19 @@ def compute_coherent_flux_err(
             pix_term = sigma_pix_sq @ w_sq
             pix_term[bad_cad] = np.nan
             pix_var_total[start:stop] = pix_term
-            var_total[start:stop] += pix_term
+            if rep is not None:
+                _gather_at(sigma_pix_sq, start, rep.cadence, rep.pixel, var_struck)
+                _gather_at(sigma_pix_sq, start, rep.src_a, rep.pixel, var_src_a)
+                _gather_at(sigma_pix_sq, start, rep.src_b, rep.pixel, var_src_b)
+
+        if rep is not None:
+            # A repaired sample is a weighted sum of two neighbours, so its
+            # variance is the weighted sum of theirs, not the struck sample's.
+            var_interp = np.square(rep.coef_a) * var_src_a + np.square(rep.coef_b) * var_src_b
+            usable = np.isfinite(var_interp) & np.isfinite(var_struck)
+            change = np.where(usable, (var_interp - var_struck) * w_sq[rep.pixel], 0.0)
+            np.add.at(pix_var_total, rep.cadence, change)
+        var_total += pix_var_total
 
     # 2. Column-coherent smear term.
     if se_arr is not None:
@@ -773,8 +1032,14 @@ def _compute_detector_shot_var(
     dt_days: float,
     flux_scale: float = 1.0,
     bkg_scale: float = 1.0,
+    mean_halo_rate: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute physical detector ``shot_var`` floor including sky, smear, read noise, and CRMITEN."""
+    """Compute physical detector ``shot_var`` floor including sky, smear, read noise, and CRMITEN.
+
+    ``mean_halo_rate`` (one value per halo pixel) replaces the time-mean rate
+    measured from ``flux_view``. Pass the mean of the cosmic-ray-repaired
+    pixels so the floor describes the same data as the light curve.
+    """
     ny, nx = flux_view.shape[1], flux_view.shape[2]
     exp_sec = (
         _resolve_cadence_exposure_sec(tpf_obj, dt_days)
@@ -809,6 +1074,8 @@ def _compute_detector_shot_var(
         col_cnt += stride_c.size
 
     mean_p = sum_p / max(float(act_idx.size), 1.0)
+    if mean_halo_rate is not None:
+        mean_p = np.asarray(mean_halo_rate, dtype=np.float64)
     mean_b = np.where(cnt_b > 0, sum_b / np.maximum(cnt_b, 1), 0.0)
     mean_col_unsub = col_sum_unsub / max(float(col_cnt), 1.0)
 
@@ -889,8 +1156,19 @@ def _compute_weighted_centroids(
     col_offset: float = 0.0,
     row_offset: float = 0.0,
     flux_scale: float = 1.0,
+    repaired_pixels: np.ndarray | None = None,
+    repaired_columns: np.ndarray | None = None,
+    repaired_cadences: np.ndarray | None = None,
 ) -> tuple[u.Quantity, u.Quantity]:
-    """Compute positive-flux, weightmap-weighted centroids in bounded chunks."""
+    """Compute positive-flux, weightmap-weighted centroids in bounded chunks.
+
+    ``flux_view`` holds the original pixels. Where cosmic-ray hits were
+    repaired, pass the repaired ``(M, N)`` halo pixels (already in rate units)
+    as ``repaired_pixels``, the columns of that array to use as
+    ``repaired_columns`` and their cube cadence indices as
+    ``repaired_cadences``; those cadences are then recomputed from the
+    repaired values, so the centroid describes the same pixels as the flux.
+    """
     n_cad = flux_view.shape[0]
     col_coords = col_offset + cols_h.astype(np.float64)
     row_coords = row_offset + rows_h.astype(np.float64)
@@ -898,19 +1176,30 @@ def _compute_weighted_centroids(
     fallback_col = float(np.dot(w_star, col_coords) / w_sum) if w_sum > 0.0 else np.nan
     fallback_row = float(np.dot(w_star, row_coords) / w_sum) if w_sum > 0.0 else np.nan
 
-    cent_col = np.full(n_cad, np.nan, dtype=np.float64)
-    cent_row = np.full(n_cad, np.nan, dtype=np.float64)
-    for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
-        stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
-        f_act = np.asarray(flux_view[start:stop, rows_h, cols_h], dtype=np.float64) * flux_scale
+    def _centroid(f_act: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Centroid of ``(n, M)`` halo pixel rates, one row per cadence."""
         fin_act = np.isfinite(f_act)
         any_fin = np.any(fin_act, axis=1)
         pw = np.where(fin_act, np.maximum(f_act, 0.0), 0.0) * w_star[None, :]
         denom = np.sum(pw, axis=1)
         pos = denom > 0.0
         safe_denom = np.where(pos, denom, 1.0)
-        cent_col[start:stop] = np.where(pos, (pw @ col_coords) / safe_denom, np.where(any_fin, fallback_col, np.nan))
-        cent_row[start:stop] = np.where(pos, (pw @ row_coords) / safe_denom, np.where(any_fin, fallback_row, np.nan))
+        col = np.where(pos, (pw @ col_coords) / safe_denom, np.where(any_fin, fallback_col, np.nan))
+        row = np.where(pos, (pw @ row_coords) / safe_denom, np.where(any_fin, fallback_row, np.nan))
+        return col, row
+
+    cent_col = np.full(n_cad, np.nan, dtype=np.float64)
+    cent_row = np.full(n_cad, np.nan, dtype=np.float64)
+    for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
+        stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
+        f_act = np.asarray(flux_view[start:stop, rows_h, cols_h], dtype=np.float64) * flux_scale
+        cent_col[start:stop], cent_row[start:stop] = _centroid(f_act)
+
+    if repaired_pixels is not None and repaired_columns is not None and repaired_cadences is not None:
+        for start in range(0, repaired_columns.size, _ERR_CHUNK_CADENCES):
+            cols_here = repaired_columns[start : start + _ERR_CHUNK_CADENCES]
+            cads_here = repaired_cadences[start : start + _ERR_CHUNK_CADENCES]
+            cent_col[cads_here], cent_row[cads_here] = _centroid(repaired_pixels[:, cols_here].T)
 
     return u.Quantity(cent_col, unit=u.pixel), u.Quantity(cent_row, unit=u.pixel)
 
@@ -925,6 +1214,7 @@ def _construct_halo_lightcurve(
     centroid_col: u.Quantity,
     centroid_row: u.Quantity,
     extra_meta: dict[str, Any],
+    halo_quality: np.ndarray | None = None,
 ) -> HaloLightCurve:
     """Build a ``HaloTessLightCurve``, ``HaloKeplerLightCurve``, or ``HaloLightCurve``."""
     base_meta = dict(tpf.meta) if (tpf is not None and getattr(tpf, "meta", None) is not None) else {}
@@ -942,6 +1232,8 @@ def _construct_halo_lightcurve(
             meta=base_meta,
         )
         lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
+        if halo_quality is not None:
+            lc["halo_quality"] = np.asarray(halo_quality, dtype=np.int32)
         return lc
 
     mission_upper = str(_safe_tpf_attr(tpf, "mission", "") or "").upper()
@@ -995,7 +1287,74 @@ def _construct_halo_lightcurve(
     if pc2_val is not None:
         lc["pos_corr2"] = pc2_val
     lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
+    if halo_quality is not None:
+        lc["halo_quality"] = np.asarray(halo_quality, dtype=np.int32)
     return lc
+
+
+def _halo_quality_flags(
+    n_cad: int,
+    *,
+    input_ok: np.ndarray,
+    mask_res: Any,
+    act_idx: np.ndarray,
+    inlier_active: np.ndarray,
+    repaired_active: np.ndarray,
+) -> np.ndarray:
+    """Build the per-cadence :class:`HaloQuality` bit column.
+
+    ``input_ok`` is the cadence mask handed to the masking stage and
+    ``mask_res`` is what it returned. ``inlier_active`` and ``repaired_active``
+    are boolean, one entry per active cadence (``act_idx``).
+
+    Each cut the masking stage reports (``pointing_cadence_mask``,
+    ``glare_cadence_mask``, ``glitch_cadence_mask``, ``cosmic_ray_cadence_mask``:
+    ``True`` where that step dropped the cadence) gets its own bit. A dropped
+    cadence that none of them accounts for is flagged ``MASK_DROPPED``, so a
+    missing cadence is never left without a reason.
+    """
+    flags = np.zeros(n_cad, dtype=np.int32)
+    explained = ~np.asarray(input_ok, dtype=bool)
+    flags[explained] |= int(HaloQuality.INPUT_EXCLUDED)
+    for attr, bit in _MASK_STEP_BITS:
+        step_dropped = getattr(mask_res, attr, None)
+        if step_dropped is not None:
+            step_dropped = np.asarray(step_dropped, dtype=bool)
+            flags[step_dropped] |= int(bit)
+            explained = explained | step_dropped
+    dropped = ~np.asarray(mask_res.cadence_mask, dtype=bool)
+    flags[dropped & ~explained] |= int(HaloQuality.MASK_DROPPED)
+    flags[act_idx[~np.asarray(inlier_active, dtype=bool)]] |= int(HaloQuality.SIGCLIP_OUTLIER)
+    flags[act_idx[np.asarray(repaired_active, dtype=bool)]] |= int(HaloQuality.PIXEL_REPAIRED)
+    return flags
+
+
+def _least_converged_solver_meta(seg_lcs: list[HaloLightCurve]) -> dict[str, Any]:
+    """Solver cards for a stitched light curve: those of its least-converged segment.
+
+    ``HALOCONV`` is true only if every segment converged, ``HALONSEG`` counts
+    the segments and ``NCRPIX`` is their total. The other cards are copied from
+    the segment with the worst exit reason (ties broken by the larger ratio of
+    KKT gap to tolerance), so a poor segment cannot hide behind a good one.
+    """
+    def _badness(meta: Mapping[str, Any]) -> tuple[int, float]:
+        reason = str(meta.get("HALOEXIT", "kkt"))
+        rank = _EXIT_SEVERITY.index(reason) if reason in _EXIT_SEVERITY else 0
+        tol = float(meta.get("HALOKTOL", 0.0) or 0.0)
+        ratio = float(meta.get("HALOKKT", 0.0) or 0.0) / tol if tol > 0.0 else 0.0
+        return (-rank, ratio)
+
+    metas = [seg.meta for seg in seg_lcs if "HALOEXIT" in seg.meta]
+    if not metas:
+        return {}
+    solver_keys = {key for key, _ in _SOLVER_HEADER_CARDS}
+    worst = max(metas, key=_badness)
+    merged = {key: worst[key] for key in solver_keys if key in worst}
+    merged["HALOCONV"] = all(bool(meta.get("HALOCONV", False)) for meta in metas)
+    merged["HALONSEG"] = len(seg_lcs)
+    if any("NCRPIX" in meta for meta in metas):
+        merged["NCRPIX"] = int(sum(int(meta.get("NCRPIX", 0)) for meta in metas))
+    return merged
 
 
 def _staggered_subsample(
@@ -1185,6 +1544,14 @@ def _stitch_halo_segments(
     if compute_uncertainty and seg_werrs:
         stitched_base.meta["WEIGHTMAP_ERR"] = np.stack(seg_werrs, axis=0)
     stitched_base["inlier_mask"] = inliers_cat
+    if all("halo_quality" in seg.colnames for seg in seg_lcs):
+        stitched_base["halo_quality"] = np.concatenate(
+            [np.asarray(seg["halo_quality"], dtype=np.int32) for seg in seg_lcs]
+        )
+    solver_keys = {key for key, _ in _SOLVER_HEADER_CARDS}
+    for key in solver_keys & set(stitched_base.meta):
+        del stitched_base.meta[key]  # stitch() keeps the first segment's cards
+    stitched_base.meta.update(_least_converged_solver_meta(seg_lcs))
     if not isinstance(stitched_base, HaloLightCurve):
         stitched_base.__class__ = lc_cls
     return stitched_base  # type: ignore[return-value]
@@ -1526,8 +1893,8 @@ def _localized_strong_pixels(
 
 def _repair_fast_cosmic_ray_pixels(
     pixels_active: np.ndarray, times_active: np.ndarray, dt_days: float
-) -> int:
-    """Repair localized cosmic-ray hits in ``(M, N)`` halo pixels in place; return the count.
+) -> PixelRepairs:
+    """Repair localized cosmic-ray hits in ``(M, N)`` halo pixels in place; return what changed.
 
     On a 2,600-pixel 20-s stamp a cosmic ray strikes somewhere in most frames,
     so only the struck pixels are fixed instead of dropping the cadence. Hits
@@ -1536,14 +1903,20 @@ def _repair_fast_cosmic_ray_pixels(
     those neighbours; single hits are then replaced by ``(x[t-1] + x[t+1]) / 2``.
     Contiguity uses ``times_active`` (steps up to ``2.5 dt_days``) and the white
     noise is the lag-1 ``MAD`` per pixel, as in the cadence-level scan.
+
+    The returned :class:`PixelRepairs` lists every replaced sample with the two
+    neighbouring cadences and weights it was built from, so the errors and
+    centroids can follow the same repair. A neighbour that was itself repaired
+    is recorded as an ordinary neighbour (three consecutive hits in one pixel
+    are rare, and its own larger error then errs on the safe side).
     """
     m, n = pixels_active.shape
     if n < 4 or m == 0:
-        return 0
+        return _concat_repairs([])
     step_ok = _contiguous_steps(np.arange(n), dt_days=dt_days, times=times_active, n_cad=n)
     pairs = np.flatnonzero(step_ok)
     if pairs.size == 0:
-        return 0
+        return _concat_repairs([])
     if pairs.size > _CR_SIGMA_PAIRS:
         pairs = pairs[np.linspace(0, pairs.size - 1, _CR_SIGMA_PAIRS).astype(np.int64)]
     diffs = (pixels_active[:, pairs + 1] - pixels_active[:, pairs]).T
@@ -1555,7 +1928,15 @@ def _repair_fast_cosmic_ray_pixels(
     single = np.zeros(n, dtype=bool)
     single[1:-1] = step_ok[:-1] & step_ok[1:]
     chunk = int(np.clip(_CR_CHUNK_ELEMENTS // m, 16, _ERR_CHUNK_CADENCES))
-    n_fixed = 0
+    found: list[PixelRepairs] = []
+
+    def _record(hit: np.ndarray, t: np.ndarray, offset: int, a: int, b: int, ca: float, cb: float) -> None:
+        """Note samples ``t + offset`` of the hit pixels, built from cadences ``t + a`` and ``t + b``."""
+        pix, col = np.nonzero(hit)
+        centre = t[col]
+        weights = np.ones(pix.size, dtype=np.float64)
+        found.append(PixelRepairs(pix, centre + offset, centre + a, centre + b, ca * weights, cb * weights))
+
     for s0 in range(0, n, chunk):  # Two-cadence hits first, so a half-repaired pair is never used
         s1 = min(s0 + chunk, n)
         t = np.arange(s0, s1)[split[s0:s1]]
@@ -1567,7 +1948,9 @@ def _repair_fast_cosmic_ray_pixels(
                 step = (base3 - base0) / 3.0
                 pixels_active[:, t] = np.where(hit, base0 + step, pixels_active[:, t])
                 pixels_active[:, t + 1] = np.where(hit, base0 + 2.0 * step, pixels_active[:, t + 1])
-                n_fixed += 2 * int(np.sum(hit))
+                # A third and two thirds of the way from x[t-1] to x[t+2].
+                _record(hit, t, 0, -1, 2, 2.0 / 3.0, 1.0 / 3.0)
+                _record(hit, t, 1, -1, 2, 1.0 / 3.0, 2.0 / 3.0)
     for s0 in range(0, n, chunk):
         s1 = min(s0 + chunk, n)
         t = np.arange(s0, s1)[single[s0:s1]]
@@ -1576,8 +1959,8 @@ def _repair_fast_cosmic_ray_pixels(
             hit = _localized_strong_pixels(prev, cur, nxt, sigma1)
             if np.any(hit):
                 pixels_active[:, t] = np.where(hit, 0.5 * (prev + nxt), cur)
-                n_fixed += int(np.sum(hit))
-    return n_fixed
+                _record(hit, t, 0, -1, 1, 0.5, 0.5)
+    return _concat_repairs(found)
 
 
 @in_float64
@@ -1685,6 +2068,7 @@ def extract_halo_lightcurve(
     )
 
     crmiten = _header_crmiten(tpf_obj)
+    input_cad_ok = _cadence_quality_mask(tpf_obj, times_all, aux["mission_val"])
     mask_res = build_halo_masks(
         flux_view,
         flux_err=aux["flux_err_view"],
@@ -1692,7 +2076,7 @@ def extract_halo_lightcurve(
         bkgsub=aux["bkgsub"],
         pixel_quality=aux["pq_2d"],
         aperture_mask=parsed_ap,
-        cadence_quality_mask=_cadence_quality_mask(tpf_obj, times_all, aux["mission_val"]),
+        cadence_quality_mask=input_cad_ok,
         pos_corr1=aux["pc1"],
         pos_corr2=aux["pc2"],
         wcs=aux["wcs_obj"],
@@ -1726,13 +2110,19 @@ def extract_halo_lightcurve(
         pixels_active[:, start:stop] = ch.T
     times_active = times_all[act_idx]
 
-    n_cr_pix: int | None = None
+    # Cosmic-ray hits are repaired in ``pixels_active`` only. ``repairs`` remembers
+    # every repaired sample so the errors and centroids below use the same pixels.
+    repairs: PixelRepairs | None = None
     if (
         mask_cfg.mask_cosmic_rays
         and pixels_active.shape[0] >= 5
         and (0.0 < dt_days <= _CR_FAST_CADENCE_DAYS or crmiten is False)
     ):
-        n_cr_pix = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
+        repairs = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
+    any_repaired = repairs is not None and repairs.count > 0
+    repaired_active = np.zeros(act_idx.size, dtype=bool)
+    if repairs is not None:
+        repaired_active[repairs.cadence] = True
 
     w_init_vec = _resolve_w_init_vector(w_init, rows_h, cols_h, ny, nx)
     fit = optimise_halo(pixels_active, times_active, w_init=w_init_vec, config=optim_cfg)
@@ -1766,6 +2156,7 @@ def extract_halo_lightcurve(
             dt_days=dt_days,
             flux_scale=flux_scale,
             bkg_scale=aux["flux_bkg_scale"],
+            mean_halo_rate=np.mean(pixels_active, axis=1) if any_repaired else None,
         )
 
     bg_mask_2d = (aux["pq_2d"] & np.uint16(PixelQuality.BKG_USED)) != 0
@@ -1791,6 +2182,7 @@ def extract_halo_lightcurve(
             flux_scale=flux_scale,
             flux_err_scale=aux["flux_err_scale"],
             flux_bkg_err_scale=aux["flux_bkg_err_scale"],
+            repairs=repairs.in_cube(rows_h, cols_h, act_idx, nx) if any_repaired else None,
         )
         lc_flux_err[~active_cad] = np.nan
     else:
@@ -1804,6 +2196,9 @@ def extract_halo_lightcurve(
         col_offset=float(_safe_tpf_attr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
         row_offset=float(_safe_tpf_attr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
         flux_scale=flux_scale,
+        repaired_pixels=pixels_active if any_repaired else None,
+        repaired_columns=np.flatnonzero(repaired_active) if any_repaired else None,
+        repaired_cadences=act_idx[repaired_active] if any_repaired else None,
     )
 
     obj_label = (
@@ -1819,8 +2214,9 @@ def extract_halo_lightcurve(
     }
     if aux["bkg_order"] is not None:
         extra_meta["BKG_ORD"] = int(aux["bkg_order"])
-    if n_cr_pix is not None:
-        extra_meta["NCRPIX"] = int(n_cr_pix)
+    if repairs is not None:
+        extra_meta["NCRPIX"] = repairs.count
+    extra_meta.update(_solver_meta(fit))
     if optim_cfg.compute_uncertainty and fit.weight_std is not None:
         werr_2d = (
             np.full((ny, nx), np.nan, dtype=np.float64)
@@ -1846,6 +2242,14 @@ def extract_halo_lightcurve(
         centroid_col=cent_col,
         centroid_row=cent_row,
         extra_meta=extra_meta,
+        halo_quality=_halo_quality_flags(
+            n_cad,
+            input_ok=input_cad_ok,
+            mask_res=mask_res,
+            act_idx=act_idx,
+            inlier_active=fit.inlier_mask,
+            repaired_active=repaired_active,
+        ),
     )
 
 

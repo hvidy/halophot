@@ -121,7 +121,14 @@ class MaskConfig:
 
 @dataclass(frozen=True)
 class HaloMaskResult:
-    """Spatial and temporal masks constructed for halo weight optimization."""
+    """Spatial and temporal masks constructed for halo weight optimization.
+
+    ``cadence_mask`` is ``True`` for the cadences that are kept. The four
+    ``*_cadence_mask`` fields say why the others were dropped: each is ``True``
+    where that step removed a cadence the earlier steps had kept, so they never
+    overlap and, together with the ``cadence_quality_mask`` passed in, account
+    for every dropped cadence.
+    """
 
     pixel_mask: np.ndarray
     cadence_mask: np.ndarray
@@ -130,6 +137,14 @@ class HaloMaskResult:
     snr_excluded_mask: np.ndarray
     source_excluded_mask: np.ndarray
     _sky_excluded_mask: np.ndarray | None = None
+    #: Dropped: pointing more than 5 px from the median, or a non-finite ``POS_CORR``.
+    pointing_cadence_mask: np.ndarray | None = None
+    #: Dropped: scattered-light (Earthshine) glare.
+    glare_cadence_mask: np.ndarray | None = None
+    #: Dropped: a halo pixel was non-finite or below ``minflux`` at this cadence.
+    glitch_cadence_mask: np.ndarray | None = None
+    #: Dropped: a cosmic ray dominated the whole stamp at this cadence.
+    cosmic_ray_cadence_mask: np.ndarray | None = None
 
     @property
     def sky_excluded_mask(self) -> np.ndarray:
@@ -1910,6 +1925,11 @@ def build_halo_masks(
     )
     if cad_mask.shape != (n_cad,):
         raise ValueError(f"cadence_quality_mask shape {cad_mask.shape} does not match ({n_cad},).")
+    # Bookkeeping only: which step dropped each cadence (see ``HaloMaskResult``).
+    dropped_pointing = np.zeros(n_cad, dtype=bool)
+    dropped_glare = np.zeros(n_cad, dtype=bool)
+    dropped_glitch = np.zeros(n_cad, dtype=bool)
+    dropped_cosmic = np.zeros(n_cad, dtype=bool)
 
     if pos_corr1 is not None and pos_corr2 is not None and np.any(cad_mask):
         pc1 = np.asarray(pos_corr1, dtype=np.float64)
@@ -1920,6 +1940,7 @@ def build_halo_masks(
                 xc = float(np.nanmedian(pc1[cad_mask]))
                 yc = float(np.nanmedian(pc2[cad_mask]))
                 good_pos = fin_pc & (np.hypot(pc1[cad_mask] - xc, pc2[cad_mask] - yc) < 5.0)
+                dropped_pointing[np.flatnonzero(cad_mask)[~good_pos]] = True
                 cad_mask[np.flatnonzero(cad_mask)[~good_pos]] = False
 
     if not np.any(cad_mask):
@@ -2035,6 +2056,7 @@ def build_halo_masks(
             )
             min_valid_cad_pre = min(60, (good_idx.size - 1) // 2)
             if np.any(is_glare) and int(np.sum(~is_glare)) >= max(2, min_valid_cad_pre):
+                dropped_glare[good_idx[is_glare]] = True
                 cad_mask[good_idx[is_glare]] = False
                 good_idx = np.flatnonzero(cad_mask)
                 fin_counts, _, max_img, low_counts, sum_img, _ = _chunked_flux_stats(
@@ -2162,6 +2184,7 @@ def build_halo_masks(
         if int(np.sum(no_cand_glitch)) >= max(2, min_valid_cad)
         else all_cand_finite
     )
+    dropped_glitch[good_idx[~keep_cad]] = True
     cad_mask[good_idx[~keep_cad]] = False
 
     fast_cadence = dt_days is not None and 0.0 < float(dt_days) <= _CR_FAST_CADENCE_DAYS
@@ -2178,6 +2201,7 @@ def build_halo_masks(
         )
         drop_cr = _stamp_dominating_cosmic_rays(is_cr, impulse, stamp_sum)
         if np.any(drop_cr) and int(np.sum(~drop_cr)) >= max(2, min_valid_cad):
+            dropped_cosmic[scan_idx[drop_cr]] = True
             cad_mask[scan_idx[drop_cr]] = False
 
     snr_excl = np.zeros((ny, nx), dtype=bool)
@@ -2238,4 +2262,8 @@ def build_halo_masks(
         snr_excluded_mask=snr_excl,
         source_excluded_mask=source_excl,
         _sky_excluded_mask=sky_excl,
+        pointing_cadence_mask=dropped_pointing,
+        glare_cadence_mask=dropped_glare,
+        glitch_cadence_mask=dropped_glitch,
+        cosmic_ray_cadence_mask=dropped_cosmic,
     )

@@ -17,8 +17,10 @@ from .objectives import compute_step_mask, normalized_flux, resolve_objective
 from .simplex import initial_logits, logits_to_weights
 
 __all__ = [
+    "EXIT_REASONS",
     "HaloFitResult",
     "OptimConfig",
+    "SolverDiagnostics",
     "cadence_scaled_savgol_window",
     "cadence_scaled_sigclip_mask",
     "optimise_halo",
@@ -57,14 +59,64 @@ class OptimConfig:
     gap_tol: float = 0.25
 
 
+#: Why an L-BFGS pass stopped. Only ``"kkt"`` is a satisfied optimality test.
+#:
+#: ``"kkt"``          the simplex KKT gap fell below the tolerance: converged.
+#: ``"stagnation"``   the objective stopped decreasing (six consecutive tiny steps)
+#:                    while the logit gradient was small: not converged.
+#: ``"line_search"``  the line search found no acceptable step at such a point: not converged.
+#: ``"maxiter"``      the iteration limit was reached first: not converged.
+#: ``"failed"``       a non-finite objective or gradient stopped the solver.
+EXIT_REASONS: tuple[str, ...] = ("kkt", "stagnation", "line_search", "maxiter", "failed")
+
+# Exits that raise a ``RuntimeWarning``. ``"stagnation"`` is deliberately not
+# here: it is the solver's usual stop on real data (the objective has stopped
+# improving), so it is reported by ``converged=False``, ``exit_reason`` and the
+# KKT gap on every result instead of by a warning on every run.
+_WARN_EXITS: tuple[str, ...] = ("maxiter", "line_search", "failed")
+
+
+@dataclass(frozen=True)
+class SolverDiagnostics:
+    """Why one L-BFGS pass stopped and how far it was from optimal.
+
+    ``kkt_gap`` is the largest scaled violation of the simplex KKT conditions
+    at the returned weights, and ``kkt_tol`` is the tolerance it had to reach,
+    so ``kkt_gap <= kkt_tol`` is the optimality test. ``loss_init`` and
+    ``loss_final`` are the objective at the start and end of *this* pass, on
+    the cadences this pass was fitted to.
+    """
+
+    exit_reason: str
+    n_steps: int
+    kkt_gap: float
+    kkt_tol: float
+    loss_init: float
+    loss_final: float
+
+    @property
+    def converged(self) -> bool:
+        """True only if the KKT tolerance was met (``exit_reason == "kkt"``)."""
+        return self.exit_reason == "kkt"
+
+
 @dataclass(frozen=True)
 class HaloFitResult:
     """Result of :func:`optimise_halo` on active halo pixels.
 
-    ``converged=True`` indicates either exact simplex KKT stationarity
-    (``exit_reason == "kkt"``) or objective stagnation / line-search exhaustion
-    at a feasible point with zero suppressed KKT violators
-    (``exit_reason in ("stagnation", "line_search")``).
+    ``converged`` is ``True`` only when the solver met its KKT tolerance
+    (``exit_reason == "kkt"``). A fit that stopped because the objective
+    stagnated, the line search failed, or ``maxiter`` ran out has
+    ``converged=False``; ``exit_reason`` (one of :data:`EXIT_REASONS`) says
+    which, and ``kkt_gap`` against ``kkt_tol`` says how far from optimal it was.
+
+    ``converged``, ``n_steps``, ``kkt_gap``, ``kkt_tol``, ``exit_reason``,
+    ``loss_init`` and ``loss_final`` describe the pass that produced
+    ``weights``. With ``sigclip=True`` the fit can run twice: pass 1 on every
+    cadence from a cold start, then pass 2 on the inlier cadences, warm-started
+    from pass 1. In that case ``pass1`` keeps the first pass's diagnostics and
+    ``loss_init`` is the pass-2 warm-start loss, not a cold-start loss. When
+    only one pass ran, ``pass1`` is ``None``.
     """
 
     weights: np.ndarray
@@ -80,6 +132,8 @@ class HaloFitResult:
     kkt_gap: float = 0.0
     fw_gap: float = 0.0
     exit_reason: str = "kkt"
+    kkt_tol: float = 0.0
+    pass1: SolverDiagnostics | None = None
 
     @property
     def physical_weights(self) -> np.ndarray:
@@ -1009,9 +1063,15 @@ def _run_simplex_lbfgs_loop(
     u_raw = u_base + scale * final_xi
     u_final = u_raw - jnp.mean(u_raw)
     w_final = logits_to_weights(u_final)
-    conv_out = final_state.converged & jnp.isfinite(final_v)
+    # ``final_state.converged`` only means "the loop stopped on one of its exits"
+    # (KKT met, stagnated, or line search exhausted). Report convergence only
+    # for exit code 1, the satisfied KKT test.
+    conv_out = (final_state.exit_code == 1) & jnp.isfinite(final_v)
     if return_exit_code:
-        return u_final, w_final, v0, final_v, conv_out, final_state.step, final_state.exit_code
+        return (
+            u_final, w_final, v0, final_v, conv_out, final_state.step, final_state.exit_code,
+            kkt_tol,
+        )
     return u_final, w_final, v0, final_v, conv_out, final_state.step
 
 
@@ -1101,8 +1161,12 @@ def _solve_single_pass(
     memory_size: int = 20,
     max_lifts: int = 6,
     gap_tol: float,
-) -> tuple[np.ndarray, np.ndarray, float, float, bool, int, float, float, str]:
-    """Run one trust-capped simplex L-BFGS pass in locally scoped float64 precision."""
+) -> tuple[np.ndarray, np.ndarray, SolverDiagnostics, float]:
+    """Run one trust-capped simplex L-BFGS pass in locally scoped float64 precision.
+
+    Returns the weights, their logits, the pass's :class:`SolverDiagnostics`
+    and the Frank-Wolfe gap at the returned weights.
+    """
     m_pix = pix_np.shape[0]
     step_mask_np = compute_step_mask(t_np, lag=lag, dt_nom=dt_nom, gap_tol=gap_tol)
     p_bar_np = np.mean(pix_np, axis=1)
@@ -1154,17 +1218,12 @@ def _solve_single_pass(
     if m_pix == 1:
         w_one = jnp.ones(1, dtype=jnp.float64)
         loss_val = float(_eval_weights(w_one))
-        return (
-            np.ones(1, dtype=np.float64),
-            np.zeros(1, dtype=np.float64),
-            loss_val,
-            loss_val,
-            True,
-            0,
-            0.0,
-            0.0,
-            "kkt",
+        # One pixel has one feasible weight vector, so it is trivially optimal.
+        one_pixel = SolverDiagnostics(
+            exit_reason="kkt", n_steps=0, kkt_gap=0.0, kkt_tol=0.0,
+            loss_init=loss_val, loss_final=loss_val,
         )
+        return np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.float64), one_pixel, 0.0
 
     w_start_np = np.asarray(logits_to_weights(u0), dtype=np.float64)
     w_diag_np = w_start_np if float(np.max(w_start_np)) < 0.90 else w_ref_np
@@ -1192,27 +1251,41 @@ def _solve_single_pass(
             return_exit_code=True,
         )
 
-    u_final, w_opt, v0, v_final, conv, n_steps, exit_code = _run_jit(u0, u_ref, d_scale)
+    u_final, w_opt, v0, v_final, _, n_steps, exit_code, kkt_tol = _run_jit(u0, u_ref, d_scale)
     _, gw_fin = jax.value_and_grad(_eval_weights)(w_opt)
     _, kkt_fin = _simplex_logit_grad_and_kkt(
         w_opt, gw_fin, d_scale, p_bar=p_bar_j, p_rms=p_rms_j
     )
     fw_fin = jnp.maximum(jnp.max(jnp.dot(w_opt, gw_fin) - gw_fin), 0.0)
     u_opt = np.asarray(u_final - jnp.mean(u_final), dtype=np.float64)
+    # The loop stops on any of these exits (its own ``converged`` flag only means
+    # "stop iterating"); code 1 alone is a satisfied optimality test.
     reason_map = {1: "kkt", 2: "stagnation", 3: "line_search", 0: "maxiter", -1: "failed"}
     exit_reason = (
         reason_map.get(int(exit_code), "maxiter") if np.isfinite(float(v_final)) else "failed"
     )
+    diagnostics = SolverDiagnostics(
+        exit_reason=exit_reason,
+        n_steps=int(n_steps),
+        kkt_gap=float(kkt_fin),
+        kkt_tol=float(kkt_tol),
+        loss_init=float(v0),
+        loss_final=float(v_final),
+    )
+    return np.asarray(w_opt, dtype=np.float64), u_opt, diagnostics, float(fw_fin)
+
+
+def _not_converged_message(diag: SolverDiagnostics, maxiter: int) -> str:
+    """Say in plain words why a pass stopped short of its KKT tolerance."""
+    why = {
+        "maxiter": f"it reached maxiter={maxiter}; consider increasing maxiter",
+        "stagnation": "the objective stopped decreasing (stagnation)",
+        "line_search": "the line search found no further decrease",
+        "failed": "the objective or its gradient became non-finite",
+    }.get(diag.exit_reason, f"exit_reason={diag.exit_reason!r}")
     return (
-        np.asarray(w_opt, dtype=np.float64),
-        u_opt,
-        float(v0),
-        float(v_final),
-        bool(conv),
-        int(n_steps),
-        float(kkt_fin),
-        float(fw_fin),
-        exit_reason,
+        f"did not converge after {diag.n_steps} steps: {why} "
+        f"(KKT gap {diag.kkt_gap:.3g}, tolerance {diag.kkt_tol:.3g})"
     )
 
 
@@ -1319,13 +1392,14 @@ def orbit_block_jackknife(
     jk_weights: list[np.ndarray] = []
     dropped_counts: list[float] = []
     n_unconverged = 0
+    fold_reasons: set[str] = set()
     for blk in blocks:
         keep = np.ones(n_valid, dtype=bool)
         keep[blk] = False
         if int(np.sum(keep)) < min_req:
             continue
         t_k = t_np[keep]
-        w_k, _, _, _, conv_k, _, _, _, _ = _solve_single_pass(
+        w_k, _, diag_k, _ = _solve_single_pass(
             pix_np[:, keep],
             t_k,
             dt_nom,
@@ -1345,8 +1419,9 @@ def orbit_block_jackknife(
             max_lifts=max_lifts,
             gap_tol=gap_tol,
         )
-        if not conv_k:
+        if diag_k.exit_reason in _WARN_EXITS:
             n_unconverged += 1
+            fold_reasons.add(diag_k.exit_reason)
         jk_weights.append(w_k)
         steps_k = int(np.sum(compute_step_mask(t_k, lag=lag, dt_nom=dt_nom, gap_tol=gap_tol)))
         dropped_counts.append(float(max(full_steps - steps_k, 1)))
@@ -1360,7 +1435,8 @@ def orbit_block_jackknife(
     if n_unconverged > 0:
         warnings.warn(
             f"orbit_block_jackknife: {n_unconverged}/{len(jk_weights)} L-BFGS folds did not "
-            f"converge within maxiter={maxiter} steps; WEIGHTMAP_ERR may be underestimated.",
+            f"converge (exit reasons: {', '.join(sorted(fold_reasons))}; maxiter={maxiter}); "
+            "WEIGHTMAP_ERR may be underestimated.",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -1504,9 +1580,7 @@ def optimise_halo(
         epsilon=eff_eps,
         gap_tol=eff_gap,
     )
-    (
-        w_opt, u_opt, loss0, loss_final, converged, n_steps, kkt_gap, fw_gap, exit_reason,
-    ) = _solve_single_pass(
+    w_opt, u_opt, diag, fw_gap = _solve_single_pass(
         pix_np,
         t_np,
         dt_nom,
@@ -1531,6 +1605,7 @@ def optimise_halo(
     inliers = np.ones(n_valid, dtype=bool)
     fit_pix = pix_np
     fit_times = t_np
+    pass1_diag: SolverDiagnostics | None = None
 
     if eff_sigclip:
         inliers = cadence_scaled_sigclip_mask(
@@ -1544,9 +1619,18 @@ def optimise_halo(
         if np.any(~inliers) and int(np.sum(inliers)) >= min_req:
             fit_pix = pix_np[:, inliers]
             fit_times = t_np[inliers]
-            (
-                w_opt, u_opt, loss0, loss_final, converged, n_steps, kkt_gap, fw_gap, exit_reason,
-            ) = _solve_single_pass(
+            # Keep pass 1 instead of overwriting it: the outlier mask above was
+            # built from its light curve, so a poor pass 1 must stay visible.
+            pass1_diag = diag
+            if m_pix > 1 and pass1_diag.exit_reason in _WARN_EXITS:
+                warnings.warn(
+                    "L-BFGS sigclip pass 1 "
+                    f"{_not_converged_message(pass1_diag, eff_maxiter)}; the sigma-clip "
+                    "outlier mask was built from that unconverged light curve.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            w_opt, u_opt, diag, fw_gap = _solve_single_pass(
                 fit_pix,
                 fit_times,
                 dt_nom,
@@ -1571,10 +1655,9 @@ def optimise_halo(
         elif np.any(~inliers):
             inliers = np.ones(n_valid, dtype=bool)
 
-    if m_pix > 1 and not converged:
+    if m_pix > 1 and diag.exit_reason in _WARN_EXITS:
         warnings.warn(
-            f"L-BFGS solver did not converge within maxiter={eff_maxiter} steps "
-            f"(completed {n_steps} steps); consider increasing maxiter.",
+            f"L-BFGS solver {_not_converged_message(diag, eff_maxiter)}.",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -1611,13 +1694,15 @@ def optimise_halo(
         norm_flux=norm_lc,
         raw_flux=raw_lc,
         inlier_mask=inliers,
-        loss_init=loss0,
-        loss_final=loss_final,
+        loss_init=diag.loss_init,
+        loss_final=diag.loss_final,
         weight_std=weight_std,
         jackknife_weights=jk_weights,
-        converged=converged,
-        n_steps=n_steps,
-        kkt_gap=kkt_gap,
+        converged=diag.converged,
+        n_steps=diag.n_steps,
+        kkt_gap=diag.kkt_gap,
         fw_gap=fw_gap,
-        exit_reason=exit_reason,
+        exit_reason=diag.exit_reason,
+        kkt_tol=diag.kkt_tol,
+        pass1=pass1_diag,
     )
