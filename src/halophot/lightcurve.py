@@ -32,9 +32,10 @@ from ._contract import (
     read_bkgsub_state,
     read_pixel_quality,
     read_smear_err,
-    write_lightcurve_fits,
 )
+from ._contract import write_lightcurve_fits as _write_contract_fits
 from ._precision import in_float64
+from .eligibility import weight_diagnostics
 from .masking import (
     _CR_CHUNK_ELEMENTS,
     _CR_FAST_CADENCE_DAYS,
@@ -66,6 +67,7 @@ __all__ = [
     "column_orthogonal_smear_weights",
     "compute_coherent_flux_err",
     "extract_halo_lightcurve",
+    "write_lightcurve_fits",
     "plot_diagnostics",
 ]
 
@@ -74,6 +76,30 @@ _F32_EPS: float = float(np.finfo(np.float32).eps)
 _DAY_TO_MUHZ: float = 1e6 / 86400.0
 _MASK_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(MaskConfig))
 _OPTIM_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(OptimConfig))
+
+
+def write_lightcurve_fits(
+    lc: Any, path: str | os.PathLike[str], weightmap: Any = None, *, overwrite: bool = True
+) -> Path:
+    """Write a ``HALOCVER = 1`` FITS file, then add the pixel-eligibility cards.
+
+    Calls :func:`halophot._contract.write_lightcurve_fits`, which owns the file layout,
+    and appends the scalar summary of what the masks removed and where the weight went
+    (``lc.meta["ELIGIBILITY"]``, see :mod:`halophot.eligibility`) to the primary header.
+    Non-finite values are skipped because FITS headers cannot hold them.
+    """
+    out = _write_contract_fits(lc, path, weightmap, overwrite=overwrite)
+    meta = getattr(lc, "meta", None)
+    cards = meta.get("ELIGIBILITY") if isinstance(meta, Mapping) else None
+    if cards:
+        with fits.open(out, mode="update") as hdul:
+            for key, value in cards.items():
+                if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+                    continue
+                if isinstance(value, np.generic):
+                    value = value.item()
+                hdul[0].header[key] = (value, "halophot pixel eligibility")
+    return Path(out)
 
 
 _IN_WRITE_FITS = threading.local()
@@ -2216,6 +2242,23 @@ def extract_halo_lightcurve(
         extra_meta["BKG_ORD"] = int(aux["bkg_order"])
     if repairs is not None:
         extra_meta["NCRPIX"] = repairs.count
+    eligibility = mask_res.eligibility
+    if eligibility is not None:
+        # Reported, never tuned to: what the masks removed and where the weight went.
+        cards = dict(eligibility.header_cards())
+        cards.update(
+            weight_diagnostics(
+                fit.weights,
+                rows_h,
+                cols_h,
+                eligibility,
+                mask_res.pixel_mask,
+                np.mean(pixels_active, axis=1),
+                lightcurve=lc_flux,
+                pos_corr=(aux["pc1"], aux["pc2"]),
+            )
+        )
+        extra_meta["ELIGIBILITY"] = cards
     extra_meta.update(_solver_meta(fit))
     if optim_cfg.compute_uncertainty and fit.weight_std is not None:
         werr_2d = (

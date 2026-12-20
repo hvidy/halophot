@@ -166,7 +166,87 @@ def build_parser() -> ArgumentParser:
         "--minflux",
         type=float,
         default=None,
-        help="Minimum flux to include (defaults to -100.0 in --hlsp-fits mode, 100.0 in legacy mode)",
+        help="Minimum flux to include (off by default in --hlsp-fits mode, where the halo-bearing floor applies; 100.0 in legacy mode)",
+    )
+    ap.add_argument(
+        "--halo-fraction",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: a pixel is eligible out to the radius where the fitted halo falls "
+        "to this fraction of the sky (default 0.1; 0 switches the halo-bearing floor off)",
+    )
+    ap.add_argument(
+        "--sky-level",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: sky level in e-/s per pixel, used when the file has no FLUX_BKG column",
+    )
+    ap.add_argument(
+        "--contaminant-rule",
+        choices=("per_star", "tolerance", "flux_fraction", "local_contrast"),
+        default=None,
+        help="--hlsp-fits mode: how catalogue stars are masked. per_star (default): a pixel is kept if "
+        "the summed star-to-halo ratio is at most --dilution-limit and the variability-weighted "
+        "ratio is within the photon-noise budget; tolerance (alias flux_fraction): one limit, "
+        "--contaminant-tolerance; local_contrast is the pre-2.1 rule",
+    )
+    ap.add_argument(
+        "--contaminant-tolerance",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode, --contaminant-rule tolerance: largest allowed contaminant-to-target-halo "
+        "ratio (default 4e-3)",
+    )
+    ap.add_argument(
+        "--dilution-limit",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode, per_star rule: largest allowed summed star-to-halo ratio (default 0.02)",
+    )
+    ap.add_argument(
+        "--sigma-phot",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode, per_star rule: photon-limited fractional noise per cadence of the light "
+        "curve; the variability limit is sqrt(0.2) times this (default: estimated from the image)",
+    )
+    ap.add_argument(
+        "--gaia-table",
+        default=None,
+        type=str,
+        help="--hlsp-fits mode, per_star rule: Gaia DR3 table (CSV, ECSV, FITS or Parquet; columns source_id, "
+        "ra, dec, pmra, pmdec, parallax, phot_g_mean_mag, bp_rp, phot_variable_flag, teff_gspphot, "
+        "logg_gspphot) giving each star's class. Without it every star is assumed variable at "
+        "--variability-class",
+    )
+    ap.add_argument(
+        "--gaia-mag-limit",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: also use Gaia stars brighter than this G the catalogue lacks (default 16; "
+        "0 switches it off)",
+    )
+    ap.add_argument(
+        "--oscillation-band",
+        type=float,
+        nargs=2,
+        metavar=("LOW_UHZ", "HIGH_UHZ"),
+        default=None,
+        help="--hlsp-fits mode: the target's oscillation band in muHz; giants whose nu_max lies inside it "
+        "count as variable (default: every giant does)",
+    )
+    ap.add_argument(
+        "--variability-floor",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode, per_star rule: fractional variability assumed for quiet stars (default 1e-3)",
+    )
+    ap.add_argument(
+        "--variability-class",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode, per_star rule: fractional variability assumed for flagged, in-band-giant, "
+        "instability-strip and unmatched stars (default 5e-3)",
     )
     ap.add_argument(
         "--thresh",
@@ -406,7 +486,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 UserWarning,
                 stacklevel=2,
             )
-        eff_minflux = -100.0 if args.minflux is None else float(args.minflux)
+        eff_minflux = None if args.minflux is None else float(args.minflux)
         eff_thresh = -1.0 if args.thresh is None else float(args.thresh)
 
         tpf_lk = lk.read(fname, quality_bitmask=args.bitmask)
@@ -483,6 +563,29 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
         rr_tuple = (float(args.rr[0]), float(args.rr[1])) if args.rr is not None else None
+        eligibility_kwargs: dict[str, object] = {}
+        if args.halo_fraction is not None:
+            eligibility_kwargs["halo_fraction"] = (
+                None if args.halo_fraction <= 0 else float(args.halo_fraction)
+            )
+        if args.sky_level is not None:
+            eligibility_kwargs["sky_level"] = float(args.sky_level)
+        if args.contaminant_rule is not None:
+            eligibility_kwargs["contaminant_rule"] = args.contaminant_rule
+        if args.contaminant_tolerance is not None:
+            eligibility_kwargs["contaminant_tolerance"] = float(args.contaminant_tolerance)
+        for attr in ("dilution_limit", "sigma_phot", "variability_floor", "variability_class"):
+            if getattr(args, attr) is not None:
+                eligibility_kwargs[attr] = float(getattr(args, attr))
+        if args.gaia_table is not None:
+            eligibility_kwargs["gaia_table"] = args.gaia_table
+        if args.gaia_mag_limit is not None:
+            eligibility_kwargs["gaia_mag_limit"] = None if args.gaia_mag_limit <= 0 else float(args.gaia_mag_limit)
+        if args.oscillation_band is not None:
+            eligibility_kwargs["oscillation_band_uhz"] = (
+                float(args.oscillation_band[0]),
+                float(args.oscillation_band[1]),
+            )
         lc = extract_halo_lightcurve(
             tpf_lk,
             rr=rr_tuple,
@@ -501,6 +604,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             cache_dir=resolved_cache_dir,
             strict_hpc=args.strict_hpc,
             compute_uncertainty=args.uncertainty,
+            **eligibility_kwargs,
         )
         out_fits = join(args.save_dir, f"{args.name}_halo_lc_{args.objective}.fits")
         # HaloLightCurve.to_fits runs the shared contract writer and then adds the

@@ -2,12 +2,19 @@
 
 Implements clean aperture selection for halo photometry:
 
-* Excludes ``PIXEL_QUALITY`` bits ``STRAP_COL | SAT_BLEED | SMEAR_UNRESOLVED |
+* Excludes ``PIXEL_QUALITY`` bits ``SAT_BLEED | SMEAR_UNRESOLVED |
   SOURCE_MASK | BKG_USED`` by default so halo and background pixels stay
-  disjoint (falling back with an explicit ``UserWarning`` only if ``BKG_USED``
+  disjoint. ``STRAP_COL`` is *not* fatal: a strap changes a pixel's gain, which a
+  weighted sum of target-proportional pixels tolerates, and excluding it removes
+  the whole strapped half of a narrow stamp (``LEGACY_EXCLUDE_QUALITY`` restores
+  the old set). The default falls back with an explicit ``UserWarning`` only if ``BKG_USED``
   consumes every remaining unsaturated pixel on a narrow strapped stamp, where
   :func:`~halophot.lightcurve.compute_coherent_flux_err` accounts for the exact
   Gauss-Markov overlap cross-covariance).
+* Physical pixel eligibility (:mod:`halophot.eligibility`): a halo-bearing floor
+  (offer a pixel only where the target's fitted halo exceeds a fraction of the
+  sky) and a contaminant cut (drop a pixel when catalogue stars other than the
+  target supply more than ``eps`` of its flux), with a per-criterion report.
 * 2D saturation + bleed + LDE-undershoot dilation calibrated to physical CCD
   full-well rates (7.5e4 e-/s for *TESS*; 1.661e5 e-/s for *Kepler*/*K2*),
   processed in memory-bounded chunks/strips so 20-s *TESS* TPFs never copy
@@ -15,8 +22,8 @@ Implements clean aperture selection for halo photometry:
 * Optional cadence-invariant ``min_snr`` cut (default ``0.0``, disabled; when
   ``> 0``, normalized to 2-min-equivalent exposure time via
   ``sqrt(120 / dt_sec)`` so 20 s, 2 min, and 30 min agree).
-* WCS-projected contaminant-star masking with proper-motion propagation and
-  Gaussian PRF encircled-energy radii, supporting pre-cached Astropy tables or
+* WCS-projected contaminant-star masking with proper-motion propagation,
+  supporting pre-cached Astropy tables or
   live ``astroquery.mast`` queries without touching cache directories unless a
   live query is actually executed.
 """
@@ -45,9 +52,36 @@ from scipy import ndimage
 from scipy.special import erfinv
 
 from ._contract import PixelQuality, read_bkgsub_state, resolve_cache_dir
+from .eligibility import (
+    ALPHA_BOUNDS,
+    DEFAULT_CORE_SIGMA_PIX,
+    REMOVED_CRITERIA,
+    CatalogueRegistration,
+    EligibilityReport,
+    HaloProfile,
+    contaminant_fraction,
+    estimate_sigma_phot,
+    fit_core_width,
+    fit_halo_profile,
+    locate_target,
+    per_star_ratios,
+    predict_contaminant_terms,
+    radius_band_counts,
+    register_catalogue,
+)
+from .variability import (
+    DEFAULT_VARIABILITY_CLASS,
+    DEFAULT_VARIABILITY_FLOOR,
+    assign_variability,
+    classify_gaia,
+    gaia_column,
+    gaia_to_tmag,
+    load_gaia_table,
+)
 
 __all__ = [
     "DEFAULT_EXCLUDE_QUALITY",
+    "LEGACY_EXCLUDE_QUALITY",
     "HaloMaskResult",
     "KEPLER_SAT_RATE_E_PER_S",
     "MaskConfig",
@@ -61,12 +95,22 @@ __all__ = [
 ]
 
 DEFAULT_EXCLUDE_QUALITY: PixelQuality = (
-    PixelQuality.STRAP_COL
-    | PixelQuality.SAT_BLEED
+    PixelQuality.SAT_BLEED
     | PixelQuality.SMEAR_UNRESOLVED
     | PixelQuality.SOURCE_MASK
     | PixelQuality.BKG_USED
 )
+#: The set used before strap columns stopped being fatal (for comparison runs).
+LEGACY_EXCLUDE_QUALITY: PixelQuality = DEFAULT_EXCLUDE_QUALITY | PixelQuality.STRAP_COL
+
+#: Default contaminant fraction ``eps`` when the caller cannot supply a science-based
+#: value (see :func:`halophot.eligibility.contaminant_tolerance`).
+DEFAULT_CONTAMINANT_TOLERANCE: float = 4e-3
+DEFAULT_DILUTION_LIMIT: float = 0.02
+DEFAULT_GAIA_MAG_LIMIT: float = 16.0
+#: Variability limit on the summed, variability-weighted ratio: its square is 20% of the photon-noise power.
+_VARIABILITY_POWER_FRACTION: float = 0.2
+_CONTAMINANT_RULES: tuple[str, ...] = ("per_star", "tolerance", "local_contrast")
 
 TESS_SAT_RATE_E_PER_S: float = 1.5e5 / 2.0  # 7.5e4 e-/s (Vanderspek et al. 2018)
 KEPLER_SAT_RATE_E_PER_S: float = 1.0e6 / 6.02  # 1.661e5 e-/s (Van Cleve & Caldwell 2016)
@@ -77,6 +121,11 @@ _ZODIACAL_SKY_MU_MAG_ARCSEC2: float = 22.0
 _LOCAL_CONTRAST_MAG: float = 5.0  # mask stars brighter than 1e-2 of the local wing flux
 _KEPLER_ZP_MAG: float = 25.3  # Kp of a 1 e-/s source
 _TESS_ZP_MAG: float = 20.44  # T of a 1 e-/s source (Vanderspek et al. 2018)
+_BLEND_RADIUS_PIX: float = 3.0  # catalogue stars this close to the target are the target
+# Pixels whose catalogue flux exceeds this fraction of the target halo are left out of the
+# profile refit (the lighter contamination is subtracted instead).
+_PROFILE_REFIT_PHI = 0.3
+_GLITCH_FLUX_E_PER_S: float = -100.0  # below this a background-subtracted cadence is a negative glitch
 _CROWDING_MAX_MASKED_FRAC: float = 0.70
 _CROWDING_STEP_MAG: float = 0.5
 _CROWDING_FLOOR_MAG: float = 11.0
@@ -94,7 +143,26 @@ _MAG_CANDIDATES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class MaskConfig:
-    """Structured spatial and cadence masking options for :func:`extract_halo_lightcurve`."""
+    """Structured spatial and cadence masking options for :func:`extract_halo_lightcurve`.
+
+    Pixel eligibility is physical. ``halo_fraction`` (``f_h``, default 0.1) offers
+    a pixel only where the target's fitted halo is above ``f_h`` times the sky
+    (``None`` turns the floor off); the sky comes from ``FLUX_BKG`` when present,
+    else ``sky_level`` (e-/s per pixel). ``contaminant_rule="per_star"`` (the default)
+    registers the catalogue to the image (``register_catalogue``), predicts each star's
+    flux in each pixel and keeps a pixel only if the summed contaminant-to-halo ratio is at
+    most ``dilution_limit`` (0.02) and the quadrature sum of each star's ratio times its
+    assumed variability is at most ``sqrt(0.2) * sigma_phot`` (see
+    :func:`halophot.eligibility.per_star_ratios`); the variability of a star comes from
+    Gaia (``gaia_table``, :mod:`halophot.variability`) and is ``variability_class`` for
+    every star without it. ``"tolerance"`` is the single-limit rule: drop a pixel when
+    contaminants exceed ``contaminant_tolerance`` of the predicted target halo.
+    ``"local_contrast"`` is the previous 5-magnitude rule, kept for comparison. ``prf_sigma_pix`` fixes the
+    Gaussian core width of a catalogue star (default: fit, starting at 0.9).
+    ``minflux`` (e-/s) is an optional extra floor, off by default. The previous
+    behaviour is ``halo_fraction=None, contaminant_rule="local_contrast",
+    minflux=-100, exclude_quality=LEGACY_EXCLUDE_QUALITY``.
+    """
 
     aperture_mask: str | np.ndarray = "all"
     rr: tuple[float, float] | None = None
@@ -102,9 +170,22 @@ class MaskConfig:
     thresh: float = -1.0
     auto_sat_level: float | None = None
     bleed_dilation: tuple[int, int] = (3, 3)
-    minflux: float = -100.0
+    minflux: float | None = None
     min_snr: float = 0.0
     exclude_quality: PixelQuality = DEFAULT_EXCLUDE_QUALITY
+    halo_fraction: float | None = 0.1
+    sky_level: float | None = None
+    contaminant_rule: str = "per_star"
+    contaminant_tolerance: float = DEFAULT_CONTAMINANT_TOLERANCE
+    dilution_limit: float = DEFAULT_DILUTION_LIMIT
+    sigma_phot: float | None = None
+    variability_floor: float = DEFAULT_VARIABILITY_FLOOR
+    variability_class: float = DEFAULT_VARIABILITY_CLASS
+    gaia_table: Table | str | os.PathLike[str] | None = None
+    gaia_mag_limit: float | None = DEFAULT_GAIA_MAG_LIMIT
+    oscillation_band_uhz: tuple[float, float] | None = None
+    register_catalogue: bool = True
+    prf_sigma_pix: float | None = None
     remove_contaminants: bool = False
     catalog_table: Table | str | os.PathLike[str] | None = None
     catalog: str = "TIC"
@@ -137,6 +218,9 @@ class HaloMaskResult:
     snr_excluded_mask: np.ndarray
     source_excluded_mask: np.ndarray
     _sky_excluded_mask: np.ndarray | None = None
+    #: Per-criterion pixel counts, halo profile, catalogue registration and the
+    #: contaminant fractions behind the cuts (see :class:`~halophot.eligibility.EligibilityReport`).
+    eligibility: EligibilityReport | None = None
     #: Dropped: pointing more than 5 px from the median, or a non-finite ``POS_CORR``.
     pointing_cadence_mask: np.ndarray | None = None
     #: Dropped: scattered-light (Earthshine) glare.
@@ -544,39 +628,37 @@ def _estimate_target_mag(
     return None
 
 
-def mask_background_stars(
+def _stamp_geometry(wcs: WCS) -> tuple[float, float, float]:
+    """Return ``(pixel_scale_arcsec, sigma_prf_pix, sky_mag_limit)`` for a stamp's WCS."""
+    pix_scale_arcsec = _wcs_pixel_scale_arcsec(wcs)
+    sigma_prf_pix = math.hypot(_OPTICAL_CORE_SIGMA_ARCSEC / pix_scale_arcsec, _DETECTOR_PRF_SIGMA_PIX)
+    sky_mag_limit = _ZODIACAL_SKY_MU_MAG_ARCSEC2 - 2.5 * math.log10(
+        max(pix_scale_arcsec**2, 1e-6) / 0.50
+    )
+    return pix_scale_arcsec, sigma_prf_pix, sky_mag_limit
+
+
+def _catalogue_stars(
     wcs: WCS,
     shape: tuple[int, int],
     *,
-    catalog_table: Table | str | os.PathLike[str] | None = None,
-    offline: bool = False,
-    cache_dir: str | os.PathLike[str] | None = None,
-    strict_hpc: bool = False,
-    target_coord: SkyCoord | tuple[float, float] | None = None,
-    target_mag: float | None = None,
-    target_exclusion_arcsec: float | None = None,
-    mag_limit: float | None = None,
-    radius_pix: float | None = None,
-    obs_time: Time | str | float | None = None,
-    catalog: str = "TIC",
-    local_flux_2d: np.ndarray | None = None,
-    mission: str | None = None,
-) -> np.ndarray:
-    """Construct a ``(ny, nx)`` boolean mask of background stars projected via ``wcs``.
+    catalog_table: Table | str | os.PathLike[str] | None,
+    offline: bool,
+    cache_dir: str | os.PathLike[str] | None,
+    strict_hpc: bool,
+    target_coord: SkyCoord | tuple[float, float] | None,
+    target_mag: float | None,
+    target_exclusion_arcsec: float | None,
+    mag_limit: float | None,
+    radius_pix: float | None,
+    obs_time: Time | str | float | None,
+    catalog: str,
+) -> _ProjectedStars | None:
+    """Load the catalogue and project it onto the stamp, with the target removed.
 
-    With an explicit ``mag_limit`` every catalogue star brighter than it is
-    masked. Otherwise the faint limit is local: stars are pre-filtered at the
-    zodiacal sky surface brightness per pixel (about 14.6 mag for *TESS*, 18.2
-    mag for *Kepler*/*K2*), and when ``local_flux_2d`` (the median total
-    e-/s image, shape ``(ny, nx)``) is given, each star is masked only if it
-    is within 5 mag of the smoothed flux at its own position. This local term
-    binds above about 2.1e4 e-/s (*TESS*) or 6.6e4 e-/s (*Kepler*/*K2*), i.e.
-    inside the unsaturated inner wing, so a bright target's wing hides faint
-    stars near the core, while faint eclipsing binaries hundreds of rows down
-    a bleed stamp are still masked at the sky limit.
-    A crowding guard keeps at least 30% of unsaturated pixels unmasked.
-    ``mission`` selects the *Kepler*/*TESS* zero point and saturation rate
-    (inferred from the plate scale when ``None``).
+    Proper motions are applied to the observation epoch. Stars fainter than
+    ``mag_limit`` (or, without one, the zodiacal sky limit) are dropped.
+    Returns ``None`` when no star remains.
     """
     ny, nx = int(shape[0]), int(shape[1])
     if ny < 1 or nx < 1:
@@ -584,16 +666,8 @@ def mask_background_stars(
     if wcs is None or not wcs.has_celestial:
         raise ValueError("A valid celestial astropy.wcs.WCS is required to project star masks.")
 
-    pix_scale_arcsec = _wcs_pixel_scale_arcsec(wcs)
-    sigma_prf_pix = math.hypot(_OPTICAL_CORE_SIGMA_ARCSEC / pix_scale_arcsec, _DETECTOR_PRF_SIGMA_PIX)
+    pix_scale_arcsec, sigma_prf_pix, sky_mag_limit = _stamp_geometry(wcs)
     resolved_obs_time = _coerce_obs_time(obs_time, wcs)
-    sky_mag_limit = _ZODIACAL_SKY_MU_MAG_ARCSEC2 - 2.5 * math.log10(
-        max(pix_scale_arcsec**2, 1e-6) / 0.50
-    )
-    if local_flux_2d is not None and np.shape(local_flux_2d) != (ny, nx):
-        raise ValueError(
-            f"local_flux_2d shape {np.shape(local_flux_2d)} does not match stamp shape {(ny, nx)}."
-        )
 
     if catalog_table is None:
         if offline:
@@ -619,9 +693,8 @@ def mask_background_stars(
     else:
         tbl = _load_catalog_table(catalog_table)
 
-    out_mask = np.zeros((ny, nx), dtype=bool)
     if len(tbl) == 0:
-        return out_mask
+        return None
 
     lower_tbl_cols = {c.lower() for c in tbl.colnames}
     tbl_is_gaia = ("gaia" in catalog.lower()) or (
@@ -656,7 +729,7 @@ def mask_background_stars(
     if has_mag_col and mag_vals is not None:
         valid &= np.isfinite(mag_vals)
     if not np.any(valid):
-        return out_mask
+        return None
 
     tbl_valid = tbl[valid]
     ra_vals = ra_vals[valid]
@@ -741,7 +814,7 @@ def mask_background_stars(
                         coords_obs = coords_obs[keep]
 
     if len(coords_obs) == 0:
-        return out_mask
+        return None
     if radius_pix is not None and radius_pix <= 0.0:
         raise ValueError(f"radius_pix must be > 0, got {radius_pix!r}.")
 
@@ -750,17 +823,76 @@ def mask_background_stars(
     if mag_vals is not None:
         bright_enough = mag_vals <= pre_limit
         if not np.any(bright_enough):
-            return out_mask
+            return None
         coords_obs = coords_obs[bright_enough]
         mag_vals = mag_vals[bright_enough]
 
-    stars = _project_stars(
+    return _project_stars(
         wcs,
         coords_obs,
         mag_vals,
         primary_sky_obs=primary_sky_obs if target_exclusion_arcsec is None else None,
         blend_sep_arcsec=max(1.5 * pix_scale_arcsec, 2.0 * sigma_prf_pix * pix_scale_arcsec),
     )
+
+
+def mask_background_stars(
+    wcs: WCS,
+    shape: tuple[int, int],
+    *,
+    catalog_table: Table | str | os.PathLike[str] | None = None,
+    offline: bool = False,
+    cache_dir: str | os.PathLike[str] | None = None,
+    strict_hpc: bool = False,
+    target_coord: SkyCoord | tuple[float, float] | None = None,
+    target_mag: float | None = None,
+    target_exclusion_arcsec: float | None = None,
+    mag_limit: float | None = None,
+    radius_pix: float | None = None,
+    obs_time: Time | str | float | None = None,
+    catalog: str = "TIC",
+    local_flux_2d: np.ndarray | None = None,
+    mission: str | None = None,
+) -> np.ndarray:
+    """Construct a ``(ny, nx)`` boolean mask of background stars projected via ``wcs``.
+
+    With an explicit ``mag_limit`` every catalogue star brighter than it is
+    masked. Otherwise the faint limit is local: stars are pre-filtered at the
+    zodiacal sky surface brightness per pixel (about 14.6 mag for *TESS*, 18.2
+    mag for *Kepler*/*K2*), and when ``local_flux_2d`` (the median total
+    e-/s image, shape ``(ny, nx)``) is given, each star is masked only if it
+    is within 5 mag of the smoothed flux at its own position. This local term
+    binds above about 2.1e4 e-/s (*TESS*) or 6.6e4 e-/s (*Kepler*/*K2*), i.e.
+    inside the unsaturated inner wing, so a bright target's wing hides faint
+    stars near the core, while faint eclipsing binaries hundreds of rows down
+    a bleed stamp are still masked at the sky limit.
+    A crowding guard keeps at least 30% of unsaturated pixels unmasked.
+    ``mission`` selects the *Kepler*/*TESS* zero point and saturation rate
+    (inferred from the plate scale when ``None``).
+    """
+    ny, nx = int(shape[0]), int(shape[1])
+    if local_flux_2d is not None and np.shape(local_flux_2d) != (ny, nx):
+        raise ValueError(
+            f"local_flux_2d shape {np.shape(local_flux_2d)} does not match stamp shape {(ny, nx)}."
+        )
+    stars = _catalogue_stars(
+        wcs,
+        shape,
+        catalog_table=catalog_table,
+        offline=offline,
+        cache_dir=cache_dir,
+        strict_hpc=strict_hpc,
+        target_coord=target_coord,
+        target_mag=target_mag,
+        target_exclusion_arcsec=target_exclusion_arcsec,
+        mag_limit=mag_limit,
+        radius_pix=radius_pix,
+        obs_time=obs_time,
+        catalog=catalog,
+    )
+    if stars is None:
+        return np.zeros((ny, nx), dtype=bool)
+    pix_scale_arcsec, sigma_prf_pix, sky_mag_limit = _stamp_geometry(wcs)
 
     def _render(faint_lim: float | np.ndarray) -> np.ndarray:
         return _star_disc_mask(
@@ -796,6 +928,11 @@ class _ProjectedStars:
     mag: np.ndarray | None
     near_primary: np.ndarray | None = None
     dist_to_target: np.ndarray | None = None
+    ra: np.ndarray | None = None  # degrees, epoch of observation
+    dec: np.ndarray | None = None
+    variability: np.ndarray | None = None  # assumed fractional variability a_j per star
+    variability_label: np.ndarray | None = None
+    epoch_jyear: float | None = None
 
 
 def _project_stars(
@@ -810,12 +947,104 @@ def _project_stars(
     col_pix, row_pix = wcs.celestial.world_to_pixel(coords_obs)
     col_pix = np.atleast_1d(np.asarray(col_pix, dtype=np.float64))
     row_pix = np.atleast_1d(np.asarray(row_pix, dtype=np.float64))
+    ra = np.atleast_1d(np.asarray(coords_obs.icrs.ra.deg, dtype=np.float64))
+    dec = np.atleast_1d(np.asarray(coords_obs.icrs.dec.deg, dtype=np.float64))
     if primary_sky_obs is None:
-        return _ProjectedStars(col_pix, row_pix, mag_vals)
+        return _ProjectedStars(col_pix, row_pix, mag_vals, ra=ra, dec=dec)
     near_primary = np.atleast_1d(coords_obs.separation(primary_sky_obs).arcsec < blend_sep_arcsec)
     tgt_col, tgt_row = wcs.celestial.world_to_pixel(primary_sky_obs)
     dist = np.hypot(col_pix - float(tgt_col), row_pix - float(tgt_row))
-    return _ProjectedStars(col_pix, row_pix, mag_vals, near_primary, dist)
+    return _ProjectedStars(col_pix, row_pix, mag_vals, near_primary, dist, ra=ra, dec=dec)
+
+
+def _with_gaia(
+    stars: _ProjectedStars,
+    wcs: WCS,
+    *,
+    gaia_table: Table | str | os.PathLike[str] | None,
+    gaia_mag_limit: float | None,
+    obs_time: Time | str | float | None,
+    target_coord: SkyCoord | tuple[float, float] | None,
+    oscillation_band_uhz: tuple[float, float] | None,
+    floor: float,
+    value: float,
+) -> _ProjectedStars:
+    """Give every star an assumed variability, and add the Gaia stars the catalogue lacks.
+
+    Catalogue stars are matched to Gaia DR3 (within 2 arcsec, Gaia positions moved by
+    proper motion to the epoch of observation) and take the variability of their Gaia
+    class (:func:`halophot.variability.classify_gaia`); unmatched stars, and all stars
+    when there is no ``gaia_table``, take ``value``. With ``gaia_mag_limit`` set, Gaia
+    sources brighter than it (``G``) that match no catalogue star are appended, with a
+    TESS magnitude from ``G`` and ``BP-RP``, inside the area the catalogue covers.
+    """
+    gaia = None if gaia_table is None else load_gaia_table(gaia_table)
+    if stars.ra is None or stars.dec is None:
+        raise ValueError("Per-star contaminant rule needs catalogue sky positions.")
+    obs = _coerce_obs_time(obs_time, wcs)
+    epoch = float(obs.jyear) if obs is not None else None
+    classes = None if gaia is None else classify_gaia(
+        gaia, band_uhz=oscillation_band_uhz, floor=floor, value=value
+    )
+    var = assign_variability(
+        stars.ra, stars.dec, gaia, epoch_jyear=epoch, band_uhz=oscillation_band_uhz,
+        floor=floor, value=value, gaia_classes=classes,
+    )
+    col, row, mag = stars.col, stars.row, stars.mag
+    ra, dec = stars.ra, stars.dec
+    near_primary, dist_to_target = stars.near_primary, stars.dist_to_target
+    a_j, label = var.value, var.label
+    if gaia is not None and gaia_mag_limit is not None and mag is not None:
+        def gcol(name: str, default: float = np.nan) -> np.ndarray:
+            data = gaia_column(gaia, name)  # masked entries (NaN in the source file) come back as NaN
+            return np.full(len(gaia), default) if data is None else np.asarray(data, dtype=float)
+
+        g_ra, g_dec = gcol("ra"), gcol("dec")
+        dt = 0.0 if epoch is None else epoch - 2016.0
+        pm_ra = np.nan_to_num(gcol("pmra", 0.0))
+        pm_dec = np.nan_to_num(gcol("pmdec", 0.0))
+        g_ra = g_ra + pm_ra / np.cos(np.deg2rad(g_dec)) * dt / 3.6e6
+        g_dec = g_dec + pm_dec * dt / 3.6e6
+        g_mag = gcol("phot_g_mean_mag")
+        bp_rp = gcol("bp_rp")
+        cand = np.isfinite(g_ra) & np.isfinite(g_dec) & np.isfinite(g_mag) & (g_mag < float(gaia_mag_limit))
+        if np.any(cand) and ra.size:
+            gc = SkyCoord(ra=g_ra[cand] * u.deg, dec=g_dec[cand] * u.deg)
+            _, sep, _ = gc.match_to_catalog_sky(SkyCoord(ra=ra * u.deg, dec=dec * u.deg))
+            new = np.flatnonzero(cand)[sep.arcsec > 2.0]
+            if target_coord is not None and new.size:
+                if isinstance(target_coord, SkyCoord):
+                    tgt = target_coord.icrs
+                else:
+                    tgt = SkyCoord(ra=float(target_coord[0]) * u.deg, dec=float(target_coord[1]) * u.deg)
+                pix_scale_arcsec, _, _ = _stamp_geometry(wcs)
+                far = SkyCoord(ra=g_ra[new] * u.deg, dec=g_dec[new] * u.deg).separation(tgt).arcsec
+                new = new[far > max(1.5 * pix_scale_arcsec, 6.0)]
+            if new.size:
+                n_col, n_row = wcs.celestial.world_to_pixel(SkyCoord(ra=g_ra[new] * u.deg, dec=g_dec[new] * u.deg))
+                n_col, n_row = np.atleast_1d(n_col).astype(float), np.atleast_1d(n_row).astype(float)
+                finite = np.isfinite(col) & np.isfinite(row)
+                inside = (
+                    (n_col >= np.min(col[finite])) & (n_col <= np.max(col[finite]))
+                    & (n_row >= np.min(row[finite])) & (n_row <= np.max(row[finite]))
+                )
+                new, n_col, n_row = new[inside], n_col[inside], n_row[inside]
+                assert classes is not None  # these sources are in Gaia: classified directly
+                n_a, n_label = classes.variability[new], classes.label[new]
+                if near_primary is not None and dist_to_target is not None:  # new stars are not blends
+                    near_primary = np.concatenate([near_primary, np.zeros(new.size, dtype=bool)])
+                    dist_to_target = np.concatenate([dist_to_target, np.full(new.size, np.inf)])
+                col = np.concatenate([col, n_col])
+                row = np.concatenate([row, n_row])
+                mag = np.concatenate([mag, gaia_to_tmag(g_mag[new], bp_rp[new])])
+                ra = np.concatenate([ra, g_ra[new]])
+                dec = np.concatenate([dec, g_dec[new]])
+                a_j = np.concatenate([a_j, n_a])
+                label = np.concatenate([label, n_label])
+    return _ProjectedStars(
+        col, row, mag, ra=ra, dec=dec, variability=a_j, variability_label=label, epoch_jyear=epoch,
+        near_primary=near_primary, dist_to_target=dist_to_target,
+    )
 
 
 def _star_disc_mask(
@@ -1839,6 +2068,365 @@ def _stamp_dominating_cosmic_rays(
     return drop
 
 
+@dataclass(frozen=True)
+class _PhysicalCuts:
+    """Result of the halo-bearing floor and the flux-fraction contaminant cut."""
+
+    beyond_halo: np.ndarray
+    contaminated: np.ndarray | None
+    profile: HaloProfile | None
+    registration: CatalogueRegistration | None
+    phi: np.ndarray | None
+    median_image: np.ndarray
+    centre: tuple[float, float]
+    n_stars: int
+    core_sigma_pix: float | None
+    flux_scale: float
+    rule: str = "tolerance"
+    psi: np.ndarray | None = None
+    target_halo: np.ndarray | None = None
+    cut_dilution: np.ndarray | None = None
+    cut_variability: np.ndarray | None = None
+    dilution_limit: float | None = None
+    variability_limit: float | None = None
+    sigma_phot: float | None = None
+    sigma_phot_source: str = ""
+    star_classes: dict[str, int] | None = None
+    n_fallback_stars: int = 0
+
+
+def _background_subtracted_median(
+    flux_arr: np.ndarray,
+    good_idx: np.ndarray,
+    *,
+    bkg_arr: np.ndarray | None,
+    bkgsub: bool,
+    flux_scale: float,
+    bkg_scale: float,
+) -> np.ndarray:
+    """Median background-subtracted e-/s image (subtracting ``flux_bkg`` if the cube is not already)."""
+    image = _median_rate_image(flux_arr, cad_idx=good_idx, flux_scale=flux_scale)
+    if not bkgsub and bkg_arr is not None:
+        image = image - _median_rate_image(bkg_arr, cad_idx=good_idx, flux_scale=bkg_scale)
+    return image
+
+
+_SKY_MAX_CADENCES = 2048  # cadences sampled for the sky estimate
+_SKY_QUIET_SIGMA = 3.0  # cadences within this many robust sigma of the median sky are "quiet"
+
+
+def _sky_level(
+    bkg_arr: np.ndarray | None, good_idx: np.ndarray, bkg_scale: float, configured: float | None
+) -> tuple[float, int, str]:
+    """Sky level (e-/s per pixel) as ``(value, n_quiet_cadences, source)``.
+
+    From ``FLUX_BKG`` when present: the spatial median of each sampled cadence, then
+    the median over the *quiet* cadences, those within 3 robust sigma of the median
+    (scattered-light episodes, which raise the sky by tens of per cent, are left out).
+    Otherwise the configured ``sky_level`` (``n_quiet_cadences`` is 0).
+    """
+    if bkg_arr is not None and good_idx.size:
+        idx = good_idx[:: max(1, good_idx.size // _SKY_MAX_CADENCES)]
+        series = np.full(idx.size, np.nan)
+        for start in range(0, idx.size, 256):
+            chunk = np.asarray(bkg_arr[idx[start : start + 256]], dtype=np.float64) * float(bkg_scale)
+            finite = np.isfinite(chunk).reshape(chunk.shape[0], -1)
+            flat = np.where(finite, chunk.reshape(chunk.shape[0], -1), np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                series[start : start + chunk.shape[0]] = np.nanmedian(flat, axis=1)
+        series = series[np.isfinite(series)]
+        if series.size:
+            centre = float(np.median(series))
+            spread = 1.4826 * float(np.median(np.abs(series - centre)))
+            quiet = series[np.abs(series - centre) <= _SKY_QUIET_SIGMA * max(spread, 1e-6 * abs(centre))]
+            if quiet.size and float(np.median(quiet)) > 0.0:
+                return float(np.median(quiet)), int(quiet.size), "FLUX_BKG quiet-cadence median"
+    if configured is not None and float(configured) > 0.0:
+        return float(configured), 0, "sky_level argument"
+    raise ValueError(
+        "The halo-bearing floor needs the sky level: supply the FLUX_BKG column (positive "
+        "median) or set sky_level (e-/s per pixel). Set halo_fraction=None to switch the "
+        "floor off."
+    )
+
+
+def _physical_cuts(
+    median_image: np.ndarray,
+    sat_raw: np.ndarray,
+    sat_mask: np.ndarray,
+    usable: np.ndarray,
+    *,
+    sky: float,
+    halo_fraction: float | None,
+    stars: _ProjectedStars | None,
+    zero_point: float,
+    sat_rate: float,
+    target_mag: float | None,
+    wcs_position: tuple[float, float] | None,
+    tolerance: float,
+    register: bool,
+    prf_sigma_pix: float | None,
+    rule: str = "tolerance",
+    dilution_limit: float = DEFAULT_DILUTION_LIMIT,
+    sigma_phot: float | None = None,
+    exposure_s: float = 120.0,
+    variability_fallback: float = DEFAULT_VARIABILITY_CLASS,
+) -> _PhysicalCuts:
+    """Halo-bearing floor and contaminant cut, measured on the median image.
+
+    1. Find the target (the saturated blob, else the WCS position) and fit
+       ``h(r) = A r^-alpha + c0`` to the usable pixels. With ``halo_fraction``
+       set, pixels beyond ``A r^-alpha = f_h * sky`` carry no target light.
+    2. If catalogue ``stars`` are given: register them to the image, fit the
+       Gaussian core width, predict each pixel's catalogue flux (core plus the
+       target's own wing scaled by the flux ratio) and drop pixels whose
+       predicted fraction of the observed flux exceeds ``tolerance``.
+    3. Refit the profile without the contaminated pixels and repeat once more,
+       so the wing used for the prediction is not itself raised by field stars.
+
+    ``rule="tolerance"`` drops a pixel when the summed contaminant-to-halo ratio exceeds
+    ``tolerance``. ``rule="per_star"`` keeps a pixel only if both
+    ``phi_i = sum_j phi_ij <= dilution_limit`` and
+    ``psi_i = sqrt(sum_j (phi_ij a_j)^2) <= sqrt(0.2) sigma_phot``, with
+    ``phi_ij`` star ``j``'s predicted flux over the predicted target halo in pixel ``i``
+    and ``a_j`` its assumed fractional variability (``stars.variability``). A per-pixel
+    test is enough because the light curve's contamination from star ``j`` is
+    ``sum_i w_i phi_ij H_i / sum_i w_i H_i``, a convex combination of the ``phi_ij`` over
+    the eligible pixels (weights ``w_i H_i`` normalised): the dilution of that mixture is bounded by
+    the largest ``phi_i``, and by Jensen's inequality (the square root of a sum of squares
+    is convex) so is its added variability, whatever non-negative weights the optimiser
+    picks.
+    """
+    shape = median_image.shape
+    centre = locate_target(median_image, sat_raw, wcs_position)
+    fit_fraction = 0.1 if halo_fraction is None else float(halo_fraction)
+    use = usable & ~sat_mask & np.isfinite(median_image)
+
+    def fit(mask: np.ndarray, image: np.ndarray = median_image) -> HaloProfile | None:
+        try:
+            return fit_halo_profile(image, centre, mask, sky=sky, fraction=fit_fraction)
+        except ValueError as exc:
+            warnings.warn(
+                f"Halo profile fit failed ({exc}); the halo-bearing floor and the target wing "
+                "in the contaminant prediction are not available.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return None
+
+    profile = fit(use)
+    if profile is not None and not (
+        ALPHA_BOUNDS[0] + 0.05 < profile.alpha < ALPHA_BOUNDS[1] - 0.05
+    ):
+        warnings.warn(
+            f"The fitted halo exponent alpha = {profile.alpha:.2f} is at the edge of its allowed "
+            f"range {ALPHA_BOUNDS}; the median image probably has a large-scale background "
+            f"residual, so r_halo = {profile.r_halo:.1f} px is uncertain.",
+            UserWarning,
+            stacklevel=3,
+        )
+    registration = None
+    phi = None
+    psi = None
+    target_halo = None
+    cut_dilution = None
+    cut_variability = None
+    variability_limit = None
+    sigma_used = None
+    sigma_source = ""
+    classes: dict[str, int] | None = None
+    contaminated = None
+    core_sigma = None
+    flux_scale = 1.0
+    n_stars = 0
+    have_flux = (
+        stars is not None
+        and stars.mag is not None
+        and target_mag is not None
+        and np.isfinite(target_mag)
+    )
+    if stars is not None and not have_flux:
+        warnings.warn(
+            "The flux-fraction contaminant cut needs catalogue magnitudes and a target "
+            "magnitude; no contaminant cut was applied.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if have_flux:
+        assert stars is not None and stars.mag is not None and target_mag is not None
+        ok = np.isfinite(stars.col) & np.isfinite(stars.row) & np.isfinite(stars.mag)
+        col, row = stars.col[ok], stars.row[ok]
+        a_star = (
+            np.full(col.size, float(variability_fallback))
+            if stars.variability is None
+            else np.asarray(stars.variability, dtype=float)[ok]
+        )
+        label = (
+            np.full(col.size, "no_gaia_match", dtype=object)
+            if stars.variability_label is None
+            else np.asarray(stars.variability_label, dtype=object)[ok]
+        )
+        rate = 10.0 ** (-0.4 * (stars.mag[ok] - zero_point))
+        target_rate = 10.0 ** (-0.4 * (float(target_mag) - zero_point))
+        sigma0 = DEFAULT_CORE_SIGMA_PIX if prf_sigma_pix is None else float(prf_sigma_pix)
+        blocked = sat_mask | ~np.isfinite(median_image)
+        used = np.empty((0, 4))
+        registration = CatalogueRegistration()
+        if register:
+            registration, used = register_catalogue(
+                col, row, rate, median_image, blocked, sigma_pix=sigma0, sat_rate=sat_rate
+            )
+            if registration.from_wcs:
+                warnings.warn(
+                    "Fewer than three catalogue stars were usable to register the catalogue to "
+                    "the image; keeping the WCS positions (they can be off by a pixel or more "
+                    "on a long stamp).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        if prf_sigma_pix is None:
+            core_sigma, flux_scale = fit_core_width(median_image, used, sigma0=sigma0)
+        else:
+            core_sigma = sigma0
+        col, row = registration.apply(col, row, shape)
+        # A catalogue star on top of the target is the target (or an unresolvable blend).
+        keep = np.hypot(row - centre[0], col - centre[1]) > _BLEND_RADIUS_PIX
+        col, row, rate, a_star, label = col[keep], row[keep], rate[keep], a_star[keep], label[keep]
+        n_stars = int(col.size)
+        wing = profile or HaloProfile(0.0, 2.0, 0.0, centre[0], centre[1], sky, fit_fraction, 0)
+        per_star = rule == "per_star"
+        if per_star:
+            if sigma_phot is not None:
+                sigma_used, sigma_source = float(sigma_phot), "argument"
+            else:
+                in_halo = use if halo_fraction is None or profile is None else use & (profile.radius(shape) <= profile.r_halo)
+                try:
+                    sigma_used = estimate_sigma_phot(median_image, in_halo, exposure_s)
+                    sigma_source = "estimated: 1/sqrt(t * summed flux of the usable halo pixels)"
+                except ValueError:  # no positive flux: nothing can be eligible whatever the limit
+                    sigma_used, sigma_source = math.inf, "none: no positive flux among the usable pixels"
+            variability_limit = math.sqrt(_VARIABILITY_POWER_FRACTION) * sigma_used
+        for step in range(3):
+            flux_sum, var_sq = predict_contaminant_terms(
+                col,
+                row,
+                rate,
+                shape=shape,
+                profile=wing,
+                target_rate=target_rate,
+                sigma_pix=core_sigma,
+                flux_scale=flux_scale,
+                variability=a_star if per_star else None,
+            )
+            predicted = flux_sum
+            halo = median_image if profile is None else wing.wing(profile.radius(shape))
+            target_halo = halo
+            if per_star:
+                phi, psi = per_star_ratios(flux_sum, var_sq, halo, median_image)
+                cut_dilution = phi > dilution_limit
+                cut_variability = psi > variability_limit
+                contaminated = cut_dilution | cut_variability
+            else:
+                phi = contaminant_fraction(predicted, median_image, None if profile is None else halo)
+                contaminated = phi > tolerance  # NaN (no data) compares False; inf (no target light) True
+            if step == 2 or profile is None:
+                break
+            # Refit on the image with the predicted star light removed, over every pixel that
+            # is not dominated by a star: dropping all pixels above the limit would leave
+            # too few per radius bin and let c0 and alpha trade off.
+            refit = fit(use & ~(phi > _PROFILE_REFIT_PHI), median_image - predicted)
+            if refit is None:
+                break
+            profile, wing = refit, refit
+        if per_star:
+            classes = {name: int(np.sum(label == name)) for name in dict.fromkeys(label.tolist())}
+
+    beyond_halo = np.zeros(shape, dtype=bool)
+    if halo_fraction is not None and profile is not None:
+        beyond_halo = profile.radius(shape) > profile.r_halo
+    return _PhysicalCuts(
+        beyond_halo=beyond_halo,
+        contaminated=contaminated,
+        profile=profile,
+        registration=registration,
+        phi=phi,
+        median_image=median_image,
+        centre=centre,
+        n_stars=n_stars,
+        core_sigma_pix=core_sigma,
+        flux_scale=flux_scale,
+        rule=rule,
+        psi=psi,
+        target_halo=target_halo,
+        cut_dilution=cut_dilution,
+        cut_variability=cut_variability,
+        dilution_limit=float(dilution_limit) if rule == "per_star" and contaminated is not None else None,
+        variability_limit=variability_limit,
+        sigma_phot=sigma_used,
+        sigma_phot_source=sigma_source,
+        star_classes=classes,
+        n_fallback_stars=0 if classes is None else int(classes.get("no_gaia_match", 0)),
+    )
+
+
+def _per_star_report(
+    physical: _PhysicalCuts | None,
+    removed_counts: dict[str, int],
+    source_excl: np.ndarray,
+    base_mask: np.ndarray,
+    fin_counts: np.ndarray,
+    sat_mask: np.ndarray,
+    qual_excl: np.ndarray,
+    halo_excl: np.ndarray,
+    band_edges: tuple[float, ...],
+    shape: tuple[int, int],
+    floor_: tuple[float, float] | None,
+) -> dict[str, object]:
+    """Contaminant-rule fields of the :class:`EligibilityReport`."""
+    if physical is None or physical.contaminated is None:
+        return {}
+    out: dict[str, object] = {
+        "contaminant_rule": physical.rule,
+        "target_halo": physical.target_halo,
+    }
+    if physical.rule != "per_star":
+        return out
+    # The pixels the ``contaminated`` criterion removed: those that reached it and failed it.
+    reached = base_mask & (fin_counts > 0) & ~sat_mask & ~qual_excl & ~halo_excl
+    cut_d = physical.cut_dilution if physical.cut_dilution is not None else np.zeros(shape, bool)
+    cut_v = physical.cut_variability if physical.cut_variability is not None else np.zeros(shape, bool)
+    removed_pix = reached & source_excl
+    band_counts: tuple[int, ...] = ()
+    if band_edges:
+        radius = np.hypot(
+            np.arange(shape[0])[:, None] - physical.centre[0], np.arange(shape[1])[None, :] - physical.centre[1]
+        )
+        bounds = [0.0, *band_edges, np.inf]
+        band_counts = tuple(
+            int(np.sum(removed_pix & (radius >= lo) & (radius < hi)))
+            for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)
+        )
+    out.update(
+        dilution_limit=physical.dilution_limit,
+        variability_limit=physical.variability_limit,
+        sigma_phot=physical.sigma_phot,
+        sigma_phot_source=physical.sigma_phot_source,
+        removed_by={
+            "dilution": int(np.sum(removed_pix & cut_d & ~cut_v)),
+            "variability": int(np.sum(removed_pix & cut_v & ~cut_d)),
+            "both": int(np.sum(removed_pix & cut_d & cut_v)),
+        },
+        contaminated_band_counts=band_counts,
+        star_classes=dict(physical.star_classes or {}),
+        n_fallback_stars=physical.n_fallback_stars,
+        min_dilution=None if floor_ is None else floor_[0],
+        min_variability=None if floor_ is None else floor_[1],
+        contaminant_psi=physical.psi,
+    )
+    return out
+
+
 def build_halo_masks(
     flux: np.ndarray,
     *,
@@ -1867,10 +2455,23 @@ def build_halo_masks(
     auto_sat_level: float | None = None,
     mission: str | None = None,
     bleed_dilation: tuple[int, int] = (3, 3),
-    minflux: float = -100.0,
+    minflux: float | None = None,
     min_snr: float = 0.0,
     dt_days: float | None = None,
     exclude_quality: PixelQuality = DEFAULT_EXCLUDE_QUALITY,
+    halo_fraction: float | None = 0.1,
+    sky_level: float | None = None,
+    contaminant_rule: str = "per_star",
+    contaminant_tolerance: float = DEFAULT_CONTAMINANT_TOLERANCE,
+    dilution_limit: float = DEFAULT_DILUTION_LIMIT,
+    sigma_phot: float | None = None,
+    variability_floor: float = DEFAULT_VARIABILITY_FLOOR,
+    variability_class: float = DEFAULT_VARIABILITY_CLASS,
+    gaia_table: Table | str | os.PathLike[str] | None = None,
+    gaia_mag_limit: float | None = DEFAULT_GAIA_MAG_LIMIT,
+    oscillation_band_uhz: tuple[float, float] | None = None,
+    register_catalogue: bool = True,
+    prf_sigma_pix: float | None = None,
     exclude_zero_mean_sky: bool = True,
     flux_scale: float = 1.0,
     flux_err_scale: float = 1.0,
@@ -1890,6 +2491,18 @@ def build_halo_masks(
     impulse above 1% of the median stamp sum) drop their cadences, capped at
     the strongest 3% of scanned cadences; smaller hits are left for the
     per-pixel repair in :func:`~halophot.lightcurve.extract_halo_lightcurve`.
+
+    Pixel eligibility is physical (see :class:`MaskConfig` and
+    :mod:`halophot.eligibility`): with ``halo_fraction`` set a pixel must lie
+    inside the radius where the target's fitted halo exceeds that fraction of
+    the sky, and with a catalogue (``remove_contaminants`` or ``catalog_table``)
+    a pixel must pass the contaminant rule (``contaminant_rule``, default the per-star
+    dilution and variability limits of :class:`MaskConfig`; ``sigma_phot`` is the photon-limited
+    fractional noise per cadence of the light curve, estimated from the image when not
+    given; ``gaia_table`` supplies star classes and, down to ``gaia_mag_limit``, stars the
+    catalogue lacks). ``minflux=None`` switches the fixed
+    flux floor off. The result's ``eligibility`` field reports what each
+    criterion removed.
     """
     if config is not None:
         mask_cosmic_rays = config.mask_cosmic_rays
@@ -1899,6 +2512,19 @@ def build_halo_masks(
         minflux = config.minflux
         min_snr = config.min_snr
         exclude_quality = config.exclude_quality
+        halo_fraction = config.halo_fraction
+        sky_level = config.sky_level
+        contaminant_rule = config.contaminant_rule
+        contaminant_tolerance = config.contaminant_tolerance
+        dilution_limit = config.dilution_limit
+        sigma_phot = config.sigma_phot
+        variability_floor = config.variability_floor
+        variability_class = config.variability_class
+        gaia_table = config.gaia_table
+        gaia_mag_limit = config.gaia_mag_limit
+        oscillation_band_uhz = config.oscillation_band_uhz
+        register_catalogue = config.register_catalogue
+        prf_sigma_pix = config.prf_sigma_pix
         exclude_zero_mean_sky = config.exclude_zero_mean_sky
         remove_contaminants = config.remove_contaminants
         catalog_table = config.catalog_table
@@ -1911,12 +2537,25 @@ def build_halo_masks(
         mag_limit = config.mag_limit
         star_radius_pix = config.star_radius_pix
 
+    if contaminant_rule == "flux_fraction":  # the name this rule had before "per_star" existed
+        contaminant_rule = "tolerance"
+    if contaminant_rule not in _CONTAMINANT_RULES:
+        raise ValueError(
+            f"contaminant_rule must be one of {_CONTAMINANT_RULES}, got {contaminant_rule!r}."
+        )
+    if not 0.0 < float(dilution_limit):
+        raise ValueError(f"dilution_limit must be positive, got {dilution_limit!r}.")
+
     flux_arr = np.asarray(flux)
     if flux_arr.ndim != 3:
         raise ValueError(f"flux must be 3D (N_cad, ny, nx), got shape {flux_arr.shape}.")
     n_cad, ny, nx = flux_arr.shape
     if n_cad < 2:
         raise ValueError(f"At least 2 cadences are required, got N_cad={n_cad}.")
+    # ``minflux`` is also the level below which a cadence counts as a negative glitch. Switching the
+    # fixed floor off must not switch glitch rejection off, so the glitch level keeps its old value.
+    apply_minflux_floor = minflux is not None
+    minflux = _GLITCH_FLUX_E_PER_S if minflux is None else float(minflux)
 
     cad_mask = (
         np.ones(n_cad, dtype=bool)
@@ -1981,7 +2620,12 @@ def build_halo_masks(
         if bkg_arr.shape != (n_cad, ny, nx):
             raise ValueError(f"flux_bkg shape {bkg_arr.shape} does not match {(n_cad, ny, nx)}.")
 
-    if remove_contaminants or catalog_table is not None:
+    use_catalogue = remove_contaminants or catalog_table is not None
+    legacy_rule = contaminant_rule == "local_contrast" or mag_limit is not None
+    stars: _ProjectedStars | None = None
+    resolved_tmag: float | None = None
+    source_excl = np.zeros((ny, nx), dtype=bool)
+    if use_catalogue:
         if wcs is None or not wcs.has_celestial:
             raise ValueError(
                 "Contaminant star masking requested, but no valid celestial WCS was provided."
@@ -1991,32 +2635,60 @@ def build_halo_masks(
             if target_mag is not None
             else _estimate_target_mag(flux=flux_arr, mission=mission, flux_scale=flux_scale)
         )
-        source_excl = mask_background_stars(
-            wcs,
-            (ny, nx),
-            catalog_table=catalog_table,
-            offline=offline,
-            cache_dir=cache_dir,
-            strict_hpc=strict_hpc,
-            target_coord=target_coord,
-            target_mag=resolved_tmag,
-            target_exclusion_arcsec=target_exclusion_arcsec,
-            mag_limit=mag_limit,
-            radius_pix=star_radius_pix,
-            obs_time=obs_time,
-            catalog=catalog,
-            local_flux_2d=_median_rate_image(
-                flux_arr,
-                cad_idx=good_idx,
-                bkg_arr=bkg_arr,
-                bkgsub=bkgsub,
-                flux_scale=flux_scale,
-                bkg_scale=flux_bkg_scale,
-            ),
-            mission=mission,
-        )
-    else:
-        source_excl = np.zeros((ny, nx), dtype=bool)
+        if legacy_rule:
+            source_excl = mask_background_stars(
+                wcs,
+                (ny, nx),
+                catalog_table=catalog_table,
+                offline=offline,
+                cache_dir=cache_dir,
+                strict_hpc=strict_hpc,
+                target_coord=target_coord,
+                target_mag=resolved_tmag,
+                target_exclusion_arcsec=target_exclusion_arcsec,
+                mag_limit=mag_limit,
+                radius_pix=star_radius_pix,
+                obs_time=obs_time,
+                catalog=catalog,
+                local_flux_2d=_median_rate_image(
+                    flux_arr,
+                    cad_idx=good_idx,
+                    bkg_arr=bkg_arr,
+                    bkgsub=bkgsub,
+                    flux_scale=flux_scale,
+                    bkg_scale=flux_bkg_scale,
+                ),
+                mission=mission,
+            )
+        else:
+            # The flux-fraction rule needs the saturation mask, so it runs below.
+            stars = _catalogue_stars(
+                wcs,
+                (ny, nx),
+                catalog_table=catalog_table,
+                offline=offline,
+                cache_dir=cache_dir,
+                strict_hpc=strict_hpc,
+                target_coord=target_coord,
+                target_mag=resolved_tmag,
+                target_exclusion_arcsec=target_exclusion_arcsec,
+                mag_limit=None,
+                radius_pix=star_radius_pix,
+                obs_time=obs_time,
+                catalog=catalog,
+            )
+            if stars is not None and contaminant_rule == "per_star":
+                stars = _with_gaia(
+                    stars,
+                    wcs,
+                    gaia_table=gaia_table,
+                    gaia_mag_limit=gaia_mag_limit,
+                    obs_time=obs_time,
+                    target_coord=target_coord,
+                    oscillation_band_uhz=oscillation_band_uhz,
+                    floor=float(variability_floor),
+                    value=float(variability_class),
+                )
 
     structure_2d = np.ones(bleed_dilation, dtype=bool)
     sat_raw = np.zeros((ny, nx), dtype=bool)
@@ -2082,13 +2754,73 @@ def build_halo_masks(
         else:
             sat_mask = np.zeros((ny, nx), dtype=bool)
 
+    physical: _PhysicalCuts | None = None
+    sky_source, sky_cadences = "", 0
+    halo_excl = np.zeros((ny, nx), dtype=bool)
+    if halo_fraction is not None or stars is not None:
+        if halo_fraction is not None and not (0.0 < float(halo_fraction) < 1.0):
+            raise ValueError(f"halo_fraction must be in (0, 1) or None, got {halo_fraction!r}.")
+        pix_scale = _stamp_geometry(wcs)[0] if wcs is not None and wcs.has_celestial else 21.0
+        kepler_like = _is_kepler_like(mission, pix_scale)
+        wcs_position = None
+        if wcs is not None and wcs.has_celestial and target_coord is not None:
+            tgt = (
+                target_coord.icrs
+                if isinstance(target_coord, SkyCoord)
+                else SkyCoord(ra=float(target_coord[0]) * u.deg, dec=float(target_coord[1]) * u.deg)
+            )
+            tc, tr = wcs.celestial.world_to_pixel(tgt)
+            wcs_position = (float(tr), float(tc))
+        usable = (
+            base_mask
+            & any_finite_pix
+            & ((pq & np.uint16(PixelQuality.SAT_BLEED | PixelQuality.SMEAR_UNRESOLVED)) == 0
+               if pq is not None
+               else True)
+        )
+        sky_value, sky_cadences, sky_source = _sky_level(bkg_arr, good_idx, flux_bkg_scale, sky_level)
+        physical = _physical_cuts(
+            _background_subtracted_median(
+                flux_arr,
+                good_idx,
+                bkg_arr=bkg_arr,
+                bkgsub=bkgsub,
+                flux_scale=flux_scale,
+                bkg_scale=flux_bkg_scale,
+            ),
+            sat_raw,
+            sat_mask,
+            usable,
+            sky=sky_value,
+            halo_fraction=halo_fraction,
+            stars=stars,
+            zero_point=_KEPLER_ZP_MAG if kepler_like else _TESS_ZP_MAG,
+            sat_rate=KEPLER_SAT_RATE_E_PER_S if kepler_like else TESS_SAT_RATE_E_PER_S,
+            target_mag=resolved_tmag,
+            wcs_position=wcs_position,
+            tolerance=float(contaminant_tolerance),
+            register=register_catalogue,
+            prf_sigma_pix=prf_sigma_pix,
+            rule=contaminant_rule,
+            dilution_limit=float(dilution_limit),
+            sigma_phot=sigma_phot,
+            exposure_s=120.0 if dt_days is None else float(dt_days) * 86400.0,
+            variability_fallback=max(float(variability_class), float(variability_floor)),
+        )
+        halo_excl = physical.beyond_halo
+        if physical.contaminated is not None:
+            source_excl = physical.contaminated
+
     minflux_excl = any_finite_pix & (
         (low_counts > (fin_counts // 100)) if bkgsub else (low_counts > 0)
     )
+    if not apply_minflux_floor:
+        minflux_excl = np.zeros_like(minflux_excl)
 
     min_valid_cad = min(60, (good_idx.size - 1) // 2)
     min_pix_fin = max(min_valid_cad + 1, int(np.ceil(0.85 * good_idx.size)))
-    spatial_ok = base_mask & ~source_excl & ~sat_mask & ~minflux_excl
+    spatial_ok = base_mask & ~source_excl & ~halo_excl & ~sat_mask & ~minflux_excl
+    fin_floor = min_pix_fin  # fewest finite cadences a pixel needs (relaxed below if nothing passes)
     cand_pix = spatial_ok & (fin_counts >= min_pix_fin) & ~qual_excl
 
     can_relax_bkg = pq is not None and bool(exclude_quality & PixelQuality.BKG_USED)
@@ -2125,6 +2857,7 @@ def build_halo_masks(
                 stacklevel=2,
             )
             cand_pix = cand_sparse
+            fin_floor = min_valid_cad + 1
         elif can_relax_bkg:
             cand_sparse_nobkg = spatial_ok & (fin_counts > min_valid_cad) & ~qual_no_bkg
             if np.any(cand_sparse_nobkg):
@@ -2142,6 +2875,7 @@ def build_halo_masks(
                 )
                 qual_excl = qual_no_bkg
                 cand_pix = cand_sparse_nobkg
+                fin_floor = min_valid_cad + 1
 
     sky_excl = np.zeros((ny, nx), dtype=bool)
     if bkgsub and exclude_zero_mean_sky and np.any(cand_pix):
@@ -2157,10 +2891,75 @@ def build_halo_masks(
             sky_excl = raw_sky_excl
             cand_pix = cand_pix & ~sky_excl
 
+    def _waterfall(glitchy: np.ndarray, snr_cut: np.ndarray) -> dict[str, int]:
+        """Pixels removed by each criterion, counted once under the first that removes them."""
+        removed = {
+            "outside_aperture": ~base_mask,
+            "no_data": fin_counts == 0,  # never downlinked / NaN in every cadence
+            "saturated": sat_mask,
+            "quality_flags": qual_excl,
+            "beyond_halo": halo_excl,
+            "contaminated": source_excl,
+            "below_minflux": minflux_excl,
+            "too_few_cadences": fin_counts < fin_floor,
+            "zero_mean_sky": sky_excl,
+            "glitchy": glitchy,
+            "low_snr": snr_cut,
+        }
+        remaining = np.ones((ny, nx), dtype=bool)
+        counts: dict[str, int] = {}
+        for name in REMOVED_CRITERIA:
+            counts[name] = int(np.sum(remaining & removed[name]))
+            remaining &= ~removed[name]
+        return counts
+
+    def _contaminant_floor() -> tuple[float, float] | None:
+        """Smallest ``(phi, psi)`` over the pixels that passed every criterion before the contaminant cut."""
+        if physical is None or physical.rule != "per_star" or physical.phi is None or physical.psi is None:
+            return None
+        reach = base_mask & (fin_counts > 0) & ~sat_mask & ~qual_excl & ~halo_excl
+        reach &= np.isfinite(physical.phi) & np.isfinite(physical.psi)
+        if not np.any(reach):
+            return None
+        return float(np.min(physical.phi[reach])), float(np.min(physical.psi[reach]))
+
+    def _none_survived(stage: str, counts: dict[str, int]) -> ValueError:
+        detail = ", ".join(f"{k}={v}" for k, v in counts.items() if v)
+        message = (
+            f"No valid halo pixels survived {stage}. Pixels removed per criterion, in order: "
+            f"{detail or 'none'}."
+        )
+        floor_ = _contaminant_floor()
+        if floor_ is not None and physical is not None and counts.get("contaminated", 0) > 0:
+            dil_cut = int(np.sum(physical.cut_dilution & ~halo_excl)) if physical.cut_dilution is not None else 0
+            var_cut = int(np.sum(physical.cut_variability & ~halo_excl)) if physical.cut_variability is not None else 0
+            over_dil = floor_[0] > (physical.dilution_limit or np.inf)
+            over_var = floor_[1] > (physical.variability_limit or np.inf)
+            binding = (
+                "both limits bind"
+                if over_dil and over_var
+                else "the dilution limit binds"
+                if over_dil
+                else "the variability limit binds"
+                if over_var
+                else "no single pixel passes both limits at once"
+            )
+            message += (
+                f" The per-star contaminant cut removed them: {binding}. The smallest summed "
+                f"contaminant-to-halo ratio on any pixel that reached it is {floor_[0]:.3g} "
+                f"(dilution limit {physical.dilution_limit:.3g}) and the smallest variability-weighted "
+                f"ratio {floor_[1]:.3g} (limit {physical.variability_limit:.3g}); "
+                f"{dil_cut} pixels exceed the first and {var_cut} the second. The catalogue is too "
+                "crowded for this target at these limits; the limits are not loosened automatically."
+            )
+        return ValueError(message)
+
+    no_pixels = np.zeros((ny, nx), dtype=bool)
     if not np.any(cand_pix):
-        raise ValueError("No valid halo pixels survived spatial quality and saturation masking.")
+        raise _none_survived("spatial quality and saturation masking", _waterfall(no_pixels, no_pixels))
 
     cand_r, cand_c = np.where(cand_pix)
+    cand_before_prune = cand_pix.copy()
     min_thresh = float(minflux)
     all_cand_finite, no_cand_glitch = _scan_candidate_cadences(
         flux_arr, good_idx, cand_r, cand_c, flux_scale=flux_scale, min_thresh=min_thresh
@@ -2251,8 +3050,47 @@ def build_halo_masks(
             snr_excl[cand_r, cand_c] = snr_2min < float(min_snr)
 
     final_pix = cand_pix & ~snr_excl
+    removed_counts = _waterfall(cand_before_prune & ~cand_pix, snr_excl)
     if not np.any(final_pix):
-        raise ValueError("No valid halo pixels survived spatial masking and min_snr filtering.")
+        raise _none_survived("spatial masking and min_snr filtering", removed_counts)
+
+    strap = (
+        (pq & np.uint16(PixelQuality.STRAP_COL)) != 0 if pq is not None else np.zeros((ny, nx), bool)
+    )
+    profile = None if physical is None else physical.profile
+    band_edges: tuple[float, ...] = ()
+    band_counts: tuple[int, ...] = ()
+    if physical is not None:
+        radius = np.hypot(
+            np.arange(ny)[:, None] - physical.centre[0], np.arange(nx)[None, :] - physical.centre[1]
+        )
+        band_edges, band_counts = radius_band_counts(
+            radius, final_pix, None if profile is None or halo_fraction is None else profile.r_halo
+        )
+    report = EligibilityReport(
+        removed=removed_counts,
+        n_eligible=int(final_pix.sum()),
+        n_eligible_strap=int(np.sum(final_pix & strap)),
+        profile=profile,
+        registration=None if physical is None else physical.registration,
+        contaminant_tolerance=(
+            float(contaminant_tolerance)
+            if physical is not None and physical.contaminated is not None and physical.rule == "tolerance"
+            else None
+        ),
+        n_catalogue_stars=0 if physical is None else physical.n_stars,
+        core_sigma_pix=None if physical is None else physical.core_sigma_pix,
+        flux_scale=1.0 if physical is None else physical.flux_scale,
+        band_edges_pix=band_edges,
+        band_counts=band_counts,
+        contaminant_fraction=None if physical is None else physical.phi,
+        median_image=None if physical is None else physical.median_image,
+        strap_mask=strap,
+        sky_source=sky_source,
+        sky_cadences=sky_cadences,
+        **_per_star_report(physical, removed_counts, source_excl, base_mask, fin_counts, sat_mask,
+                           qual_excl, halo_excl, band_edges, (ny, nx), _contaminant_floor()),
+    )
 
     return HaloMaskResult(
         pixel_mask=final_pix,
@@ -2262,6 +3100,7 @@ def build_halo_masks(
         snr_excluded_mask=snr_excl,
         source_excluded_mask=source_excl,
         _sky_excluded_mask=sky_excl,
+        eligibility=report,
         pointing_cadence_mask=dropped_pointing,
         glare_cadence_mask=dropped_glare,
         glitch_cadence_mask=dropped_glitch,

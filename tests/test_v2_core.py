@@ -284,7 +284,9 @@ def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
     k2_tpf_full = lk.read(str(K2_TPF_FITS))
     with warnings.catch_warnings(record=True) as caught_ext:
         warnings.simplefilter("always")
-        lc_k2_ext = halophot.extract_halo_lightcurve(k2_tpf_full[:500], maxiter=1200)
+        lc_k2_ext = halophot.extract_halo_lightcurve(
+            k2_tpf_full[:500], maxiter=1200, halo_fraction=None
+        )
     assert len(lc_k2_ext) == 500
     assert not any(issubclass(w.category, RuntimeWarning) for w in caught_ext)
 
