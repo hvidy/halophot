@@ -243,7 +243,9 @@ class SuperpixelReport:
                 "CCD_EDGE": np.array([u.reaches_ccd_edge for u in sorted_units], dtype=bool),
                 "OFFERED": np.array([u.offered for u in sorted_units], dtype=bool),
                 "DROP_REASON": np.array([u.drop_reason for u in sorted_units], dtype="U28"),
-                "MEAN_FLUX": np.array([u.mean_flux_e_per_s for u in sorted_units], dtype=np.float64),
+                "MEAN_FLUX": np.array(
+                    [u.mean_flux_e_per_s for u in sorted_units], dtype=np.float64
+                ),
                 "FLUX_FRAC": np.array([u.flux_fraction for u in sorted_units], dtype=np.float64),
                 "VALID_FRAC": np.array(
                     [u.valid_cadence_fraction for u in sorted_units], dtype=np.float64
@@ -254,18 +256,20 @@ class SuperpixelReport:
                 "LEAK_MED": np.array(
                     [u.leak_fraction_median for u in sorted_units], dtype=np.float64
                 ),
-                "LEAK_MAD": np.array(
-                    [u.leak_fraction_mad for u in sorted_units], dtype=np.float64
-                ),
+                "LEAK_MAD": np.array([u.leak_fraction_mad for u in sorted_units], dtype=np.float64),
                 "OOS_LEAK_MED": np.array(
                     [u.oos_leak_fraction_median for u in sorted_units], dtype=np.float64
                 ),
                 "OOS_LEAK_MAD": np.array(
                     [u.oos_leak_fraction_mad for u in sorted_units], dtype=np.float64
                 ),
-                "PHOT_ERR_REL": np.array([u.photon_err_rel for u in sorted_units], dtype=np.float64),
+                "PHOT_ERR_REL": np.array(
+                    [u.photon_err_rel for u in sorted_units], dtype=np.float64
+                ),
                 "BKG_ERR_REL": np.array([u.bkg_err_rel for u in sorted_units], dtype=np.float64),
-                "SMEAR_ERR_REL": np.array([u.smear_err_rel for u in sorted_units], dtype=np.float64),
+                "SMEAR_ERR_REL": np.array(
+                    [u.smear_err_rel for u in sorted_units], dtype=np.float64
+                ),
                 "MODEL_ERR_REL": np.array(
                     [u.total_model_err_rel for u in sorted_units], dtype=np.float64
                 ),
@@ -327,7 +331,9 @@ class SuperpixelReport:
         return fits.BinTableHDU.from_columns(cols, name="SUPERPIXELS")
 
 
-def validate_superpixel_mode(mode: str, *, mission: str | None, dt_days: float) -> str:
+def validate_superpixel_mode(
+    mode: str, *, mission: str | None, dt_days: float, solver: str | None = None
+) -> str:
     """Validate superpixel mode and enforce TESS 20-s/2-min scope preconditions."""
     cleaned = str(mode).strip().lower()
     if cleaned not in SUPERPIXEL_MODES:
@@ -338,6 +344,11 @@ def validate_superpixel_mode(mode: str, *, mission: str | None, dt_days: float) 
     if mission is not None and str(mission).strip().upper() not in ("", "TESS"):
         raise ValueError(
             f"superpixels='contained' is only supported for TESS observations, got mission={mission!r}."
+        )
+    if solver == "lp":
+        raise ValueError(
+            "The exact solver (solver='lp') does not support superpixels='contained' yet; "
+            "use solver='lbfgs' (the default) or superpixels='none'."
         )
     dt_sec = float(dt_days) * 86400.0
     if not np.isfinite(dt_sec) or dt_sec <= 0.0 or dt_sec > SUPERPIXEL_MAX_CADENCE_SEC:
@@ -356,7 +367,11 @@ def resolve_ccd_row_origin(tpf_obj: Any | None) -> int | None:
         row_val = getattr(tpf_obj, "row", None)
     except (AttributeError, KeyError):
         row_val = None
-    if isinstance(row_val, int | np.integer) and not isinstance(row_val, bool) and int(row_val) >= 1:
+    if (
+        isinstance(row_val, int | np.integer)
+        and not isinstance(row_val, bool)
+        and int(row_val) >= 1
+    ):
         return int(row_val)
 
     hdul = getattr(tpf_obj, "hdu", None)
@@ -398,9 +413,7 @@ def resolve_full_well_rate(
     if config_full_well is not None:
         fw = float(config_full_well)
         if not np.isfinite(fw) or fw <= 0.0:
-            raise ValueError(
-                f"full_well_rate must be finite and > 0, got {config_full_well!r}."
-            )
+            raise ValueError(f"full_well_rate must be finite and > 0, got {config_full_well!r}.")
         return fw, "config"
 
     if tpf_obj is not None:
@@ -645,9 +658,7 @@ def build_superpixel_units(
     n_cad, ny, nx = flux_view.shape
     good_mask = np.asarray(good_cadence_mask, dtype=bool)
     if good_mask.shape != (n_cad,):
-        raise ValueError(
-            f"good_cadence_mask shape {good_mask.shape} does not match ({n_cad},)."
-        )
+        raise ValueError(f"good_cadence_mask shape {good_mask.shape} does not match ({n_cad},).")
     good_idx = np.flatnonzero(good_mask)
     if good_idx.size == 0:
         raise ValueError("good_cadence_mask contains no valid cadences.")
@@ -680,9 +691,7 @@ def build_superpixel_units(
         )
         fin_cal = np.any(np.isfinite(cal_row), axis=0)
         if np.any(fin_cal):
-            p99_cal[r, fin_cal] = np.nanpercentile(
-                cal_row[:, fin_cal], ENVELOPE_PERCENTILE, axis=0
-            )
+            p99_cal[r, fin_cal] = np.nanpercentile(cal_row[:, fin_cal], ENVELOPE_PERCENTILE, axis=0)
             med_cal[r, fin_cal] = np.nanmedian(cal_row[:, fin_cal], axis=0)
         fin_sub = np.any(np.isfinite(sub_row), axis=0)
         if np.any(fin_sub):
@@ -704,9 +713,7 @@ def build_superpixel_units(
     stamp_flux_e_per_s = float(
         np.sum(np.where(np.isfinite(med_sub) & (med_sub > 0.0), med_sub, 0.0))
     )
-    fw_rate, fw_source = resolve_full_well_rate(
-        tpf_obj, p99_cal, config_full_well=full_well_rate
-    )
+    fw_rate, fw_source = resolve_full_well_rate(tpf_obj, p99_cal, config_full_well=full_well_rate)
     sat_rate = SAT_WELL_FRACTION * fw_rate
     low_rate = TRAIL_LOW_WELL_FRACTION * fw_rate
     ccd_row0 = resolve_ccd_row_origin(tpf_obj)
@@ -800,9 +807,7 @@ def build_superpixel_units(
         reaches_ccd_edge = False
         if ccd_row0 is not None:
             touches_low_ccd = (ccd_row0 <= 1) and (hot_lo or row_lo == 0)
-            touches_high_ccd = (ccd_row0 + ny - 1 >= TESS_CCD_ROWS) and (
-                hot_hi or row_hi == ny - 1
-            )
+            touches_high_ccd = (ccd_row0 + ny - 1 >= TESS_CCD_ROWS) and (hot_hi or row_hi == ny - 1)
             reaches_ccd_edge = bool(touches_low_ccd or touches_high_ccd)
         if reaches_ccd_edge:
             cls = "EDGE"
@@ -829,9 +834,7 @@ def build_superpixel_units(
                 flux_bkg_scale=flux_bkg_scale,
                 sky_fallback=sky_fallback,
             )
-            af, us, vf, lf = _eval_envelope_chunk(
-                cal_c, sub_c, row_lo, row_hi, low_rate=low_rate
-            )
+            af, us, vf, lf = _eval_envelope_chunk(cal_c, sub_c, row_lo, row_hi, low_rate=low_rate)
             all_fin_full[start:stop] = af
             unit_sum_full[start:stop] = us
             valid_full[start:stop] = vf
@@ -1074,28 +1077,18 @@ def build_superpixel_units(
         sp_glitch_cad[good_idx[any_offered_nonfin]] = True
         sp_invalid_cad[good_idx[any_offered_invalid & ~any_offered_nonfin]] = True
 
-    n_contained_dropped = sum(
-        1 for u in units if u.classification == "CONTAINED" and not u.offered
-    )
+    n_contained_dropped = sum(1 for u in units if u.classification == "CONTAINED" and not u.offered)
     n_edge_cols = sum(1 for u in units if u.classification == "EDGE")
     n_ccd_edge_cols = sum(1 for u in units if u.reaches_ccd_edge)
 
-    contained_flux_fraction = float(
-        sum(max(u.flux_fraction, 0.0) for u in units if u.offered)
-    )
+    contained_flux_fraction = float(sum(max(u.flux_fraction, 0.0) for u in units if u.offered))
     edge_flux_fraction = float(
         sum(max(u.flux_fraction, 0.0) for u in units if u.classification == "EDGE")
     )
     halo_flux_sum = float(
-        np.sum(
-            np.where(
-                updated_halo_mask & np.isfinite(med_sub) & (med_sub > 0.0), med_sub, 0.0
-            )
-        )
+        np.sum(np.where(updated_halo_mask & np.isfinite(med_sub) & (med_sub > 0.0), med_sub, 0.0))
     )
-    halo_flux_fraction = (
-        halo_flux_sum / stamp_flux_e_per_s if stamp_flux_e_per_s > 0.0 else 0.0
-    )
+    halo_flux_fraction = halo_flux_sum / stamp_flux_e_per_s if stamp_flux_e_per_s > 0.0 else 0.0
 
     report = SuperpixelReport(
         mode="contained",
@@ -1178,9 +1171,7 @@ def solve_in_contribution_space(
         raise ValueError("design_active contains non-finite values.")
     t_arr = np.asarray(times_active, dtype=np.float64)
     if t_arr.shape != (p_mat.shape[1],):
-        raise ValueError(
-            f"times_active shape {t_arr.shape} does not match ({p_mat.shape[1]},)."
-        )
+        raise ValueError(f"times_active shape {t_arr.shape} does not match ({p_mat.shape[1]},).")
 
     p_bar = np.mean(p_mat, axis=1)
     p_rms = np.sqrt(np.mean(np.square(p_mat), axis=1))
@@ -1221,9 +1212,7 @@ def solve_in_contribution_space(
     if w_init_phys is not None:
         w_arr = np.asarray(w_init_phys, dtype=np.float64)
         if w_arr.ndim != 1 or w_arr.shape != (p_mat.shape[0],):
-            raise ValueError(
-                f"w_init_phys must have shape ({p_mat.shape[0]},), got {w_arr.shape}."
-            )
+            raise ValueError(f"w_init_phys must have shape ({p_mat.shape[0]},), got {w_arr.shape}.")
         if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0.0):
             raise ValueError("w_init_phys must be finite and non-negative.")
         w_sum = float(np.sum(w_arr))
@@ -1248,14 +1237,16 @@ def solve_in_contribution_space(
     w_raw = unnorm / u_sum if (np.isfinite(u_sum) and u_sum > 0.0) else np.full_like(w_q, np.nan)
     raw_flux = w_raw @ p_mat
     inliers = np.asarray(fit_q.inlier_mask, dtype=bool)
-    norm_denom = (
-        float(np.mean(raw_flux[inliers])) if np.any(inliers) else float(np.mean(raw_flux))
+    norm_denom = float(np.mean(raw_flux[inliers])) if np.any(inliers) else float(np.mean(raw_flux))
+    norm_flux = raw_flux / (
+        norm_denom if (np.isfinite(norm_denom) and abs(norm_denom) > 1e-30) else 1.0
     )
-    norm_flux = raw_flux / (norm_denom if (np.isfinite(norm_denom) and abs(norm_denom) > 1e-30) else 1.0)
 
     pos_bar = np.maximum(p_bar, 0.0)
     c_denom = float(np.dot(w_raw, pos_bar))
-    contrib = (w_raw * pos_bar) / c_denom if (np.isfinite(c_denom) and c_denom > 0.0) else w_q.copy()
+    contrib = (
+        (w_raw * pos_bar) / c_denom if (np.isfinite(c_denom) and c_denom > 0.0) else w_q.copy()
+    )
 
     if fit_q.jackknife_weights is not None:
         jk_q = np.asarray(fit_q.jackknife_weights, dtype=np.float64)
@@ -1329,9 +1320,7 @@ def finalize_superpixel_report(
                 )
             )
         else:
-            updated_units.append(
-                dataclasses.replace(unit, raw_weight=0.0, flux_contribution=0.0)
-            )
+            updated_units.append(dataclasses.replace(unit, raw_weight=0.0, flux_contribution=0.0))
 
     halo_flux_fraction = (
         float(halo_med_flux_sum_e_per_s) / max(report.stamp_flux_e_per_s, 1e-30)
@@ -1353,7 +1342,11 @@ def finalize_superpixel_report(
     )
     scatter_factor = (
         float(lc_sigma_hf_rel / lc_model_err_rel)
-        if (np.isfinite(lc_sigma_hf_rel) and np.isfinite(lc_model_err_rel) and lc_model_err_rel > 0.0)
+        if (
+            np.isfinite(lc_sigma_hf_rel)
+            and np.isfinite(lc_model_err_rel)
+            and lc_model_err_rel > 0.0
+        )
         else float("nan")
     )
 
@@ -1376,17 +1369,13 @@ def finalize_superpixel_report(
     if k_units >= 1 and t_act.size >= 20:
         mid = t_act.size // 2
         oos_cfg = dataclasses.replace(optim_config, compute_uncertainty=False, sigclip=False)
-        fit1, _ = solve_in_contribution_space(
-            design_active[:, :mid], t_act[:mid], config=oos_cfg
-        )
+        fit1, _ = solve_in_contribution_space(design_active[:, :mid], t_act[:mid], config=oos_cfg)
         raw2 = fit1.weights @ design_active[:, mid:]
         m2 = float(np.mean(raw2))
         y2 = raw2 / (m2 if (np.isfinite(m2) and abs(m2) > 1e-30) else 1.0)
         oos12 = _lag1_mad_sigma(y2, _contiguous_step_mask(t_act[mid:], gap_tol=0.25))
 
-        fit2, _ = solve_in_contribution_space(
-            design_active[:, mid:], t_act[mid:], config=oos_cfg
-        )
+        fit2, _ = solve_in_contribution_space(design_active[:, mid:], t_act[mid:], config=oos_cfg)
         raw1 = fit2.weights @ design_active[:, :mid]
         m1 = float(np.mean(raw1))
         y1 = raw1 / (m1 if (np.isfinite(m1) and abs(m1) > 1e-30) else 1.0)

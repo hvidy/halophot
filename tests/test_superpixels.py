@@ -987,3 +987,24 @@ def test_cli_and_mask_config_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="--hlsp-fits"):
         cli.main(["dummy.fits", "--save-dir", str(tmp_path), "--superpixels", "contained"])
     assert DEFAULT_TESS_FULL_WELL_RATE_E_PER_S == pytest.approx(1.0e5)
+
+
+def test_contained_mode_rejects_exact_lp_solver() -> None:
+    """The exact LP backend does not support contained mode yet: fail loudly, never fall back."""
+    from halophot.superpixels import validate_superpixel_mode
+
+    with pytest.raises(ValueError, match="does not support superpixels='contained'"):
+        validate_superpixel_mode("contained", mission="TESS", dt_days=120.0 / 86400.0, solver="lp")
+    assert (
+        validate_superpixel_mode(
+            "contained", mission="TESS", dt_days=120.0 / 86400.0, solver="lbfgs"
+        )
+        == "contained"
+    )
+    assert (
+        validate_superpixel_mode("none", mission="TESS", dt_days=120.0 / 86400.0, solver="lp")
+        == "none"
+    )
+
+    with pytest.raises(SystemExit):
+        cli.main(["dummy.fits", "--hlsp-fits", "--superpixels", "contained", "--solver", "lp"])

@@ -1743,9 +1743,7 @@ def _stitch_halo_segments(
         if sig_hf is not None and sig_ph is not None and float(sig_ph) > 0.0:
             # Same definition as the single-segment card: SPSCATF = SPSIGHF / SPSIGPH.
             stitched_base.meta["SPSCATF"] = float(sig_hf) / float(sig_ph)
-        stitched_base.meta["SPNINV"] = int(
-            sum(int(seg.meta.get("SPNINV", 0)) for seg in seg_lcs)
-        )
+        stitched_base.meta["SPNINV"] = int(sum(int(seg.meta.get("SPNINV", 0)) for seg in seg_lcs))
         if len(seg_lcs) > 1:
             seg_reports = tuple(
                 seg.meta["SUPERPIXEL_REPORT"]
@@ -2205,9 +2203,7 @@ def _resolve_superpixel_w_init_vector(
         if w_arr.shape != (n_total,):
             raise ValueError(f"1D w_init shape {w_arr.shape} does not match ({n_total},).")
         return w_arr
-    raise ValueError(
-        f"w_init must be 1D ({n_total},) or 2D {(ny, nx)}, got shape {w_arr.shape}."
-    )
+    raise ValueError(f"w_init must be 1D ({n_total},) or 2D {(ny, nx)}, got shape {w_arr.shape}.")
 
 
 def _extract_contained_superpixels_lightcurve(
@@ -2406,9 +2402,7 @@ def _extract_contained_superpixels_lightcurve(
         unit_rows_list = [
             np.arange(unit.row_lo, unit.row_hi + 1, dtype=np.intp) for unit in offered_units
         ]
-        unit_cols_list = [
-            np.full(unit.n_rows, unit.col, dtype=np.intp) for unit in offered_units
-        ]
+        unit_cols_list = [np.full(unit.n_rows, unit.col, dtype=np.intp) for unit in offered_units]
         unit_w_list = [
             np.full(unit.n_rows, fit.weights[k_idx], dtype=np.float64)
             for k_idx, unit in enumerate(offered_units)
@@ -2444,7 +2438,9 @@ def _extract_contained_superpixels_lightcurve(
                 for start in range(0, act_idx.size, _ERR_CHUNK_CADENCES):
                     stop = min(start + _ERR_CHUNK_CADENCES, act_idx.size)
                     u_ch = (
-                        np.asarray(flux_view[act_idx[start:stop]][:, u_rows, u_cols], dtype=np.float64)
+                        np.asarray(
+                            flux_view[act_idx[start:stop]][:, u_rows, u_cols], dtype=np.float64
+                        )
                         * flux_scale
                     )
                     u_sum += np.sum(u_ch, axis=0)
@@ -2566,9 +2562,7 @@ def _extract_contained_superpixels_lightcurve(
     lc_flux_norm[act_idx] = fit.raw_flux / mean_flux_norm
     lc_flux_err_rel = lc_flux_err / (1.0 if normalize else mean_flux_norm)
     halo_med_flux_sum = (
-        float(np.sum(np.maximum(np.median(pixels_active, axis=1), 0.0)))
-        if rows_h.size > 0
-        else 0.0
+        float(np.sum(np.maximum(np.median(pixels_active, axis=1), 0.0))) if rows_h.size > 0 else 0.0
     )
     sp_report = finalize_superpixel_report(
         sp_report,
@@ -2618,9 +2612,7 @@ def _extract_contained_superpixels_lightcurve(
     )
 
     emp_scale = (
-        max(float(sp_report.scatter_factor), 1.0)
-        if np.isfinite(sp_report.scatter_factor)
-        else 1.0
+        max(float(sp_report.scatter_factor), 1.0) if np.isfinite(sp_report.scatter_factor) else 1.0
     )
     emp_vals = lc_flux_err * emp_scale
     if not normalize and eff_flux_unit is not None and eff_flux_unit != u.dimensionless_unscaled:
@@ -2707,7 +2699,12 @@ def extract_halo_lightcurve(
 
     if mask_cfg.superpixels != "none":
         mission_pre = _safe_tpf_attr(tpf_obj, "mission") if tpf_obj is not None else None
-        validate_superpixel_mode(mask_cfg.superpixels, mission=mission_pre, dt_days=dt_days)
+        validate_superpixel_mode(
+            mask_cfg.superpixels,
+            mission=mission_pre,
+            dt_days=dt_days,
+            solver=optim_cfg.solver,
+        )
 
     if split_times is not None:
         return _extract_split_lightcurve(
@@ -2740,7 +2737,12 @@ def extract_halo_lightcurve(
         mask_cfg=mask_cfg,
     )
     if mask_cfg.superpixels != "none":
-        validate_superpixel_mode(mask_cfg.superpixels, mission=aux["mission_val"], dt_days=dt_days)
+        validate_superpixel_mode(
+            mask_cfg.superpixels,
+            mission=aux["mission_val"],
+            dt_days=dt_days,
+            solver=optim_cfg.solver,
+        )
 
     crmiten = _header_crmiten(tpf_obj)
     input_cad_ok = _cadence_quality_mask(tpf_obj, times_all, aux["mission_val"])
