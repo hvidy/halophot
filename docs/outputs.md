@@ -1,6 +1,6 @@
 # Outputs
 
-`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below is also written by `lc.to_fits(path)` (or `halophot.write_fits(lc, path)`). The examples continue from the [Quickstart](index.md#quickstart).
+`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)` (or `halophot.write_fits(lc, path)`). The examples continue from the [Quickstart](index.md#quickstart).
 
 ## Columns
 
@@ -64,7 +64,7 @@ for key in ("HALOCONV", "HALOEXIT", "HALONIT", "HALOKKT", "HALOKTOL", "HALONPAS"
 
 ## FITS file layout
 
-`lc.to_fits(path)` writes a `HALOCVER = 1` file: a primary header, a `LIGHTCURVE` table (`TIME`, `FLUX`, `FLUX_ERR`, `INLIER_MASK`, `HALO_QUALITY`, and `FLUX_ERR_EMP` in contained-column mode), a `WEIGHTMAP` image, and, when they exist, `WEIGHTMAP_ERR`, `SPLIT_TIMES`, `SEGMENT_SCALES`, `POS_CORR1`/`POS_CORR2` and `SUPERPIXELS`. `halophot.read_weightmap(path)` and `halophot.read_weightmap_err(path)` read the weight maps back from a light curve or a file.
+`lc.to_fits(path)` writes a `HALOCVER = 1` file: a primary header, a `LIGHTCURVE` table (`TIME`, `FLUX`, `FLUX_ERR`, `INLIER_MASK`, `HALO_QUALITY`, and `POS_CORR1`/`POS_CORR2` and `FLUX_ERR_EMP` when present), a `WEIGHTMAP` image, and, when they exist, `WEIGHTMAP_ERR`, `SPLIT_TIMES`, `SEGMENT_SCALES` and `SUPERPIXELS` extensions. `halophot.read_weightmap(path)` and `halophot.read_weightmap_err(path)` read the weight maps back from a light curve or a file.
 
 The primary header cards `halophot` adds:
 

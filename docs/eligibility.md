@@ -67,8 +67,10 @@ The catalogue is used only when `remove_contaminants=True` (CLI `--deathstar`) o
 
 ## `MaskConfig` fields
 
+Here the annulus `rr=(0.0, 9.0)` keeps almost the whole stamp, and the larger `sky_level` (as above, to make the floor act) removes pixels beyond the halo. The floor needs enough radial bins with usable pixels to fit the halo profile; a very tight annulus such as `rr=(1.0, 7.0)` on this stamp makes the fit fail, with a warning, and the floor is then unavailable.
+
 ```python
-cfg = halophot.MaskConfig(sky_level=20.0, halo_fraction=0.1, rr=(1.0, 7.0))
+cfg = halophot.MaskConfig(sky_level=6000.0, halo_fraction=0.1, rr=(0.0, 9.0))
 lc = halophot.extract_halo_lightcurve(cube, times=times, mask_config=cfg, solver="lp")
 print(int(lc.meta["ELIGIBILITY"]["ELNELIG"]), "eligible pixels")
 ```

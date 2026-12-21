@@ -44,7 +44,7 @@ halo tess...-s_tp.fits --hlsp-fits --superpixels contained
 
 - *TESS* 20-s and 2-min cadences only. Other missions and cadences are refused.
 - Requires background-subtracted flux (`BKGSUB = True`; use `tessbkgd`, or the SPOC background).
-- **It does not work with the exact solver.** `superpixels="contained"` together with `solver="lp"` (CLI `--superpixels contained --solver lp`) raises a `ValueError`. The default L-BFGS solver is therefore the only option in this mode (see [Solvers and diagnostics](solvers.md)).
+- **It does not work with the exact solver.** `superpixels="contained"` together with `solver="lp"` raises a `ValueError` (the command line `--superpixels contained --solver lp` exits with a usage error, code 2). The default L-BFGS solver is therefore the only option in this mode (see [Solvers and diagnostics](solvers.md)).
 - The superpixel signal gain is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property.
 
 ## Solver accuracy in this mode

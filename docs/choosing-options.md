@@ -8,6 +8,8 @@ Start with the defaults:
 
 <!-- notest -->
 ```python
+import halophot
+
 lc = halophot.extract_halo_lightcurve(tpf)
 ```
 

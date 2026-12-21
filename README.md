@@ -63,7 +63,7 @@ print(len(lc), lc.colnames)
 print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
 ```
 
-A raw array needs `times=` and either `sky_level=` (e⁻/s per pixel) or `halo_fraction=None`; a target pixel file supplies the sky itself. The `RuntimeWarning` you will see on this example (the default solver reached its iteration limit; there is also a `UserWarning` because the synthetic stamp is short) is explained in [Solvers and diagnostics](docs/solvers.md): `converged=False` is common and is not a measure of how accurate the light curve is.
+A raw array needs `times=` and either `sky_level=` (e⁻/s per pixel) or `halo_fraction=None`; a target pixel file supplies the sky itself. The `RuntimeWarning` you will see on this example (the default solver reached its iteration limit) is explained in [Solvers and diagnostics](docs/solvers.md): `converged=False` is common and is not a measure of how accurate the light curve is.
 
 With real data:
 

@@ -41,7 +41,7 @@ print(len(lc), lc.colnames)
 
 A raw 3D array needs `times=` (days) and either `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`; without one of them the call raises a `ValueError`, because the halo-bearing pixel floor is defined relative to the sky (see [Pixel eligibility](eligibility.md)). With a `lightkurve` target pixel file the sky is read from its `FLUX_BKG` column and neither is needed.
 
-On this example you will see a `UserWarning` that the number of halo pixels is large compared with the number of cadences (the synthetic stamp is short) and a `RuntimeWarning` that the L-BFGS solver "did not converge" after 500 steps. That is the default solver reporting that it stopped on its iteration limit; it is not an error and not, by itself, a measure of how inaccurate the light curve is. [Solvers and diagnostics](solvers.md) explains how to interpret it.
+On this example you will see a `RuntimeWarning` that the L-BFGS solver "did not converge" after 500 steps. That is the default solver reporting that it stopped on its iteration limit; it is not an error and not, by itself, a measure of how inaccurate the light curve is. [Solvers and diagnostics](solvers.md) explains how to interpret it.
 
 ```python
 print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")
