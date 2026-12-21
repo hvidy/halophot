@@ -61,7 +61,7 @@ def load_pollux_s20_tpf(data_path: str | Path) -> TessTargetPixelFile:
                     return np.asarray(meta[k])
             return None
 
-        times_raw = _pick(("time", "times", "times_btjd", "btjd"))
+        times_raw = _pick(("time", "times", "times_btjd", "btjd", "t"))
         if times_raw is None:
             times = 1842.0 + np.arange(n_cad, dtype=np.float64) * (120.0 / 86400.0)
         else:
@@ -78,9 +78,9 @@ def load_pollux_s20_tpf(data_path: str | Path) -> TessTargetPixelFile:
                 dt_sec = float(np.median(pos_diffs)) * 86400.0
             flux_err = np.sqrt(np.maximum(cal_flux, 0.0) / max(dt_sec, 1.0)).astype(np.float32)
 
-        pc1 = _pick(("pos_corr1", "POS_CORR1"))
-        pc2 = _pick(("pos_corr2", "POS_CORR2"))
-        qual = _pick(("quality", "QUALITY"))
+        pc1 = _pick(("pos_corr1", "POS_CORR1", "pc1"))
+        pc2 = _pick(("pos_corr2", "POS_CORR2", "pc2"))
+        qual = _pick(("quality", "QUALITY", "Q"))
         cadno = _pick(("cadenceno", "CADENCENO"))
 
         dim_str = f"({nx},{ny})"
