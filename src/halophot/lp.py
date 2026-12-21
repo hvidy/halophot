@@ -1,0 +1,250 @@
+"""Exact linear-programme (LP) solver for the unsmoothed lag-1 total-variation objective.
+
+Via the Charnes-Cooper change of variables, minimizing the unsmoothed lag-1 total
+variation of the unit-mean light curve ``f = (w @ P) / mean(w @ P)`` over physical
+simplex weights ``w >= 0``, ``sum(w) = 1`` in the positive-mean-flux regime reduces
+to a linear programme in flux-share coordinates. Solving its dual with HiGHS interior
+point (``scipy.optimize.linprog(..., method="highs-ipm")``, crossover enabled) recovers
+the primal flux shares from the inequality marginals in a fraction of the primal memory
+and runtime, together with a certified primal-dual optimality gap.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.optimize import linprog
+
+from .objectives import compute_step_mask
+
+__all__ = [
+    "LP_REL_GAP_TOL",
+    "LPSolution",
+    "exact_tv_mean",
+    "solve_tv_lp",
+]
+
+LP_REL_GAP_TOL: float = 1e-6
+
+
+@dataclass(frozen=True)
+class LPSolution:
+    """Certified solution of the exact lag-1 total-variation linear programme.
+
+    Attributes
+    ----------
+    weights : np.ndarray
+        Physical simplex weights of shape ``(M,)`` (``float64``, ``>= 0``, ``sum == 1``).
+    tv_mean : float
+        Exact (unsmoothed) mean ``|f[j+1] - f[j]|`` over gap-safe steps at ``weights``.
+    tv_mean_cold : float
+        Exact (unsmoothed) mean ``|f[j+1] - f[j]|`` at the cold-start weights
+        (uniform ``1 / M``, or uniform over positive-mean pixels when ``mean(pb) <= 0``).
+    dual_value : float
+        Certified dual lower bound ``-res.fun / S`` on ``tv_mean``.
+    rel_gap : float
+        Measured relative primal-dual gap
+        ``max(0, tv_mean - dual_value) / max(dual_value, 1e-6)``.
+    n_iter : int
+        HiGHS iteration count (``res.nit``, or ``0`` if absent).
+    n_steps_used : int
+        Number ``S`` of gap-safe lag-1 cadence steps entering the objective.
+    status : int
+        HiGHS status code (``0`` indicates optimal).
+    message : str
+        HiGHS termination message.
+    """
+
+    weights: np.ndarray
+    tv_mean: float
+    tv_mean_cold: float
+    dual_value: float
+    rel_gap: float
+    n_iter: int
+    n_steps_used: int
+    status: int
+    message: str
+
+
+def exact_tv_mean(weights: np.ndarray, pixels: np.ndarray, step_mask: np.ndarray) -> float:
+    """Return mean ``|f[j+1] - f[j]|`` over ``step_mask`` for ``f = (w @ P) / mean(w @ P)``.
+
+    The mean normalization uses the same ``1e-30`` zero guard as
+    :func:`halophot.objectives.normalized_flux` (dividing by ``1.0`` when
+    ``abs(mean(w @ P)) <= 1e-30``).
+
+    Parameters
+    ----------
+    weights : np.ndarray
+        Physical simplex weights of shape ``(M,)``.
+    pixels : np.ndarray
+        Pixel flux matrix of shape ``(M, N)``.
+    step_mask : np.ndarray
+        Boolean gap-safe step mask of shape ``(N - 1,)``.
+
+    Returns
+    -------
+    float
+        Exact unsmoothed mean absolute lag-1 step over ``step_mask``.
+    """
+    w_arr = np.asarray(weights, dtype=np.float64)
+    p_arr = np.asarray(pixels, dtype=np.float64)
+    mask = np.asarray(step_mask, dtype=bool)
+    raw = w_arr @ p_arr
+    mean_f = float(np.mean(raw))
+    safe_mean = mean_f if abs(mean_f) > 1e-30 else 1.0
+    flux = raw / safe_mean
+    diffs = np.abs(flux[1:] - flux[:-1])[mask]
+    return float(np.mean(diffs)) if diffs.size > 0 else 0.0
+
+
+def solve_tv_lp(
+    pixels: np.ndarray,
+    times: np.ndarray,
+    dt_nom: float,
+    *,
+    gap_tol: float = 0.25,
+) -> LPSolution:
+    """Exact minimizer of the lag-1 total variation of the unit-mean light curve.
+
+    Solves the dual of the Charnes-Cooper linear programme with HiGHS interior point
+    (``method="highs-ipm"``) and maps the dual row multipliers back to physical
+    simplex weights over the rows of ``pixels``.
+
+    Parameters
+    ----------
+    pixels : np.ndarray
+        Finite pixel flux matrix of shape ``(M, N)``.
+    times : np.ndarray
+        Strictly increasing timestamps of shape ``(N,)`` in days.
+    dt_nom : float
+        Nominal cadence in days (median step).
+    gap_tol : float, default 0.25
+        Fractional cadence-step tolerance forwarded to
+        :func:`~halophot.objectives.compute_step_mask` (``inf`` keeps every step).
+
+    Returns
+    -------
+    LPSolution
+        Optimal physical simplex weights, exact primal objective, cold-start
+        objective, dual bound, and certified relative duality gap.
+
+    Raises
+    ------
+    ValueError
+        If inputs are malformed, if no gap-safe lag-1 step survives, or if no
+        pixel has strictly positive mean flux.
+    RuntimeError
+        If HiGHS fails to reach optimality or the measured relative primal-dual
+        gap exceeds :data:`LP_REL_GAP_TOL`.
+    """
+    p_arr = np.asarray(pixels, dtype=np.float64)
+    if p_arr.ndim != 2 or p_arr.shape[0] < 1 or p_arr.shape[1] < 2:
+        raise ValueError(
+            f"pixels must be 2D (M, N) with M >= 1 and N >= 2, got shape {p_arr.shape}."
+        )
+    if not np.all(np.isfinite(p_arr)):
+        raise ValueError("pixels contains non-finite values.")
+    m_pix, n_cad = p_arr.shape
+
+    t_arr = np.asarray(times, dtype=np.float64)
+    if t_arr.shape != (n_cad,):
+        raise ValueError(f"times shape {t_arr.shape} does not match ({n_cad},).")
+    if not np.all(np.isfinite(t_arr)):
+        raise ValueError("times contains non-finite timestamps.")
+    if np.any(np.diff(t_arr) <= 0.0):
+        raise ValueError("times must be strictly increasing.")
+
+    dt_val = float(dt_nom)
+    if not np.isfinite(dt_val) or dt_val <= 0.0:
+        raise ValueError(f"dt_nom must be finite and > 0, got {dt_nom!r}.")
+
+    ok = compute_step_mask(t_arr, lag=1, dt_nom=dt_val, gap_tol=gap_tol)
+    idx = np.flatnonzero(ok)
+    s_steps = int(idx.size)
+    if s_steps == 0:
+        raise ValueError("solver='lp' needs at least one gap-safe step.")
+
+    pb = np.mean(p_arr, axis=1)
+    if not bool(np.any(pb > 0.0)):
+        raise ValueError("solver='lp' needs at least one pixel with positive mean flux.")
+
+    if m_pix == 1:
+        w_one = np.ones(1, dtype=np.float64)
+        tv_one = exact_tv_mean(w_one, p_arr, ok)
+        return LPSolution(
+            weights=w_one,
+            tv_mean=tv_one,
+            tv_mean_cold=tv_one,
+            dual_value=tv_one,
+            rel_gap=0.0,
+            n_iter=0,
+            n_steps_used=s_steps,
+            status=0,
+            message="Optimization terminated successfully.",
+        )
+
+    if float(np.mean(pb)) <= 0.0:
+        pos = pb > 0.0
+        w_cold = np.where(pos, 1.0 / float(np.sum(pos)), 0.0)
+    else:
+        w_cold = np.full(m_pix, 1.0 / float(m_pix), dtype=np.float64)
+    tv_mean_cold = exact_tv_mean(w_cold, p_arr, ok)
+
+    scale = np.where(np.abs(pb) > 1e-30, np.abs(pb), 1.0)
+    sgn = np.where((pb >= 0.0) | (np.abs(pb) <= 1e-30), 1.0, -1.0)
+    q_mat = p_arr / scale[:, None]
+    # D is (S, M) with D[k, i] = Q[i, idx[k] + 1] - Q[i, idx[k]]; dt_mat is D^T of shape (M, S).
+    dt_mat = q_mat[:, idx + 1] - q_mat[:, idx]
+
+    c_vec = np.zeros(s_steps + 1, dtype=np.float64)
+    c_vec[-1] = -1.0
+    a_ub = np.hstack([-dt_mat, sgn[:, None]])
+    b_ub = np.zeros(m_pix, dtype=np.float64)
+    bounds: list[tuple[float | None, float | None]] = [(-1.0, 1.0)] * s_steps + [(None, None)]
+
+    res = linprog(c_vec, A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs-ipm")
+    if res.status != 0:
+        raise RuntimeError(
+            f"HiGHS did not reach optimality (status {res.status}): {res.message}"
+        )
+
+    marginals = getattr(res.ineqlin, "marginals", None)
+    if marginals is None:
+        raise RuntimeError("HiGHS did not return inequality marginals.")
+
+    z = np.clip(-np.asarray(marginals, dtype=np.float64), 0.0, None)
+    w_unnorm = z / scale
+    w_sum = float(np.sum(w_unnorm))
+    if not np.isfinite(w_sum) or w_sum <= 0.0:
+        raise RuntimeError(
+            f"HiGHS returned degenerate dual multipliers (weight sum {w_sum!r})."
+        )
+    weights = w_unnorm / w_sum
+
+    tv_val = exact_tv_mean(weights, p_arr, ok)
+    dual_val = float(-res.fun / float(s_steps))
+    if dual_val == 0.0:
+        dual_val = 0.0
+    rel_gap = max(0.0, tv_val - dual_val) / max(dual_val, 1e-6)
+    if not np.isfinite(rel_gap) or rel_gap > LP_REL_GAP_TOL:
+        raise RuntimeError(
+            f"LP relative duality gap {rel_gap:.3e} exceeds tolerance {LP_REL_GAP_TOL:.3e} "
+            f"(tv_mean={tv_val:.6e}, dual_value={dual_val:.6e})."
+        )
+
+    nit_raw = getattr(res, "nit", None)
+    n_iter = int(nit_raw) if nit_raw is not None else 0
+
+    return LPSolution(
+        weights=weights,
+        tv_mean=tv_val,
+        tv_mean_cold=tv_mean_cold,
+        dual_value=dual_val,
+        rel_gap=rel_gap,
+        n_iter=n_iter,
+        n_steps_used=s_steps,
+        status=int(res.status),
+        message=str(res.message),
+    )

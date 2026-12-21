@@ -135,6 +135,16 @@ def build_parser() -> ArgumentParser:
     ap.add_argument("--lag", type=int, default=1, help="Lag parameter")
     ap.add_argument("-maxiter", type=int, default=500, help="Maximum # iterations")
     ap.add_argument(
+        "--solver",
+        choices=("lbfgs", "lp"),
+        default="lbfgs",
+        help=(
+            "Exact lag-1 TV via an LP ('lp') or smoothed L-BFGS ('lbfgs', default); 'lp' "
+            "needs --hlsp-fits, --no-sigclip, --objective tv, --lag 1, and no --uncertainty, "
+            "and ignores -maxiter"
+        ),
+    )
+    ap.add_argument(
         "--splits",
         default=None,
         type=_parse_float_array,
@@ -467,6 +477,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Run the ``halo`` command-line workflow."""
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.solver == "lp":
+        if not args.hlsp_fits:
+            ap.error("--solver lp requires --hlsp-fits (legacy CLI mode is unsupported).")
+        if args.sigclip:
+            ap.error("--solver lp requires --no-sigclip.")
+        if args.uncertainty:
+            ap.error("--solver lp cannot be used with --uncertainty.")
+        if args.objective != "tv":
+            ap.error(f"--solver lp requires --objective tv (got {args.objective!r}).")
+        if args.lag != 1:
+            ap.error(f"--solver lp requires --lag 1 (got {args.lag!r}).")
 
     if not exists(args.save_dir):
         raise FileNotFoundError(f"Save directory {args.save_dir!r} does not exist.")
@@ -596,6 +617,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             legacy_tv=True if args.legacy_tv else None,
             maxiter=args.maxiter,
             sigclip=args.sigclip,
+            solver=args.solver,
             thresh=eff_thresh,
             minflux=eff_minflux,
             remove_contaminants=args.deathstar,

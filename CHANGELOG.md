@@ -4,6 +4,9 @@ All notable changes to `halophot` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Opt-in exact LP solver backend (`lp.py`, `optimise.py`, `cli.py`)**: `OptimConfig(solver="lp")`, `optimise_halo(..., solver="lp")`, `extract_halo_lightcurve(..., solver="lp")`, and `halo --hlsp-fits --no-sigclip --solver lp` minimize the exact (unsmoothed) gap-safe lag-1 total variation of the unit-mean light curve via the dual Charnes–Cooper linear programme (`scipy.optimize.linprog`, `method="highs-ipm"`), reporting `converged=True`, `exit_reason="lp_optimal"`, the exact mean-step TV in `loss_init`/`loss_final`, and the certified relative primal–dual gap in `kkt_gap` (`kkt_tol=1e-6`). Unsupported combinations (`objective != "tv"`, `lag != 1`, `sigclip=True`, `compute_uncertainty=True`, and legacy CLI mode without `--hlsp-fits`) are refused before solving; the default `solver="lbfgs"` path is unchanged.
+
 ### Changed
 - **Physical pixel eligibility (`eligibility.py`, `masking.py`, `lightcurve.py`, `cli.py`)**: which pixels may carry weight is now decided by physical criteria upstream of the optimiser, which is unchanged (pure total variation on the simplex).
   - `STRAP_COL` is no longer fatal: `DEFAULT_EXCLUDE_QUALITY` drops it (`LEGACY_EXCLUDE_QUALITY` restores the old set). The number of eligible strap-column pixels is reported.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +13,7 @@ import numpy as np
 from astropy.stats import mad_std, sigma_clip
 
 from ._precision import in_float64
+from .lp import LP_REL_GAP_TOL, exact_tv_mean, solve_tv_lp
 from .objectives import compute_step_mask, normalized_flux, resolve_objective
 from .simplex import initial_logits, logits_to_weights
 
@@ -57,9 +58,10 @@ class OptimConfig:
     compute_uncertainty: bool = False
     jackknife_blocks: int = 4
     gap_tol: float = 0.25
+    solver: Literal["lbfgs", "lp"] = "lbfgs"
 
 
-#: Why an L-BFGS pass stopped. Only ``"kkt"`` is a satisfied optimality test.
+#: Why a solver pass stopped. Only ``"kkt"`` and ``"lp_optimal"`` are satisfied optimality tests.
 #:
 #: ``"kkt"``          the simplex KKT gap fell below the tolerance: converged.
 #: ``"stagnation"``   the objective stopped decreasing (six consecutive tiny steps)
@@ -67,7 +69,15 @@ class OptimConfig:
 #: ``"line_search"``  the line search found no acceptable step at such a point: not converged.
 #: ``"maxiter"``      the iteration limit was reached first: not converged.
 #: ``"failed"``       a non-finite objective or gradient stopped the solver.
-EXIT_REASONS: tuple[str, ...] = ("kkt", "stagnation", "line_search", "maxiter", "failed")
+#: ``"lp_optimal"``   HiGHS proved optimality of the exact LP (``solver="lp"``): converged.
+EXIT_REASONS: tuple[str, ...] = (
+    "kkt",
+    "stagnation",
+    "line_search",
+    "maxiter",
+    "failed",
+    "lp_optimal",
+)
 
 # Exits that raise a ``RuntimeWarning``. ``"stagnation"`` is deliberately not
 # here: it is the solver's usual stop on real data (the objective has stopped
@@ -96,19 +106,27 @@ class SolverDiagnostics:
 
     @property
     def converged(self) -> bool:
-        """True only if the KKT tolerance was met (``exit_reason == "kkt"``)."""
-        return self.exit_reason == "kkt"
+        """True if KKT tolerance was met ('kkt') or the LP proved optimality ('lp_optimal')."""
+        return self.exit_reason in ("kkt", "lp_optimal")
 
 
 @dataclass(frozen=True)
 class HaloFitResult:
     """Result of :func:`optimise_halo` on active halo pixels.
 
-    ``converged`` is ``True`` only when the solver met its KKT tolerance
-    (``exit_reason == "kkt"``). A fit that stopped because the objective
-    stagnated, the line search failed, or ``maxiter`` ran out has
+    ``converged`` is ``True`` only when the L-BFGS solver met its KKT tolerance
+    (``exit_reason == "kkt"``) or the LP backend proved optimality
+    (``exit_reason == "lp_optimal"``). An L-BFGS fit that stopped because the
+    objective stagnated, the line search failed, or ``maxiter`` ran out has
     ``converged=False``; ``exit_reason`` (one of :data:`EXIT_REASONS`) says
     which, and ``kkt_gap`` against ``kkt_tol`` says how far from optimal it was.
+
+    With ``solver="lp"``, ``loss_init`` and ``loss_final`` report the exact
+    (unsmoothed) mean-``|step|`` total variation rather than the
+    Charbonnier-smoothed value reported by ``solver="lbfgs"`` (so loss values
+    are not directly comparable across solvers), ``kkt_gap`` is the measured
+    relative primal-dual gap against ``kkt_tol = 1e-6``, ``n_steps`` is the
+    HiGHS iteration count, and ``fw_gap`` is ``NaN``.
 
     ``converged``, ``n_steps``, ``kkt_gap``, ``kkt_tol``, ``exit_reason``,
     ``loss_init`` and ``loss_final`` describe the pass that produced
@@ -1457,6 +1475,56 @@ def orbit_block_jackknife(
     return np.sqrt(np.maximum(var_jk, 0.0)), w_jk
 
 
+def _optimise_halo_lp(
+    pix_np: np.ndarray,
+    t_np: np.ndarray,
+    dt_nom: float,
+    *,
+    gap_tol: float,
+) -> HaloFitResult:
+    """Solve the exact unsmoothed lag-1 TV objective via HiGHS LP into ``HaloFitResult``."""
+    m_pix, n_valid = pix_np.shape
+    if m_pix == 1:
+        step_mask = compute_step_mask(t_np, lag=1, dt_nom=dt_nom, gap_tol=gap_tol)
+        if not bool(np.any(step_mask)):
+            raise ValueError("solver='lp' needs at least one gap-safe step.")
+        if float(np.mean(pix_np[0])) <= 0.0:
+            raise ValueError("solver='lp' needs at least one pixel with positive mean flux.")
+        weights = np.ones(1, dtype=np.float64)
+        tv_val = exact_tv_mean(weights, pix_np, step_mask)
+        tv_cold = tv_val
+        n_iter = 0
+        rel_gap = 0.0
+    else:
+        sol = solve_tv_lp(pix_np, t_np, dt_nom, gap_tol=gap_tol)
+        weights = sol.weights
+        tv_val = sol.tv_mean
+        tv_cold = sol.tv_mean_cold
+        n_iter = sol.n_iter
+        rel_gap = sol.rel_gap
+
+    raw_lc = weights @ pix_np
+    inliers = np.ones(n_valid, dtype=bool)
+    denom = float(np.mean(raw_lc))
+    safe_denom = denom if abs(denom) > 1e-30 else 1.0
+    norm_lc = raw_lc / safe_denom
+    return HaloFitResult(
+        weights=weights,
+        norm_flux=norm_lc,
+        raw_flux=raw_lc,
+        inlier_mask=inliers,
+        loss_init=tv_cold,
+        loss_final=tv_val,
+        converged=True,
+        n_steps=n_iter,
+        kkt_gap=rel_gap,
+        fw_gap=float("nan"),
+        exit_reason="lp_optimal",
+        kkt_tol=LP_REL_GAP_TOL,
+        pass1=None,
+    )
+
+
 @in_float64
 def optimise_halo(
     pixels: np.ndarray | jax.Array,
@@ -1482,6 +1550,7 @@ def optimise_halo(
     compute_uncertainty: bool | None = None,
     jackknife_blocks: int | None = None,
     gap_tol: float | None = None,
+    solver: Literal["lbfgs", "lp"] | None = None,
     legacy_tv: bool | None = None,
 ) -> HaloFitResult:
     """Optimize physical simplex halo weights in locally scoped float64 precision.
@@ -1513,6 +1582,19 @@ def optimise_halo(
         When ``True``, excludes local flux outliers strictly during weight
         optimization and baseline normalization while evaluating ``raw_flux`` and
         ``norm_flux`` on all input cadences and recording ``inlier_mask``.
+    solver : {'lbfgs', 'lp'}, default 'lbfgs'
+        Optimizer backend. ``'lbfgs'`` minimizes the Charbonnier-smoothed objective
+        on simplex logits. ``'lp'`` solves the exact (unsmoothed) lag-1 total
+        variation linear programme via HiGHS (``scipy.optimize.linprog``); it
+        supports only ``objective='tv'``, ``lag=1``, ``sigclip=False``, and
+        ``compute_uncertainty=False``, honours ``gap_tol``, and ignores the
+        L-BFGS-only knobs (``tau``, ``epsilon``, ``maxiter``, ``rtol``, ``atol``,
+        ``precondition``, ``du_max``, ``memory_size``, ``max_lifts``,
+        ``window_days``, ``sigma_lower``, ``sigma_upper``, ``jackknife_blocks``,
+        and ``w_init``). With ``solver='lp'``, ``loss_init`` and ``loss_final`` are
+        exact unsmoothed mean-``|step|`` TV values, ``kkt_gap`` is the measured
+        relative primal-dual gap against ``kkt_tol=1e-6``, ``n_steps`` is the
+        HiGHS iteration count, and ``fw_gap`` is ``NaN``.
     legacy_tv : bool, optional
         Deprecated compatibility no-op (physical simplex weights are always used).
     """
@@ -1543,6 +1625,7 @@ def optimise_halo(
     eff_unc = cfg.compute_uncertainty if compute_uncertainty is None else bool(compute_uncertainty)
     eff_jk = cfg.jackknife_blocks if jackknife_blocks is None else int(jackknife_blocks)
     eff_gap = cfg.gap_tol if gap_tol is None else float(gap_tol)
+    eff_solver = cfg.solver if solver is None else solver
 
     if isinstance(eff_maxiter, bool) or eff_maxiter < 1:
         raise ValueError(f"maxiter must be an integer >= 1, got {eff_maxiter!r}.")
@@ -1554,6 +1637,33 @@ def optimise_halo(
         raise ValueError(f"memory_size must be an integer >= 1, got {eff_mem!r}.")
     if isinstance(eff_lifts, bool) or eff_lifts < 0:
         raise ValueError(f"max_lifts must be an integer >= 0, got {eff_lifts!r}.")
+    if eff_solver not in ("lbfgs", "lp"):
+        raise ValueError(f"solver must be 'lbfgs' or 'lp', got {eff_solver!r}.")
+
+    if eff_solver == "lp":
+        raw_lag = cfg.lag if lag is None else lag
+        raw_sigclip = cfg.sigclip if sigclip is None else sigclip
+        raw_unc = cfg.compute_uncertainty if compute_uncertainty is None else compute_uncertainty
+        if not (isinstance(eff_obj, str) and eff_obj == "tv"):
+            raise ValueError(
+                f"solver='lp' supports only objective='tv' (got {eff_obj!r}); use solver='lbfgs'."
+            )
+        if isinstance(raw_lag, bool) or raw_lag != 1:
+            raise ValueError(
+                f"solver='lp' supports only lag=1 (got {raw_lag!r}); use solver='lbfgs'."
+            )
+        if bool(raw_sigclip):
+            raise ValueError(
+                f"solver='lp' supports only sigclip=False (got {raw_sigclip!r}); "
+                "use solver='lbfgs'."
+            )
+        if bool(raw_unc):
+            raise ValueError(
+                f"solver='lp' supports only compute_uncertainty=False (got {raw_unc!r}); "
+                "use solver='lbfgs'."
+            )
+        pix_np, t_np, dt_nom = _validate_inputs(pixels, times, 1, "tv")
+        return _optimise_halo_lp(pix_np, t_np, dt_nom, gap_tol=eff_gap)
 
     obj_name, obj_fn = resolve_objective(eff_obj)
     pix_np, t_np, dt_nom = _validate_inputs(pixels, times, eff_lag, obj_name)
