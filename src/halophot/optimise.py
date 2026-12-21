@@ -13,7 +13,7 @@ import numpy as np
 from astropy.stats import mad_std, sigma_clip
 
 from ._precision import in_float64
-from .lp import LP_REL_GAP_TOL, solve_tv_lp
+from .lp import LP_REL_GAP_TOL, _unit_mean_flux, solve_tv_lp
 from .objectives import compute_step_mask, normalized_flux, resolve_objective
 from .simplex import initial_logits, logits_to_weights
 
@@ -38,6 +38,9 @@ class OptimConfig:
     to ``exp(1.5)`` ~ 4.5x), ``memory_size = 20`` sets the L-BFGS secant history
     depth, and ``max_lifts = 6`` bounds mid-run coordinate-lifting passes for
     KKT-violating deeply suppressed pixels.
+
+    ``solver`` picks the optimizer: ``"lbfgs"`` (default) or the exact ``"lp"``,
+    whose restrictions are listed under ``solver`` in :func:`optimise_halo`.
     """
 
     objective: str | Callable[..., Any] = "tv"
@@ -125,8 +128,10 @@ class HaloFitResult:
     (unsmoothed) mean-``|step|`` total variation rather than the
     Charbonnier-smoothed value reported by ``solver="lbfgs"`` (so loss values
     are not directly comparable across solvers), ``kkt_gap`` is the measured
-    relative primal-dual gap against ``kkt_tol = 1e-6``, ``n_steps`` is the
-    HiGHS iteration count, and ``fw_gap`` is ``NaN``.
+    relative primal-dual gap and ``kkt_tol`` is
+    :data:`~halophot.lp.LP_REL_GAP_TOL` (``1e-6``), ``n_steps`` is the HiGHS
+    iteration count, ``fw_gap`` is ``NaN``, every cadence is an inlier, and
+    ``pass1`` is ``None``.
 
     ``converged``, ``n_steps``, ``kkt_gap``, ``kkt_tol``, ``exit_reason``,
     ``loss_init`` and ``loss_final`` describe the pass that produced
@@ -1475,6 +1480,56 @@ def orbit_block_jackknife(
     return np.sqrt(np.maximum(var_jk, 0.0)), w_jk
 
 
+def _lp_option_error(
+    *,
+    objective: Any = "tv",
+    lag: Any = 1,
+    sigclip: Any = False,
+    compute_uncertainty: Any = False,
+    superpixels: str = "none",
+    cli: bool = False,
+) -> str | None:
+    """Return why ``solver="lp"`` cannot run with these options, or ``None`` if it can.
+
+    The single rule set for the exact solver, used by :func:`optimise_halo`,
+    :func:`halophot.superpixels.validate_superpixel_mode` and the ``halo`` command
+    line, so the three cannot drift apart. Options are checked in the order
+    superpixels, objective, lag, sigclip, compute_uncertainty, and the first one
+    the exact solver does not support is reported. ``cli=True`` names the options
+    by their command-line flags instead of their keyword arguments.
+    """
+    if superpixels != "none":
+        if cli:
+            return (
+                "The exact solver (--solver lp) does not support --superpixels contained yet; "
+                "use --solver lbfgs (the default) or --superpixels none."
+            )
+        return (
+            "The exact solver (solver='lp') does not support superpixels='contained' yet; "
+            "use solver='lbfgs' (the default) or superpixels='none'."
+        )
+
+    def unsupported(name: str, value: Any, keyword: str, flag: str) -> str:
+        if cli:
+            return f"--solver lp supports only {flag} (got {name}={value!r}); use --solver lbfgs."
+        return f"solver='lp' supports only {keyword} (got {value!r}); use solver='lbfgs'."
+
+    if not (isinstance(objective, str) and objective == "tv"):
+        return unsupported("objective", objective, "objective='tv'", "--objective tv")
+    if isinstance(lag, bool) or lag != 1:
+        return unsupported("lag", lag, "lag=1", "--lag 1")
+    if bool(sigclip):
+        return unsupported("sigclip", sigclip, "sigclip=False", "--no-sigclip")
+    if bool(compute_uncertainty):
+        return unsupported(
+            "uncertainty",
+            compute_uncertainty,
+            "compute_uncertainty=False",
+            "running without --uncertainty",
+        )
+    return None
+
+
 def _optimise_halo_lp(
     pix_np: np.ndarray,
     t_np: np.ndarray,
@@ -1485,15 +1540,11 @@ def _optimise_halo_lp(
     """Solve the exact unsmoothed lag-1 TV objective via HiGHS LP into ``HaloFitResult``."""
     sol = solve_tv_lp(pix_np, t_np, dt_nom, gap_tol=gap_tol)
     raw_lc = sol.weights @ pix_np
-    inliers = np.ones(pix_np.shape[1], dtype=bool)
-    denom = float(np.mean(raw_lc))
-    safe_denom = denom if abs(denom) > 1e-30 else 1.0
-    norm_lc = raw_lc / safe_denom
     return HaloFitResult(
         weights=sol.weights,
-        norm_flux=norm_lc,
+        norm_flux=_unit_mean_flux(raw_lc),
         raw_flux=raw_lc,
-        inlier_mask=inliers,
+        inlier_mask=np.ones(pix_np.shape[1], dtype=bool),
         loss_init=sol.tv_mean_cold,
         loss_final=sol.tv_mean,
         converged=True,
@@ -1566,16 +1617,15 @@ def optimise_halo(
     solver : {'lbfgs', 'lp'}, default 'lbfgs'
         Optimizer backend. ``'lbfgs'`` minimizes the Charbonnier-smoothed objective
         on simplex logits. ``'lp'`` solves the exact (unsmoothed) lag-1 total
-        variation linear programme via HiGHS (``scipy.optimize.linprog``); it
-        supports only ``objective='tv'``, ``lag=1``, ``sigclip=False``, and
-        ``compute_uncertainty=False``, honours ``gap_tol``, and ignores the
-        L-BFGS-only knobs (``tau``, ``epsilon``, ``maxiter``, ``rtol``, ``atol``,
-        ``precondition``, ``du_max``, ``memory_size``, ``max_lifts``,
-        ``window_days``, ``sigma_lower``, ``sigma_upper``, ``jackknife_blocks``,
-        and ``w_init``). With ``solver='lp'``, ``loss_init`` and ``loss_final`` are
-        exact unsmoothed mean-``|step|`` TV values, ``kkt_gap`` is the measured
-        relative primal-dual gap against ``kkt_tol=1e-6``, ``n_steps`` is the
-        HiGHS iteration count, and ``fw_gap`` is ``NaN``.
+        variation linear programme via HiGHS (``scipy.optimize.linprog``; the
+        formulation is in :mod:`halophot.lp`); it supports only
+        ``objective='tv'``, ``lag=1``, ``sigclip=False``, and
+        ``compute_uncertainty=False`` (any other value raises ``ValueError``),
+        honours ``gap_tol``, and ignores the L-BFGS-only knobs (``tau``,
+        ``epsilon``, ``maxiter``, ``rtol``, ``atol``, ``precondition``,
+        ``du_max``, ``memory_size``, ``max_lifts``, ``window_days``,
+        ``sigma_lower``, ``sigma_upper``, ``jackknife_blocks``, and ``w_init``).
+        The diagnostics it returns are described in :class:`HaloFitResult`.
     legacy_tv : bool, optional
         Deprecated compatibility no-op (physical simplex weights are always used).
     """
@@ -1622,27 +1672,18 @@ def optimise_halo(
         raise ValueError(f"solver must be 'lbfgs' or 'lp', got {eff_solver!r}.")
 
     if eff_solver == "lp":
-        raw_lag = cfg.lag if lag is None else lag
-        raw_sigclip = cfg.sigclip if sigclip is None else sigclip
-        raw_unc = cfg.compute_uncertainty if compute_uncertainty is None else compute_uncertainty
-        if not (isinstance(eff_obj, str) and eff_obj == "tv"):
-            raise ValueError(
-                f"solver='lp' supports only objective='tv' (got {eff_obj!r}); use solver='lbfgs'."
-            )
-        if isinstance(raw_lag, bool) or raw_lag != 1:
-            raise ValueError(
-                f"solver='lp' supports only lag=1 (got {raw_lag!r}); use solver='lbfgs'."
-            )
-        if bool(raw_sigclip):
-            raise ValueError(
-                f"solver='lp' supports only sigclip=False (got {raw_sigclip!r}); "
-                "use solver='lbfgs'."
-            )
-        if bool(raw_unc):
-            raise ValueError(
-                f"solver='lp' supports only compute_uncertainty=False (got {raw_unc!r}); "
-                "use solver='lbfgs'."
-            )
+        # Check the values as passed (eff_lag etc. are already int/bool-coerced, which
+        # would let lag=True or a truthy non-bool through with a misleading message).
+        lp_error = _lp_option_error(
+            objective=eff_obj,
+            lag=cfg.lag if lag is None else lag,
+            sigclip=cfg.sigclip if sigclip is None else sigclip,
+            compute_uncertainty=(
+                cfg.compute_uncertainty if compute_uncertainty is None else compute_uncertainty
+            ),
+        )
+        if lp_error is not None:
+            raise ValueError(lp_error)
         pix_np, t_np, dt_nom = _validate_inputs(pixels, times, 1, "tv")
         return _optimise_halo_lp(pix_np, t_np, dt_nom, gap_tol=eff_gap)
 

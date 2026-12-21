@@ -31,7 +31,8 @@ from .halo_tools import (
 )
 from .lightcurve import extract_halo_lightcurve
 from .masking import _estimate_target_mag
-from .optimise import cadence_scaled_savgol_window
+from .optimise import _lp_option_error, cadence_scaled_savgol_window
+from .superpixels import SUPERPIXEL_MODES
 
 
 def _parse_float_array(text: str) -> np.ndarray:
@@ -140,8 +141,8 @@ def build_parser() -> ArgumentParser:
         default="lbfgs",
         help=(
             "Exact lag-1 TV via an LP ('lp') or smoothed L-BFGS ('lbfgs', default); 'lp' "
-            "needs --hlsp-fits, --no-sigclip, --objective tv, --lag 1, and no --uncertainty, "
-            "and ignores -maxiter, --random-init, and --analytic"
+            "needs --hlsp-fits, --no-sigclip, --objective tv, --lag 1, --superpixels none and "
+            "no --uncertainty, and ignores -maxiter, --random-init, and --analytic"
         ),
     )
     ap.add_argument(
@@ -323,7 +324,7 @@ def build_parser() -> ArgumentParser:
     )
     ap.add_argument(
         "--superpixels",
-        choices=("none", "contained"),
+        choices=SUPERPIXEL_MODES,
         default="none",
         help="--hlsp-fits mode (TESS 20-s/2-min only): sum saturated columns whose E1 bleed "
         "envelope stays strictly inside the stamp into fixed column superpixels (default: none)",
@@ -490,19 +491,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Run the ``halo`` command-line workflow."""
     ap = build_parser()
     args = ap.parse_args(argv)
-    if args.solver == "lp" and args.superpixels != "none":
-        ap.error("--solver lp does not support --superpixels contained yet.")
     if args.solver == "lp":
         if not args.hlsp_fits:
             ap.error("--solver lp requires --hlsp-fits (legacy CLI mode is unsupported).")
-        if args.sigclip:
-            ap.error("--solver lp requires --no-sigclip.")
-        if args.uncertainty:
-            ap.error("--solver lp cannot be used with --uncertainty.")
-        if args.objective != "tv":
-            ap.error(f"--solver lp requires --objective tv (got {args.objective!r}).")
-        if args.lag != 1:
-            ap.error(f"--solver lp requires --lag 1 (got {args.lag!r}).")
+        # Same rules and wording as the Python API (optimise_halo), spelled as flags.
+        lp_error = _lp_option_error(
+            objective=args.objective,
+            lag=args.lag,
+            sigclip=args.sigclip,
+            compute_uncertainty=args.uncertainty,
+            superpixels=args.superpixels,
+            cli=True,
+        )
+        if lp_error is not None:
+            ap.error(lp_error)
 
     if not exists(args.save_dir):
         raise FileNotFoundError(f"Save directory {args.save_dir!r} does not exist.")

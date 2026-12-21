@@ -87,6 +87,19 @@ _MASK_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fiel
 _OPTIM_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(OptimConfig))
 
 
+def _set_header_card(header: fits.Header, key: str, value: Any, comment: str) -> bool:
+    """Set ``header[key] = (value, comment)`` as a plain Python value; skip non-finite floats.
+
+    Returns whether the card was written (FITS headers cannot hold NaN or inf).
+    """
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return False
+    header[key] = (value, comment)
+    return True
+
+
 def write_lightcurve_fits(
     lc: Any, path: str | os.PathLike[str], weightmap: Any = None, *, overwrite: bool = True
 ) -> Path:
@@ -109,14 +122,8 @@ def write_lightcurve_fits(
         with fits.open(out) as on_disk:
             hdul = fits.HDUList([hdu.copy() for hdu in on_disk])
         changed = False
-        if cards:
-            for key, value in cards.items():
-                if isinstance(value, (float, np.floating)) and not np.isfinite(value):
-                    continue
-                if isinstance(value, np.generic):
-                    value = value.item()
-                hdul[0].header[key] = (value, "halophot pixel eligibility")
-                changed = True
+        for key, value in (cards or {}).items():
+            changed |= _set_header_card(hdul[0].header, key, value, "halophot pixel eligibility")
         if has_sp and _add_superpixel_diagnostics(lc, hdul):
             changed = True
         if changed:
@@ -242,27 +249,21 @@ def _add_superpixel_diagnostics(lc: Any, hdul: fits.HDUList) -> bool:
     if sp_mode != "contained" and sp_report is None:
         return False
 
-    changed = False
+    # Values in lc.meta (e.g. the stitched multi-segment maxima) override the report's own.
     if isinstance(sp_report, SuperpixelReport):
-        for key, (value, comment) in sp_report.header_cards().items():
-            eff_val = meta.get(key, value)
-            if isinstance(eff_val, np.generic):
-                eff_val = eff_val.item()
-            if isinstance(eff_val, float) and not np.isfinite(eff_val):
-                continue
-            hdul[0].header[key] = (eff_val, comment)
-            changed = True
+        sp_cards = [
+            (key, meta.get(key, value), comment)
+            for key, (value, comment) in sp_report.header_cards().items()
+        ]
     else:
-        for key, comment in _SP_HEADER_COMMENTS.items():
-            eff_val = meta.get(key)
-            if eff_val is None:
-                continue
-            if isinstance(eff_val, np.generic):
-                eff_val = eff_val.item()
-            if isinstance(eff_val, float) and not np.isfinite(eff_val):
-                continue
-            hdul[0].header[key] = (eff_val, comment)
-            changed = True
+        sp_cards = [
+            (key, meta[key], comment)
+            for key, comment in _SP_HEADER_COMMENTS.items()
+            if meta.get(key) is not None
+        ]
+    changed = False
+    for key, value, comment in sp_cards:
+        changed |= _set_header_card(hdul[0].header, key, value, comment)
 
     colnames_map = {str(c).lower(): str(c) for c in (getattr(lc, "colnames", ()) or ())}
     table = hdul[1] if len(hdul) > 1 else None
@@ -2737,6 +2738,8 @@ def extract_halo_lightcurve(
         mask_cfg=mask_cfg,
     )
     if mask_cfg.superpixels != "none":
+        # Checked again now that the mission is also read from the FITS headers (the early
+        # check above only sees the TPF attribute); split runs re-enter here per segment.
         validate_superpixel_mode(
             mask_cfg.superpixels,
             mission=aux["mission_val"],

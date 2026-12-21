@@ -114,6 +114,8 @@ _CONTAMINANT_RULES: tuple[str, ...] = ("per_star", "tolerance", "local_contrast"
 
 TESS_SAT_RATE_E_PER_S: float = 1.5e5 / 2.0  # 7.5e4 e-/s (Vanderspek et al. 2018)
 KEPLER_SAT_RATE_E_PER_S: float = 1.0e6 / 6.02  # 1.661e5 e-/s (Van Cleve & Caldwell 2016)
+#: Accepted values of ``MaskConfig.superpixels`` (re-exported by :mod:`halophot.superpixels`).
+SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained")
 
 _DETECTOR_PRF_SIGMA_PIX: float = float(0.5 / (math.sqrt(2.0) * erfinv(math.sqrt(0.5))))
 _OPTICAL_CORE_SIGMA_ARCSEC: float = 2.0
@@ -203,7 +205,7 @@ class MaskConfig:
 
     def __post_init__(self) -> None:
         mode = str(self.superpixels).strip().lower()
-        if mode not in ("none", "contained"):
+        if mode not in SUPERPIXEL_MODES:
             raise ValueError(
                 f"MaskConfig.superpixels must be 'none' or 'contained', got {self.superpixels!r}."
             )

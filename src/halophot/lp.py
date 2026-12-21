@@ -1,12 +1,35 @@
 """Exact linear-programme (LP) solver for the unsmoothed lag-1 total-variation objective.
 
-Via the Charnes-Cooper change of variables, minimizing the unsmoothed lag-1 total
-variation of the unit-mean light curve ``f = (w @ P) / mean(w @ P)`` over physical
-simplex weights ``w >= 0``, ``sum(w) = 1`` in the positive-mean-flux regime reduces
-to a linear programme in flux-share coordinates. Solving its dual with HiGHS interior
-point (``scipy.optimize.linprog(..., method="highs-ipm")``, crossover enabled) recovers
-the primal flux shares from the inequality marginals in a fraction of the primal memory
-and runtime, together with a certified primal-dual optimality gap.
+The problem
+-----------
+For pixel time series ``P`` of shape ``(M, N)`` and simplex weights ``w``
+(``w >= 0``, ``sum(w) = 1``), the light curve is ``f = (w @ P) / mean(w @ P)``
+and the objective is the mean absolute lag-1 step over the ``S`` gap-safe steps
+``idx`` (from :func:`~halophot.objectives.compute_step_mask`)::
+
+    TV(w) = (1/S) * sum_k |f[idx[k] + 1] - f[idx[k]]|
+
+How it becomes an LP (names as in :func:`solve_tv_lp`)
+------------------------------------------------------
+Let ``pb[i] = mean(P[i])``, ``scale[i] = |pb[i]|``, ``sgn[i] = sign(pb[i])``
+(``scale = 1`` and ``sgn = +1`` where ``|pb| <= 1e-30``) and ``Q = P / scale[:, None]``.
+For weights with ``mean(w @ P) > 0``, the Charnes-Cooper substitution
+``z[i] = scale[i] * w[i] / mean(w @ P)`` (flux shares) gives ``f = z @ Q`` and turns
+the mean normalisation into the linear constraint ``sgn @ z = 1``, ``z >= 0``.
+With ``dt_mat[i, k] = Q[i, idx[k] + 1] - Q[i, idx[k]]`` the problem is the LP::
+
+    minimise  sum_k |(z @ dt_mat)[k]|   subject to  z >= 0,  sgn @ z = 1.
+
+Its dual, solved here because it is smaller (``S + 1`` variables, ``M`` rows), is::
+
+    maximise  lam   subject to  -dt_mat @ u + sgn * lam <= 0,  -1 <= u[k] <= 1.
+
+HiGHS interior point (``scipy.optimize.linprog(..., method="highs-ipm")``, with
+crossover) returns the multipliers of the ``M`` inequality rows, which are ``z``;
+the weights are ``w = (z / scale) / sum(z / scale)``. The dual optimum ``lam / S``
+is a certified lower bound on ``TV``, so ``rel_gap`` says how far the returned
+weights can be from optimal; a solution is accepted only if
+``rel_gap <= LP_REL_GAP_TOL``.
 """
 
 from __future__ import annotations
@@ -25,7 +48,17 @@ __all__ = [
     "solve_tv_lp",
 ]
 
+#: Largest accepted relative primal-dual gap of an LP solution (reported as ``HALOKTOL``).
 LP_REL_GAP_TOL: float = 1e-6
+
+
+def _unit_mean_flux(raw: np.ndarray) -> np.ndarray:
+    """Return ``raw / mean(raw)``, dividing by 1 instead when ``|mean(raw)| <= 1e-30``.
+
+    The same zero guard as :func:`halophot.objectives.normalized_flux`.
+    """
+    mean_f = float(np.mean(raw))
+    return raw / (mean_f if abs(mean_f) > 1e-30 else 1.0)
 
 
 @dataclass(frozen=True)
@@ -70,9 +103,8 @@ class LPSolution:
 def exact_tv_mean(weights: np.ndarray, pixels: np.ndarray, step_mask: np.ndarray) -> float:
     """Return mean ``|f[j+1] - f[j]|`` over ``step_mask`` for ``f = (w @ P) / mean(w @ P)``.
 
-    The mean normalization uses the same ``1e-30`` zero guard as
-    :func:`halophot.objectives.normalized_flux` (dividing by ``1.0`` when
-    ``abs(mean(w @ P)) <= 1e-30``).
+    The mean normalisation divides by 1 instead when ``|mean(w @ P)| <= 1e-30``,
+    the same zero guard as :func:`halophot.objectives.normalized_flux`.
 
     Parameters
     ----------
@@ -91,10 +123,7 @@ def exact_tv_mean(weights: np.ndarray, pixels: np.ndarray, step_mask: np.ndarray
     w_arr = np.asarray(weights, dtype=np.float64)
     p_arr = np.asarray(pixels, dtype=np.float64)
     mask = np.asarray(step_mask, dtype=bool)
-    raw = w_arr @ p_arr
-    mean_f = float(np.mean(raw))
-    safe_mean = mean_f if abs(mean_f) > 1e-30 else 1.0
-    flux = raw / safe_mean
+    flux = _unit_mean_flux(w_arr @ p_arr)
     diffs = np.abs(flux[1:] - flux[:-1])[mask]
     return float(np.mean(diffs)) if diffs.size > 0 else 0.0
 
@@ -108,9 +137,10 @@ def solve_tv_lp(
 ) -> LPSolution:
     """Exact minimizer of the lag-1 total variation of the unit-mean light curve.
 
-    Solves the dual of the Charnes-Cooper linear programme with HiGHS interior point
-    (``method="highs-ipm"``) and maps the dual row multipliers back to physical
-    simplex weights over the rows of ``pixels``.
+    Solves the dual linear programme set out in the :mod:`halophot.lp` module
+    docstring with HiGHS interior point and maps its row multipliers back to
+    physical simplex weights over the rows of ``pixels``. With ``M = 1`` no LP is
+    solved: the single weight is 1.
 
     Parameters
     ----------
@@ -192,12 +222,13 @@ def solve_tv_lp(
         w_cold = np.full(m_pix, 1.0 / float(m_pix), dtype=np.float64)
     tv_mean_cold = exact_tv_mean(w_cold, p_arr, ok)
 
+    # Notation as in the module docstring.
     scale = np.where(np.abs(pb) > 1e-30, np.abs(pb), 1.0)
     sgn = np.where((pb >= 0.0) | (np.abs(pb) <= 1e-30), 1.0, -1.0)
     q_mat = p_arr / scale[:, None]
-    # D is (S, M) with D[k, i] = Q[i, idx[k] + 1] - Q[i, idx[k]]; dt_mat is D^T of shape (M, S).
-    dt_mat = q_mat[:, idx + 1] - q_mat[:, idx]
+    dt_mat = q_mat[:, idx + 1] - q_mat[:, idx]  # (M, S)
 
+    # Dual variables x = (u[0], ..., u[S-1], lam); linprog minimises c_vec @ x = -lam.
     c_vec = np.zeros(s_steps + 1, dtype=np.float64)
     c_vec[-1] = -1.0
     a_ub = np.hstack([-dt_mat, sgn[:, None]])
@@ -214,6 +245,7 @@ def solve_tv_lp(
     if marginals is None:
         raise RuntimeError("HiGHS did not return inequality marginals.")
 
+    # linprog reports the multipliers of "<=" rows as non-positive numbers; z is minus them.
     z = np.clip(-np.asarray(marginals, dtype=np.float64), 0.0, None)
     w_unnorm = z / scale
     w_sum = float(np.sum(w_unnorm))
