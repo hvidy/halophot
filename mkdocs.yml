@@ -1,6 +1,17 @@
 site_name: halophot
 nav:
     - Home: index.md
+    - Installation: install.md
+    - 'Which options should I use?': choosing-options.md
+    - 'Solvers and diagnostics': solvers.md
+    - 'Contained-column superpixels': superpixels.md
+    - 'Pixel eligibility and masking': eligibility.md
+    - Outputs: outputs.md
+    - 'Command line': cli.md
+    - 'Custom objectives': objectives.md
+    - HPC: hpc.md
+    - 'Migrating from v1': migrating.md
+    - 'API reference': api.md
     - 'Examples':
         - aldebaran: notebooks/aldebaran.ipynb
 
@@ -18,3 +29,6 @@ plugins:
           options:
             docstring_style: "numpy"
             show_source: false
+
+markdown_extensions:
+  - admonition
