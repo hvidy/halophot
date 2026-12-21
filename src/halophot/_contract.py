@@ -34,7 +34,14 @@ _LC_COLS = (
 )
 
 class PixelQuality(IntFlag):
-    """Spatial pixel-quality bitmask stored in ``PIXEL_QUALITY`` (``uint16``)."""
+    """Spatial pixel-quality bitmask stored in ``PIXEL_QUALITY`` (``uint16``).
+
+    ``STRAP_COL`` (1): CCD metal-strap column; ``SAT_BLEED`` (2): saturated or
+    bleed-trail pixel; ``SMEAR_UNRESOLVED`` (4): the smear correction could not be
+    resolved there; ``SOURCE_MASK`` (8): masked as a source; ``BKG_USED`` (16): used
+    to estimate the background. ``halophot`` drops pixels with the bits in
+    ``halophot.masking.DEFAULT_EXCLUDE_QUALITY`` (all but ``STRAP_COL``).
+    """
     NONE = 0
     STRAP_COL = 1 << 0
     SAT_BLEED = 1 << 1
@@ -488,10 +495,18 @@ def _read_lc_ext(obj: Any, ext: str, col: str | None = None, cards=()):
                     return found
         return None
 def read_weightmap(obj: Any) -> np.ndarray | None:
-    """Read 2D ``(ny, nx)`` or 3D ``(n_seg, ny, nx)`` ``WEIGHTMAP``."""
+    """Read the pixel-weight map ``WEIGHTMAP`` from a light curve, ``HDUList`` or FITS path.
+
+    Returns a 2D ``(ny, nx)`` array, or a 3D ``(n_seg, ny, nx)`` array when the light
+    curve was split into segments, or ``None`` if there is none.
+    """
     return _read_lc_ext(obj, "WEIGHTMAP")
 def read_weightmap_err(obj: Any) -> np.ndarray | None:
-    """Read 2D or 3D ``WEIGHTMAP_ERR`` from a light curve or FITS file."""
+    """Read the weight uncertainty map ``WEIGHTMAP_ERR`` from a light curve or FITS file.
+
+    Same shape as :func:`read_weightmap`; ``None`` unless the light curve was made with
+    ``compute_uncertainty=True``.
+    """
     return _read_lc_ext(obj, "WEIGHTMAP_ERR")
 def read_split_times(obj: Any) -> np.ndarray | None:
     """Read 1D ``SPLIT_TIMES`` from a light curve, ``HDUList``, or FITS path."""

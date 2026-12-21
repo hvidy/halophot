@@ -64,7 +64,14 @@ _CONTEXT_KEYS: tuple[str, ...] = (
 def register_objective(
     name: str,
 ) -> Callable[[Callable[..., jax.Array]], Callable[..., jax.Array]]:
-    """Register a JAX objective callable under ``name`` in :data:`OBJECTIVES`."""
+    """Register a JAX objective callable under ``name`` in :data:`OBJECTIVES`.
+
+    Use as a decorator. The function takes the unit-mean light curve ``flux`` and may
+    also request any of the keyword arguments ``step_mask``, ``weights``, ``pixels``,
+    ``times``, ``dt_nom`` and ``lag``; it returns a scalar to minimise. Once registered,
+    ``objective="name"`` works in :func:`~halophot.optimise_halo` and
+    :func:`~halophot.extract_halo_lightcurve`.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"Objective name must be a non-empty string, got {name!r}.")
 

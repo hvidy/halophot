@@ -33,14 +33,57 @@ __all__ = [
 class OptimConfig:
     """Configuration for :func:`optimise_halo`.
 
-    ``du_max = 1.5`` caps per-iteration infinity-norm logit steps to
-    ``||Delta u||_inf <= 1.5`` (bounding single-step unnormalized weight changes
-    to ``exp(1.5)`` ~ 4.5x), ``memory_size = 20`` sets the L-BFGS secant history
-    depth, and ``max_lifts = 6`` bounds mid-run coordinate-lifting passes for
-    KKT-violating deeply suppressed pixels.
+    Every field can also be passed to :func:`optimise_halo` or
+    :func:`~halophot.extract_halo_lightcurve` as a keyword argument of the same name.
 
-    ``solver`` picks the optimizer: ``"lbfgs"`` (default) or the exact ``"lp"``,
-    whose restrictions are listed under ``solver`` in :func:`optimise_halo`.
+    Parameters
+    ----------
+    objective : str or callable, default ``"tv"``
+        Name in :data:`~halophot.OBJECTIVES` or a JAX function of the unit-mean light curve.
+    lag : int, default 1
+        Lag of the difference the objective penalises.
+    tau : float or None
+        Decay scale (in lags) of the ``"tv_exp"`` objective's exponential lag
+        weighting; defaults to ``lag``.
+    epsilon : float, default 1e-2
+        Charbonnier smoothing, relative to the median initial absolute step
+        (``eps_eff = epsilon * median(|df_init|)``). Used only by the default solver.
+    maxiter : int, default 500
+        Maximum L-BFGS steps. Ignored by ``solver="lp"``. Raising it usually does not
+        make a long light curve reach the KKT tolerance.
+    rtol, atol : float
+        Relative and absolute tolerances of the L-BFGS stopping tests: they set the
+        KKT tolerance (``kkt_tol``) and the stagnation test. Ignored by ``solver="lp"``.
+    precondition : bool, default True
+        Diagonal preconditioning of the logits.
+    du_max : float, default 1.5
+        Caps per-iteration infinity-norm logit steps to ``||Delta u||_inf <= du_max``
+        (bounding single-step unnormalised weight changes to ``exp(du_max)`` ~ 4.5x).
+    memory_size : int, default 20
+        L-BFGS secant history depth.
+    max_lifts : int, default 6
+        Bound on mid-run coordinate-lifting passes for KKT-violating, deeply
+        suppressed pixels.
+    sigclip : bool, default False
+        Exclude local flux outliers from the weight fit and record them in
+        ``inlier_mask``. The fit then runs twice (pass 1, then pass 2 on the
+        inlier cadences). Not supported by ``solver="lp"``. The command-line
+        tool turns it on by default; this field does not.
+    window_days, sigma_lower, sigma_upper : float
+        Sigma-clipping window (days) and the lower and upper thresholds in
+        robust sigma (defaults 0.02, 10 and 3).
+    compute_uncertainty : bool, default False
+        Orbit block-jackknife uncertainties on the weights (``weight_std``,
+        ``jackknife_weights``). Not supported by ``solver="lp"``.
+    jackknife_blocks : int, default 4
+        Number of blocks for the jackknife.
+    gap_tol : float, default 0.25
+        A step whose time difference differs from ``lag`` times the nominal
+        cadence spacing by more than ``gap_tol`` of that spacing straddles a
+        gap and is left out of the objective.
+    solver : {"lbfgs", "lp"}, default ``"lbfgs"``
+        ``"lbfgs"`` is the default smoothed-objective solver; ``"lp"`` is the
+        opt-in exact solver of the lag-1 total variation. See :func:`optimise_halo`.
     """
 
     objective: str | Callable[..., Any] = "tv"
