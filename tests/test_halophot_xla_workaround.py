@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-import jax
+import pytest
 
 from halophot import (
     _CPU_SCHEDULER_FLAG,
+    _apply_cpu_scheduler_workaround,
     _jax_release,
     _xla_flags_with_cpu_scheduler_workaround,
 )
@@ -18,23 +20,34 @@ from halophot import (
 FLAG = f"--{_CPU_SCHEDULER_FLAG}=false"
 
 
-def test_flag_is_added_for_jax_010_and_older() -> None:
-    assert _xla_flags_with_cpu_scheduler_workaround(None, "0.10.2") == FLAG
-    assert _xla_flags_with_cpu_scheduler_workaround("", "0.9.0") == FLAG
+def _affected(jaxlib_version: str) -> bool:
+    return (0, 4, 30) <= _jax_release(jaxlib_version) < (0, 11)
+
+
+def test_flag_is_added_only_for_jaxlib_that_knows_it_and_is_older_than_011() -> None:
+    for version in ("0.4.30", "0.9.0", "0.10.2"):
+        assert _xla_flags_with_cpu_scheduler_workaround(None, version) == FLAG
     other = "--xla_cpu_enable_fast_math=false"
     added = _xla_flags_with_cpu_scheduler_workaround(other, "0.10.2")
     assert added == f"{other} {FLAG}"
 
 
-def test_newer_jax_is_left_alone() -> None:
-    for version in ("0.11.0", "0.12.1", "1.0.0", "0.11.dev20260101"):
+def test_other_jaxlib_versions_are_left_alone() -> None:
+    # 0.4.29 and older abort on the unknown flag; an unreadable version is not trusted.
+    for version in ("0.4.29", "0.4.20", "", "0.11.0", "0.12.1", "1.0.0", "0.11.dev20260101"):
         assert _xla_flags_with_cpu_scheduler_workaround(None, version) is None
 
 
-def test_a_flag_the_user_already_set_is_never_overridden() -> None:
-    for value in ("true", "false"):
-        mine = f"--{_CPU_SCHEDULER_FLAG}={value}"
+def test_a_scheduler_the_user_already_chose_is_never_overridden() -> None:
+    for mine in (
+        f"--{_CPU_SCHEDULER_FLAG}=true",
+        f"--{_CPU_SCHEDULER_FLAG}=false",
+        f"--{_CPU_SCHEDULER_FLAG}",
+        "--xla_cpu_scheduler_type=CPU_SCHEDULER_TYPE_CONCURRENCY_OPTIMIZED",
+    ):
         assert _xla_flags_with_cpu_scheduler_workaround(mine, "0.10.2") is None
+    path = f"--xla_dump_to=/tmp/{_CPU_SCHEDULER_FLAG}"
+    assert _xla_flags_with_cpu_scheduler_workaround(path, "0.10.2") == f"{path} {FLAG}"
 
 
 def test_version_strings_are_parsed_leniently() -> None:
@@ -43,10 +56,28 @@ def test_version_strings_are_parsed_leniently() -> None:
     assert _jax_release("0.11rc1") == (0, 11)
 
 
-def test_the_flag_reaches_the_environment_on_affected_jax() -> None:
-    if _jax_release(jax.__version__) >= (0, 11):
-        return
-    assert _CPU_SCHEDULER_FLAG in os.environ.get("XLA_FLAGS", "")
+@pytest.mark.parametrize("version", [None, "0.4.29", "0.4.30", "0.10.2", "0.11.2", "0.12.0"])
+@pytest.mark.parametrize("before", [None, "--xla_cpu_enable_fast_math=false"])
+def test_apply_edits_the_environment_by_jaxlib_version(
+    monkeypatch: pytest.MonkeyPatch, version: str | None, before: str | None
+) -> None:
+    def fake_version(name: str) -> str:
+        assert name == "jaxlib"
+        if version is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    monkeypatch.setenv("XLA_FLAGS", before or "")
+    if before is None:
+        monkeypatch.delenv("XLA_FLAGS")
+
+    _apply_cpu_scheduler_workaround()
+
+    if version is not None and _affected(version):
+        assert os.environ["XLA_FLAGS"] == (f"{before} {FLAG}" if before else FLAG)
+    else:
+        assert os.environ.get("XLA_FLAGS") == before
 
 
 def _flags_after_bare_import(xla_flags: str | None) -> str:
@@ -66,10 +97,10 @@ def _flags_after_bare_import(xla_flags: str | None) -> str:
     return out.stdout.strip()
 
 
-def test_bare_import_keeps_user_flags_and_does_not_import_jax() -> None:
+def test_bare_import_sets_the_flag_only_on_affected_jaxlib_and_does_not_import_jax() -> None:
+    affected = _affected(importlib.metadata.version("jaxlib"))
+    assert _flags_after_bare_import(None) == (FLAG if affected else "")
     mine = f"--{_CPU_SCHEDULER_FLAG}=true"
     assert _flags_after_bare_import(mine) == mine
     other = "--xla_cpu_enable_fast_math=false"
-    after = _flags_after_bare_import(other)
-    assert after.startswith(other)
-    assert (FLAG in after) == (_jax_release(jax.__version__) < (0, 11))
+    assert _flags_after_bare_import(other) == (f"{other} {FLAG}" if affected else other)

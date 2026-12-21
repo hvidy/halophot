@@ -15,14 +15,21 @@ __version__ = "2.0.2"
 # It can deadlock in the XLA CPU runtime when the intra-op thread pool has 2 or 3
 # threads, which a 2- or 3-core machine gets: the host waits forever in
 # ``jax.device_get`` while a compiled kernel runs (pool sizes 1, 4, 6 and 8 and
-# JAX 0.12 are fine). Turning off XLA's concurrency-optimized CPU scheduler avoids it.
-# The flag is read when JAX starts its CPU backend, so it only takes effect if it is
-# in ``XLA_FLAGS`` before the first JAX computation in the process (importing jax is
-# fine); if JAX has already computed something before ``halophot`` is imported, set
-# the flag in the environment yourself. A per-kernel ``compiler_options`` setting does
-# not reach it. The JAX version is read from the package metadata so that a bare
+# JAX 0.12 are fine; 0.11 was not tested and is left alone). Turning off XLA's
+# concurrency-optimized CPU scheduler avoids it. The flag is read when JAX starts its
+# CPU backend, so it only takes effect if it is in ``XLA_FLAGS`` before the first JAX
+# computation in the process (importing jax is fine); if JAX has already computed
+# something before ``halophot`` is imported, set the flag in the environment yourself.
+# A per-kernel ``compiler_options`` setting does not reach it.
+#
+# XLA aborts the process on a flag it does not know, and jaxlib first knows this one
+# in 0.4.30 (0.4.29 and earlier abort), which jax>=0.4.30 alone does not guarantee.
+# The jaxlib version is read from the package metadata so that a bare
 # ``import halophot`` stays lazy and does not import jax.
 _CPU_SCHEDULER_FLAG = "xla_cpu_enable_concurrency_optimized_scheduler"
+# Either of these already set by the user means leave the scheduler alone (the first
+# is a deprecated alias that would overwrite the second).
+_USER_SCHEDULER_PATTERN = rf"(?:^|\s)--(?:{_CPU_SCHEDULER_FLAG}|xla_cpu_scheduler_type)(?:=|\s|$)"
 
 
 def _jax_release(version: str) -> tuple[int, ...]:
@@ -35,26 +42,29 @@ def _jax_release(version: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def _xla_flags_with_cpu_scheduler_workaround(xla_flags: str | None, jax_version: str) -> str | None:
+def _xla_flags_with_cpu_scheduler_workaround(
+    xla_flags: str | None, jaxlib_version: str
+) -> str | None:
     """Return ``XLA_FLAGS`` with the small-pool deadlock workaround added, or ``None``.
 
-    ``None`` means leave the environment alone: JAX is 0.11 or newer, or the caller
-    already set the flag (to either value), which we never override.
+    ``None`` means leave the environment alone: jaxlib is outside ``[0.4.30, 0.11)``
+    (or its version cannot be read), or the caller already chose a CPU scheduler,
+    which we never override.
     """
-    if _jax_release(jax_version) >= (0, 11):
+    if not (0, 4, 30) <= _jax_release(jaxlib_version) < (0, 11):
         return None
     current = xla_flags or ""
-    if _CPU_SCHEDULER_FLAG in current:
+    if re.search(_USER_SCHEDULER_PATTERN, current):
         return None
     return f"{current} --{_CPU_SCHEDULER_FLAG}=false".strip()
 
 
 def _apply_cpu_scheduler_workaround() -> None:
     try:
-        jax_version = importlib.metadata.version("jax")
-    except importlib.metadata.PackageNotFoundError:  # pragma: no cover
+        jaxlib_version = importlib.metadata.version("jaxlib")
+    except importlib.metadata.PackageNotFoundError:
         return
-    new = _xla_flags_with_cpu_scheduler_workaround(os.environ.get("XLA_FLAGS"), jax_version)
+    new = _xla_flags_with_cpu_scheduler_workaround(os.environ.get("XLA_FLAGS"), jaxlib_version)
     if new is not None:
         os.environ["XLA_FLAGS"] = new
 
