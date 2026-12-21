@@ -12,17 +12,28 @@ Tim White, Benjamin Pope, Jonatan Rudrasingam
 
 ## Installation
 
-Simply run
+**`pip install halophot` installs the old v1 package from PyPI** (last release 0.7.6.1), which does not have the API documented here. Install from GitHub; the `dev` branch has everything described in these docs (the `stable` branch is the v2.0.1 release):
 
 ```bash
-pip install halophot
+pip install "git+https://github.com/hvidy/halophot.git@dev"
 ```
 
-or clone this repository, enter the directory, and run
+or clone this repository, check out `dev`, and run
 
 ```bash
-pip install -e .
+pip install -e ".[dev]"
 ```
+
+Use **Python 3.12 or newer**. Python 3.11 is declared supported, but JAX 0.11 and later need 3.12; on 3.11 pip installs JAX 0.10.x, where a thread pool of 2 or 3 workers running halophot in one process can deadlock in JAX's CPU runtime. Run one extraction per process instead.
+
+For very bright *TESS* stars, prepare the target pixel files with the companion packages [`mundey`](https://github.com/hvidy/mundey) (smear and bleed recalibration) and [`tessbkgd`](https://github.com/hvidy/tessbkgd) (background subtraction), installed from their `dev` branches:
+
+```bash
+pip install "git+https://github.com/hvidy/mundey.git@dev"
+pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
+```
+
+`sippy` is a separate package, kept in a private repository; it is not needed for anything described here. Details: [docs/install.md](docs/install.md).
 
 ## K2 and TESS Halo Photometry
 
@@ -30,152 +41,67 @@ This package implements Total Variation (TV) halo photometry for *Kepler*/*K2* a
 
 We minimize an objective (by default 1st-order smooth Charbonnier total variation) of a normalized light curve formed as a non-negative weighted sum of unsaturated halo pixels, $w \in \Delta^{M-1}$ ($w_i \ge 0$, $\sum_i w_i = 1$), parameterized directly via symmetric zero-mean softmax logits. This removes pointing-jitter and scattered-light systematics cleanly for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
 
-## Basic usage
+## Quickstart
 
-### Extracting a halo light curve
+`halophot.extract_halo_lightcurve` accepts a `lightkurve.TargetPixelFile`, a FITS path, or a raw 3D `(N_cad, ny, nx)` array, and returns a `HaloLightCurve` (a `lightkurve.LightCurve` subclass) whose `.to_fits()` writes a `HALOCVER = 1` file with the weight map and solver diagnostics. The example below uses a small synthetic stamp, so it runs without any data:
 
-`halophot.extract_halo_lightcurve` accepts a `lightkurve.TargetPixelFile`, a FITS path, or a raw 3D `(N_cad, ny, nx)` NumPy array, and returns a `HaloLightCurve` (`KeplerLightCurve` / `TessLightCurve` subclass) whose `.to_fits()` preserves all `HALOCVER = 1` extensions (`WEIGHTMAP`, `WEIGHTMAP_ERR`, `SPLIT_TIMES`, `SEGMENT_SCALES`, `POS_CORR1`/`POS_CORR2`):
+```python
+import numpy as np
+import halophot
 
+rng = np.random.default_rng(1)
+n_cad, ny, nx = 600, 15, 15
+times = 2000.0 + np.arange(n_cad) * 2.0 / 1440.0          # days, 2-minute cadence
+yy, xx = np.mgrid[:ny, :nx]
+halo = 4.0e4 / (np.hypot(yy - 7, xx - 7) + 1.5) ** 2        # e-/s, falls with radius
+star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want back
+cube = halo[None] * star[:, None, None]
+cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
+
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
+print(len(lc), lc.colnames)
+print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
+```
+
+A raw array needs `times=` and either `sky_level=` (e⁻/s per pixel) or `halo_fraction=None`; a target pixel file supplies the sky itself. The `RuntimeWarning` you will see on this example (the default solver reached its iteration limit) is explained in [Solvers and diagnostics](docs/solvers.md): `converged=False` is common and is not a measure of how accurate the light curve is.
+
+With real data:
+
+<!-- notest -->
 ```python
 import lightkurve as lk
 import halophot
 
 tpf = lk.read("tess...-s_tp.fits")
-lc = halophot.extract_halo_lightcurve(
-    tpf,
-    sigclip=True,
-    compute_uncertainty=True,
-)
-
-# Inspect stamp, weightmap, light curve (with sigclip outliers), and periodogram
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
 fig = halophot.plot_diagnostics(lc, tpf)
-
-# Lossless HALOCVER=1 FITS serialization (both lc.to_fits and halophot.write_fits work)
 lc.to_fits("target_halo_lc.fits", overwrite=True)
-
-lc_reloaded = lk.read("target_halo_lc.fits")
-wmap = halophot.read_weightmap("target_halo_lc.fits")
 ```
 
-For array-only workflows (without `lightkurve` or `matplotlib`), call `halophot.optimise_halo(pixels, times)` directly on a 2D `(M, N)` pixel array.
+For array-only workflows, call `halophot.optimise_halo(pixels, times)` directly on a 2D `(M, N)` pixel array.
 
-### Contained-column superpixel mode (*TESS* 20-s and 2-min)
+## Which options should I use?
 
-For very bright *TESS* stars whose outer saturated bleed columns remain strictly inside the stamp and CCD, `extract_halo_lightcurve` provides an opt-in contained-column superpixel mode (`superpixels="contained"`, default `"none"`, CLI `--superpixels contained` with `--hlsp-fits`):
+Start with the defaults. Then:
 
-```python
-lc = halophot.extract_halo_lightcurve(
-    tpf,
-    superpixels="contained",
-    sigclip=True,
-)
-rep = lc.meta["SUPERPIXEL_REPORT"]
-sp_table = rep.to_table()
-```
+- **Contained-column superpixel mode** (`superpixels="contained"`, *TESS* 20-s and 2-min only) sums saturated bleed columns that stay inside the stamp into extra pixels the optimiser can weight. It is opt-in. Consider it for very bright stars whose halo alone is faint; compare it with the default rather than assuming it is better. It cannot be combined with the exact solver.
+- **Exact solver** (`solver="lp"`, CLI `--solver lp`) solves the lag-1 total-variation problem exactly instead of by L-BFGS. It is opt-in, and refuses `sigclip=True`, `lag != 1`, non-`"tv"` objectives, `compute_uncertainty=True` and contained-column mode. Use it as a check on the default.
+- **Convergence flag.** With the default solver, `HALOCONV = False` is expected on real, full-length light curves and is not informative. At full-sector length (about 15,000 cadences) the default solver in contained-column mode is 48 to 103 ppm rms from the exact optimum (measured on two real full-sector *TESS* light curves), the same order as solar-like oscillation signals: inspect the power spectrum, and compare options, before drawing conclusions.
+- **Before trusting a light curve** check the weight map, the number of eligible pixels and why the others were removed, the sky and halo-model cards, the contamination cards, the dropped cadences and the pointing correlations. The full checklist is in [docs/choosing-options.md](docs/choosing-options.md).
 
-Each saturated column whose fixed rule-E1 row envelope terminates before the outer 10 rows of the stamp (in both the full sector and both chronological half-sectors) and stays clear of CCD rows 1 and 2048 is summed after background subtraction into a static column-superpixel unit and offered alongside eligible unsaturated halo pixels from the remaining columns in $\varepsilon_{\mathrm{eff}}$-matched flux-contribution space. Columns whose bleed envelope reaches the stamp boundary (`EDGE`) or the CCD edge are never offered; columns with multiple disconnected saturated runs are skipped with a warning, whereas unresolved binaries sharing a single contiguous saturated run (such as $\alpha$ Cen A+B) form a single blended unit.
+## Documentation
 
-When `superpixels="contained"` is active, per-cadence outer-row envelope excursions drop the affected cadences and set `HALO_QUALITY` bit `256` (`HaloQuality.SUPERPIXEL_INVALID`), primary FITS headers record `SP*` summary cards (including `SPSIGHF`, `SPSIGPH`, `SPSCATF`, and half-sector out-of-sample scatter `SPOOS12`/`SPOOS21`), HDU 1 gains an empirically scaled `FLUX_ERR_EMP` (`lc["flux_err_empirical"]`) column alongside the detector-model `FLUX_ERR`, and a `SUPERPIXELS` `BinTableHDU` stores per-column envelopes, leak fractions, and coherent error budgets. Unit signal gain $= 1$ for contained superpixels (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`) is an assumption, not an independently calibrated detector property; `scripts/pollux_superpixel_regression.py` prints the Pollux S20 comparison for you to inspect by eye. With `superpixels="none"` (the default) or when zero contained units are offered, light curves and weights remain bit-for-bit identical to halo-only extraction.
-
-**Solver accuracy at full-sector length.** At full-sector length (about 15,000 cadences) the default L-BFGS solver in contained mode, with the default 500 steps, is 48 to 103 ppm rms away in light-curve space from the exact optimum of the same total-variation problem (measured on Pollux S20 and Procyon S7 against an exact linear-programming solution). The reported non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is therefore expected at this length and is not informative; raising `maxiter` does not fix it. This is of the same order as the solar-like oscillation signal, so inspect the power spectrum before drawing conclusions. The exact solver exists as the opt-in `solver="lp"`, but it is not the default and does not support contained mode yet: `superpixels="contained"` with `solver="lp"` (CLI `--superpixels contained --solver lp`) raises an error. `maxiter`, tolerances and all defaults are unchanged here. The tests for this mode are synthetic; the real-data Pollux S20 comparison is a script for interactive inspection, not a test.
-
-
-### Writing and testing custom JAX objective functions
-
-Every built-in objective lives in [`src/halophot/objectives.py`](src/halophot/objectives.py) (`OBJECTIVES`: `"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"`, `"owl"`). You can pass **any JAX function** directly to `optimise_halo(..., objective=my_fn)` or `extract_halo_lightcurve(..., objective=my_fn)` with zero edits to `halophot` internals. Parameter names are inspected once before JIT so all three styles work out of the box:
-
-```python
-import jax.numpy as jnp
-import halophot
-
-# 1. Minimal 1-argument objective: unit-mean 1D light curve on valid cadences
-def huber_tv(flux):
-    diffs = jnp.diff(flux)
-    return jnp.mean(jnp.sqrt(diffs**2 + 1e-8))
-
-lc = halophot.extract_halo_lightcurve(tpf, objective=huber_tv)
-
-# 2. Gap-safe 2-argument objective: receives boolean step_mask of shape (N - lag,)
-def gap_safe_l2(flux, step_mask):
-    diffs = jnp.diff(flux)
-    return jnp.sum(jnp.where(step_mask, diffs**2, 0.0)) / jnp.sum(step_mask)
-
-fit = halophot.optimise_halo(pixels, times, objective=gap_safe_l2)
-
-# 3. Keyword-aware objective: request any subset of
-#    (flux, *, step_mask, weights, pixels, times, dt_nom, lag)
-def entropy_regularized_tv(flux, *, step_mask, weights):
-    diffs = jnp.diff(flux)
-    tv = jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-    entropy_pen = 1e-4 * jnp.sum(weights * jnp.log(jnp.maximum(weights, 1e-12)))
-    return tv + entropy_pen
-
-fit = halophot.optimise_halo(pixels, times, objective=entropy_regularized_tv)
-
-# 4. Register globally by name so it can be reused across scripts
-@halophot.register_objective("my_tv")
-def my_tv(flux, step_mask):
-    diffs = jnp.diff(flux)
-    return jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-
-lc = halophot.extract_halo_lightcurve(tpf, objective="my_tv")
-```
-
-### Migrating from v1 & Custom JAX Objectives
-
-`halophot` v2 uses zero-dependency pure-JAX optimization (`jax` + `numpy`/`scipy`/`astropy`/`lightkurve`, with no `optax`, `equinox`, or `optimistix` requirement). Legacy v1 `halo_tpf`, `do_lc`, and `deathstar=...` calls remain supported (emitting `DeprecationWarning`; `deathstar` maps directly to `remove_contaminants`):
-
-```python
-import jax.numpy as jnp
-import halophot
-
-
-def my_obj(flux, *, step_mask):
-    diffs = flux[1:] - flux[:-1]
-    step_loss = jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)
-    return jnp.sum(step_loss) / jnp.maximum(jnp.sum(step_mask), 1)
-
-
-lc = halophot.extract_halo_lightcurve(tpf, objective=my_obj, remove_contaminants=True, sigclip=True)
-```
-
-Structured configuration dataclasses expose masking and solver controls directly: `halophot.MaskConfig(exclude_zero_mean_sky=True, ...)` (set `exclude_zero_mean_sky=False` to retain sky-dominated pixels on faint *K2* stamps) and `halophot.OptimConfig(du_max=1.5, memory_size=20, max_lifts=6, ...)` (logit step trust cap, L-BFGS secant history depth, and monotone Frank–Wolfe coordinate-lifting budget). Direct `halophot.optimise_halo(...)` calls return a `HaloFitResult` including `kkt_gap`, `fw_gap`, and `exit_reason` (`"kkt"`, `"stagnation"`, `"line_search"`, `"maxiter"`, or `"failed"`).
-
-### Key features
-
-- **Direct Physical Simplex Core**: Zero-mean softmax logits (`w = softmax(u - mean(u))`) optimized in locally scoped `float64` via a pure-JAX trust-capped two-loop L-BFGS solver with a Strong–Wolfe zoom line search, diagonal preconditioning, and monotone Frank–Wolfe coordinate lifting without mutating global `jax_enable_x64`.
-- **Scale-Invariant Smooth L1 & $\mathcal{O}(N)$ `tv_exp`**: Cancellation-free Charbonnier smoothing scales dynamically to `eps_eff = epsilon * median(|df_init|)` across `0.1 ppm` to `10%` targets, strictly masks spacecraft downlink gaps, and evaluates multi-lag `tv_exp` via `jax.lax.scan` in `< 10 MB` RAM.
-- **Unified Coherent `flux_err` & Low-RAM 20-s Processing**: Keeps 3D TPF arrays as `float32` views (`< 2 GiB` host RAM on 20-s *TESS* sectors), excludes `PIXEL_QUALITY` bad pixels, flags `sigclip` outliers in `lc["inlier_mask"]` without discarding astrophysical eclipses, and propagates uncorrelated pixel noise, exact WLS oblique `SMEAR_ERR`, and `BKG_CHOL` / `BKG_BASIS` covariance without double-counting.
-- **HPC Templates**: Root-mapped Apptainer (`halo.sif` via `hpc/virgil_halophot.def` and `hpc/build_halo_sif.sbatch`) and CPU/A100 Slurm templates (`hpc/halophot_survey_cpu.sbatch`, `hpc/halophot_survey_gpu.sbatch`) for Swinburne Ngarrgu Tindebeek (`tooarrana` / `trevor`) are provided in `hpc/`.
-
-### Command-line usage
-
-Call `halo` from the command line as, e.g.
-
-```bash
-halo ktwo200007768-c04_lpd-targ.fits --data-dir /path/to/data/directory/ --name Atlas -c 4 --do-plot
-```
-
-Add `--hlsp-fits` (and `--offline --cache-dir "$SCRATCH/.cache/tess_bright"` on HPC clusters; `--strict-hpc` is enabled by default in the CLI and can be relaxed with `--no-strict-hpc`) to emit `HALOCVER = 1` FITS files with `WEIGHTMAP` extensions.
-
-### Swinburne NT / OzSTAR HPC usage
-
-1. **Build the single-inode `halo.sif` container on `trevor`** (internet access required):
-   ```bash
-   mkdir -p "$SCRATCH/logs"
-   sbatch hpc/build_halo_sif.sbatch
-   # For pre-tag branch or commit builds:
-   # MUNDEY_REF=dev TESSBKGD_REF=dev HALOPHOT_REF=dev sbatch hpc/build_halo_sif.sbatch
-   ```
-2. **Run CPU array or A100 GPU survey jobs on `tooarrana`**:
-   ```bash
-   mkdir -p "$SCRATCH/logs"
-   sbatch hpc/halophot_survey_cpu.sbatch
-   sbatch hpc/halophot_survey_gpu.sbatch
-   # Full 3-package pass (mundey -> tessbkgd -> halophot) after Stage-1 `mundey prefetch`:
-   sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_cpu.sbatch
-   sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_gpu.sbatch
-   ```
+- [Installation](docs/install.md)
+- [Which options should I use?](docs/choosing-options.md)
+- [Solvers and diagnostics](docs/solvers.md): default and exact solvers, exit reasons, measured accuracy
+- [Contained-column superpixel mode](docs/superpixels.md)
+- [Pixel eligibility and masking](docs/eligibility.md)
+- [Outputs](docs/outputs.md): columns, `halo_quality` bits, FITS header cards
+- [Command line](docs/cli.md) (`halo`)
+- [Custom JAX objective functions](docs/objectives.md)
+- [HPC (Swinburne NT / OzSTAR)](docs/hpc.md)
+- [Migrating from v1](docs/migrating.md)
+- [API reference](docs/api.md)
 
 ## Licence
 
