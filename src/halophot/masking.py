@@ -85,6 +85,7 @@ __all__ = [
     "HaloMaskResult",
     "KEPLER_SAT_RATE_E_PER_S",
     "MaskConfig",
+    "SUPERPIXEL_MODES",
     "TESS_SAT_RATE_E_PER_S",
     "_estimate_target_mag",
     "_resolve_tpf_obs_time",
@@ -114,6 +115,8 @@ _CONTAMINANT_RULES: tuple[str, ...] = ("per_star", "tolerance", "local_contrast"
 
 TESS_SAT_RATE_E_PER_S: float = 1.5e5 / 2.0  # 7.5e4 e-/s (Vanderspek et al. 2018)
 KEPLER_SAT_RATE_E_PER_S: float = 1.0e6 / 6.02  # 1.661e5 e-/s (Van Cleve & Caldwell 2016)
+#: Accepted values of ``MaskConfig.superpixels`` (re-exported by :mod:`halophot.superpixels`).
+SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained")
 
 _DETECTOR_PRF_SIGMA_PIX: float = float(0.5 / (math.sqrt(2.0) * erfinv(math.sqrt(0.5))))
 _OPTICAL_CORE_SIGMA_ARCSEC: float = 2.0
@@ -162,6 +165,29 @@ class MaskConfig:
     ``minflux`` (e-/s) is an optional extra floor, off by default. The previous
     behaviour is ``halo_fraction=None, contaminant_rule="local_contrast",
     minflux=-100, exclude_quality=LEGACY_EXCLUDE_QUALITY``.
+
+    The remaining fields, grouped by purpose (every one can also be passed to
+    :func:`extract_halo_lightcurve` as a keyword argument of the same name):
+
+    * **Region:** ``aperture_mask`` (``"all"``, a boolean ``(ny, nx)`` array, or, with a
+      target pixel file, a lightkurve aperture string), ``rr`` (``(rmin, rmax)`` pixel
+      annulus about the stamp centre), ``sub`` (use every ``sub``-th pixel of a
+      staggered grid).
+    * **Saturation:** ``thresh`` (negative, the default: saturation at the physical
+      full-well rate; ``0 <= thresh < 1``: a fraction of the brightest pixel, with the
+      saturated region dilated), ``auto_sat_level`` (e-/s override of the full-well
+      rate), ``bleed_dilation`` (rows, columns of dilation).
+    * **Pixels and cadences:** ``min_snr`` (signal-to-noise cut, off at 0),
+      ``exclude_quality`` (``PixelQuality`` bits that remove a pixel),
+      ``exclude_zero_mean_sky`` (drop pixels dominated by background-subtracted sky),
+      ``mask_cosmic_rays`` (mask cosmic-ray-dominated cadences).
+    * **Catalogue:** ``remove_contaminants`` (use the catalogue), ``catalog_table``,
+      ``catalog``, ``offline``, ``cache_dir``, ``strict_hpc``, ``target_mag``,
+      ``target_exclusion_arcsec``, ``mag_limit`` and ``star_radius_pix`` say where the
+      catalogue comes from and how stars near the target are treated.
+    * **Superpixels:** ``superpixels`` (``"none"``, the default, or ``"contained"``:
+      the opt-in contained-column mode for *TESS* 20-s and 2-min data; not supported
+      with ``solver="lp"``) and ``full_well_rate`` (e-/s override for that mode).
     """
 
     aperture_mask: str | np.ndarray = "all"
@@ -203,7 +229,7 @@ class MaskConfig:
 
     def __post_init__(self) -> None:
         mode = str(self.superpixels).strip().lower()
-        if mode not in ("none", "contained"):
+        if mode not in SUPERPIXEL_MODES:
             raise ValueError(
                 f"MaskConfig.superpixels must be 'none' or 'contained', got {self.superpixels!r}."
             )

@@ -1,4 +1,56 @@
-"""Contained-column superpixel construction, cross-half validation, and contribution-space solve."""
+"""Contained-column superpixel construction, cross-half validation, and contribution-space solve.
+
+Used by ``extract_halo_lightcurve(..., superpixels="contained")`` (TESS 20-s and
+2-min data only). All rates are in e-/s per pixel; ``fw`` is the full-well rate
+(:func:`resolve_full_well_rate`, default :data:`DEFAULT_TESS_FULL_WELL_RATE_E_PER_S`).
+
+Units
+-----
+For each column, ``p99[r]`` is the 99th percentile over good cadences of the
+calibrated (background added back) flux in row ``r``. A pixel is *saturated* where
+``p99 >= SAT_WELL_FRACTION * fw``. Only columns that cross the target's own saturated
+blob are candidates: the 8-connected saturated component with the most flux (other
+saturated stars in the stamp are ignored). A candidate column's saturated rows span
+``[core_lo, core_hi]``. Rule E1 walks outward from each end of the core until
+``E1_CONSECUTIVE_LOW_ROWS`` rows in a row fall below ``TRAIL_LOW_WELL_FRACTION * fw``,
+then adds ``E1_MARGIN_ROWS`` more rows, giving the inclusive envelope
+``[row_lo, row_hi]``. The column is ``"EDGE"`` (not offered) if any of the
+``EDGE_ZONE_ROWS`` rows at either end of the stamp exceeds the low threshold or the
+walk ran off the stamp. With at least 4 good cadences the same test is repeated on
+the p99 of each half of the light curve (first and second half of the good
+cadences, each giving its own envelope); the column is ``"CONTAINED"`` only if it is
+contained in the full light curve and in both halves (a column not saturated in one
+half is ``"EDGE"``). A column whose envelope reaches CCD row 1 or 2048 is also
+``"EDGE"``.
+
+Every candidate column is reported; it becomes an *offered unit* unless
+``SuperpixelUnit.drop_reason`` gives a reason: ``"ccd_edge"`` or ``"edge"`` (above),
+``"multiple_runs"`` (more than one saturated run), ``"pixel_quality"`` (flagged
+pixels), ``"too_few_finite_cadences"`` (``MIN_FINITE_CADENCE_FRACTION``),
+``"invalid_cadence_fraction"`` (``MAX_INVALID_CADENCE_FRACTION``, see below) or
+``"non_positive_flux"``.
+
+Each offered unit is one fixed superpixel, the background-subtracted column sum::
+
+    U_k(t) = sum_{r = row_lo .. row_hi} F(t, r, col)
+
+A cadence is invalid for unit ``k`` (flagged ``SUPERPIXEL_INVALID``) when, in
+calibrated flux, any of the outer ``VALIDITY_END_ROWS`` rows at either end of the
+envelope ``[row_lo, row_hi]`` reaches ``TRAIL_LOW_WELL_FRACTION * fw``, i.e. charge
+may have bled out of the sum. With the half split, the same test is also applied
+out of sample: a cadence in one half must also pass it on the envelope built from
+the other half.
+
+Solve
+-----
+The design matrix stacks the ``K`` offered unit series above the ``M`` halo pixel
+series, shape ``(K + M, N)``. :func:`solve_in_contribution_space` divides each
+row by its mean (its rms where the mean is not positive), runs
+:func:`~halophot.optimise.optimise_halo` on that matrix with the Charbonnier
+``epsilon`` rescaled to match the unscaled problem, and maps the weights back to
+the physical rows. Its second return value is each row's share of the light
+curve's mean flux (``SPWCONT`` / ``SPWHALO`` in the header).
+"""
 
 from __future__ import annotations
 
@@ -15,12 +67,13 @@ from scipy import ndimage
 from scipy.signal import savgol_filter
 
 from ._contract import BkgCovariance
-from .masking import TESS_SAT_RATE_E_PER_S
+from .masking import SUPERPIXEL_MODES, TESS_SAT_RATE_E_PER_S
 from .objectives import resolve_objective
 from .optimise import (
     HaloFitResult,
     OptimConfig,
     _compute_charbonnier_eps_eff,
+    _lp_option_error,
     cadence_scaled_savgol_window,
     optimise_halo,
 )
@@ -52,7 +105,6 @@ __all__ = [
     "validate_superpixel_mode",
 ]
 
-SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained")
 SUPERPIXEL_MAX_CADENCE_SEC: float = 180.0
 DEFAULT_TESS_FULL_WELL_RATE_E_PER_S: float = 1.0e5
 MIN_PLATEAU_PIXELS: int = 10
@@ -107,8 +159,8 @@ class SuperpixelUnit:
 
     A contained superpixel sums a fixed contiguous row slice ``[row_lo, row_hi]``
     (inclusive) in a single column ``col`` after background subtraction. An
-    unresolved binary sharing a single contiguous saturated run (such as alpha
-    Cen A+B) forms one blended unit; a column with two or more disconnected
+    unresolved binary sharing a single contiguous saturated run forms one
+    blended unit; a column with two or more disconnected
     saturated runs (``n_runs > 1``) is conservatively dropped rather than split.
     Unit signal gain of 1.0 for contained units is an assumption supported by
     real-data regression rather than an independently calibrated detector
@@ -334,7 +386,14 @@ class SuperpixelReport:
 def validate_superpixel_mode(
     mode: str, *, mission: str | None, dt_days: float, solver: str | None = None
 ) -> str:
-    """Validate superpixel mode and enforce TESS 20-s/2-min scope preconditions."""
+    """Return the cleaned superpixel mode, raising ``ValueError`` if it cannot run here.
+
+    ``"contained"`` needs TESS data (``mission`` of ``None`` or empty is accepted),
+    a cadence ``dt_days`` of at most :data:`SUPERPIXEL_MAX_CADENCE_SEC` (20-s or
+    2-min data), and the default L-BFGS solver (``solver="lp"`` is refused, with the
+    wording shared with :func:`halophot.optimise.optimise_halo` and the command line).
+    ``"none"`` is always accepted.
+    """
     cleaned = str(mode).strip().lower()
     if cleaned not in SUPERPIXEL_MODES:
         raise ValueError(f"superpixels must be one of {SUPERPIXEL_MODES}, got {mode!r}.")
@@ -346,10 +405,7 @@ def validate_superpixel_mode(
             f"superpixels='contained' is only supported for TESS observations, got mission={mission!r}."
         )
     if solver == "lp":
-        raise ValueError(
-            "The exact solver (solver='lp') does not support superpixels='contained' yet; "
-            "use solver='lbfgs' (the default) or superpixels='none'."
-        )
+        raise ValueError(_lp_option_error(superpixels=cleaned))
     dt_sec = float(dt_days) * 86400.0
     if not np.isfinite(dt_sec) or dt_sec <= 0.0 or dt_sec > SUPERPIXEL_MAX_CADENCE_SEC:
         raise ValueError(
