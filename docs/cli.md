@@ -34,7 +34,7 @@ There are two modes.
 | `--solver {lbfgs,lp}` | `lbfgs` (default) or the exact solver `lp`. `lp` needs `--hlsp-fits` and `--no-sigclip`, the default `--objective tv` and `--lag 1`, and no `--uncertainty`; it ignores `-maxiter`, `--random-init` and `--analytic`. It cannot be combined with `--superpixels contained` |
 | `--sigclip` / `--no-sigclip` | Exclude local flux outliers during weight optimisation and record `inlier_mask`. **On by default on the command line**, whereas `sigclip` defaults to `False` in the Python API; `--solver lp` therefore needs `--no-sigclip` explicitly |
 | `--uncertainty` | Orbit block-jackknife weight uncertainties (`--hlsp-fits`) |
-| `--analytic`, `--random-init` | Analytic derivatives (already the default; the flag cannot switch them off) and a random starting point |
+| `--analytic`, `--random-init` | Analytic derivatives (already the default; the flag cannot switch them off) and a random starting point (legacy mode only: `--random-init` is ignored, with a warning, under `--hlsp-fits`) |
 | `--splits T1,T2,...`, `--split-cadences I1,I2,...`, `--do-split` | Fit separate segments, split at the given times (matching the `TIME` column) or 0-based cadence indices; pass at most one of the two lists. `--do-split` requires split points (or `-c 4`) |
 
 See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
@@ -43,7 +43,7 @@ See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
 
 | Option | Meaning |
 |---|---|
-| `--rr RMIN RMAX` | Annulus in pixels |
+| `--rr RMIN,RMAX` | Annulus in pixels, as one comma-separated value (for example `--rr 3,12`) |
 | `-sub N` | Use every N-th pixel on a staggered grid |
 | `--thresh T` | Saturation threshold fraction (−1, the default in `--hlsp-fits` mode, uses the physical full-well rate; 0.8 in legacy mode) |
 | `--bitmask {default,hard,hardest}` | Quality bitmask |

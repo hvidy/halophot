@@ -69,7 +69,7 @@ print(wmap.shape)
 
 For a light curve made from a real target pixel file, `lightkurve.read("file.fits")` also reads the file back (a synthetic cube has no time reference in its header, so `lightkurve` cannot read this one; use `astropy.io.fits`, as above).
 
-Finally, the diagnostic figure: the stamp (when you pass the target pixel file), the weight map, the light curve and its amplitude spectrum.
+Finally, the diagnostic figure: the stamp (when you pass the target pixel file), the weight map, the light curve and its Lomb–Scargle power spectrum.
 
 ```python
 import matplotlib

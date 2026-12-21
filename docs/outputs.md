@@ -1,6 +1,6 @@
 # Outputs
 
-`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)` (or `halophot.write_fits(lc, path)`). The examples continue from the [Quickstart](index.md#quickstart).
+`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)`. (`halophot.write_fits(lc, path)` is the lower-level writer behind it: it writes the same file except the `HALO_QUALITY` column and the solver `HALO*` header cards, which `to_fits` adds.) The examples continue from the [Quickstart](index.md#quickstart).
 
 ## Columns
 
