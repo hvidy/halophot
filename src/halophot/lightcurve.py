@@ -160,7 +160,7 @@ class HaloQuality(IntFlag):
     PIXEL_GLITCH = 64
     #: Dropped: pointing far from the median, or a non-finite ``POS_CORR``.
     POINTING_OUTLIER = 128
-    #: Dropped: offered superpixel outer rows exceeded 0.1 full well at this cadence.
+    #: Dropped: offered superpixel outer rows reached 0.1 full well at this cadence.
     SUPERPIXEL_INVALID = 256
 
 
@@ -196,7 +196,7 @@ _MASK_STEP_BITS: tuple[tuple[str, HaloQuality], ...] = (
     ("cosmic_ray_cadence_mask", HaloQuality.COSMIC_RAY_CADENCE),
 )
 # Worst first, to pick which segment's solver diagnostics describe a stitched light curve.
-_EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt")
+_EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt", "lp_optimal")
 
 
 def _solver_meta(fit: HaloFitResult) -> dict[str, Any]:
