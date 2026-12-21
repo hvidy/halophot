@@ -87,6 +87,19 @@ _MASK_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fiel
 _OPTIM_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(OptimConfig))
 
 
+def _set_header_card(header: fits.Header, key: str, value: Any, comment: str) -> bool:
+    """Set ``header[key] = (value, comment)`` as a plain Python value; skip non-finite floats.
+
+    Returns whether the card was written (FITS headers cannot hold NaN or inf).
+    """
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return False
+    header[key] = (value, comment)
+    return True
+
+
 def write_lightcurve_fits(
     lc: Any, path: str | os.PathLike[str], weightmap: Any = None, *, overwrite: bool = True
 ) -> Path:
@@ -109,14 +122,8 @@ def write_lightcurve_fits(
         with fits.open(out) as on_disk:
             hdul = fits.HDUList([hdu.copy() for hdu in on_disk])
         changed = False
-        if cards:
-            for key, value in cards.items():
-                if isinstance(value, (float, np.floating)) and not np.isfinite(value):
-                    continue
-                if isinstance(value, np.generic):
-                    value = value.item()
-                hdul[0].header[key] = (value, "halophot pixel eligibility")
-                changed = True
+        for key, value in (cards or {}).items():
+            changed |= _set_header_card(hdul[0].header, key, value, "halophot pixel eligibility")
         if has_sp and _add_superpixel_diagnostics(lc, hdul):
             changed = True
         if changed:
@@ -153,7 +160,7 @@ class HaloQuality(IntFlag):
     PIXEL_GLITCH = 64
     #: Dropped: pointing far from the median, or a non-finite ``POS_CORR``.
     POINTING_OUTLIER = 128
-    #: Dropped: offered superpixel outer rows exceeded 0.1 full well at this cadence.
+    #: Dropped: offered superpixel outer rows reached 0.1 full well at this cadence.
     SUPERPIXEL_INVALID = 256
 
 
@@ -189,7 +196,7 @@ _MASK_STEP_BITS: tuple[tuple[str, HaloQuality], ...] = (
     ("cosmic_ray_cadence_mask", HaloQuality.COSMIC_RAY_CADENCE),
 )
 # Worst first, to pick which segment's solver diagnostics describe a stitched light curve.
-_EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt")
+_EXIT_SEVERITY: tuple[str, ...] = ("failed", "maxiter", "line_search", "stagnation", "kkt", "lp_optimal")
 
 
 def _solver_meta(fit: HaloFitResult) -> dict[str, Any]:
@@ -242,27 +249,21 @@ def _add_superpixel_diagnostics(lc: Any, hdul: fits.HDUList) -> bool:
     if sp_mode != "contained" and sp_report is None:
         return False
 
-    changed = False
+    # Values in lc.meta (e.g. the stitched multi-segment maxima) override the report's own.
     if isinstance(sp_report, SuperpixelReport):
-        for key, (value, comment) in sp_report.header_cards().items():
-            eff_val = meta.get(key, value)
-            if isinstance(eff_val, np.generic):
-                eff_val = eff_val.item()
-            if isinstance(eff_val, float) and not np.isfinite(eff_val):
-                continue
-            hdul[0].header[key] = (eff_val, comment)
-            changed = True
+        sp_cards = [
+            (key, meta.get(key, value), comment)
+            for key, (value, comment) in sp_report.header_cards().items()
+        ]
     else:
-        for key, comment in _SP_HEADER_COMMENTS.items():
-            eff_val = meta.get(key)
-            if eff_val is None:
-                continue
-            if isinstance(eff_val, np.generic):
-                eff_val = eff_val.item()
-            if isinstance(eff_val, float) and not np.isfinite(eff_val):
-                continue
-            hdul[0].header[key] = (eff_val, comment)
-            changed = True
+        sp_cards = [
+            (key, meta[key], comment)
+            for key, comment in _SP_HEADER_COMMENTS.items()
+            if meta.get(key) is not None
+        ]
+    changed = False
+    for key, value, comment in sp_cards:
+        changed |= _set_header_card(hdul[0].header, key, value, comment)
 
     colnames_map = {str(c).lower(): str(c) for c in (getattr(lc, "colnames", ()) or ())}
     table = hdul[1] if len(hdul) > 1 else None
@@ -2644,12 +2645,75 @@ def extract_halo_lightcurve(
 ) -> HaloLightCurve:
     """Extract a halo-photometry :class:`HaloLightCurve` with coherent ``flux_err``.
 
-    Accepts a ``lightkurve.TargetPixelFile``, a TPF FITS path / ``HDUList``, or
-    a raw 3D ``(N_cad, ny, nx)`` NumPy array. Pass any registered name in
-    :data:`~halophot.OBJECTIVES` or a custom JAX callable as ``objective=...``.
-    Additional masking or solver fields from :class:`MaskConfig` and
-    :class:`OptimConfig` may be passed either via ``mask_config`` /
-    ``optim_config`` or directly as keyword arguments.
+    The light curve is a non-negative weighted sum of the eligible halo pixels
+    (weights sum to one) chosen to minimise its total variation; see
+    :class:`MaskConfig` for how pixels become eligible and :class:`OptimConfig`
+    for the solver.
+
+    Parameters
+    ----------
+    tpf : TargetPixelFile, str, path-like, HDUList or ndarray
+        A ``lightkurve.TargetPixelFile``, a TPF FITS path / ``HDUList``, or a raw 3D
+        ``(N_cad, ny, nx)`` array of background-subtracted flux. A raw array should
+        come with ``times`` and needs either ``sky_level`` or ``halo_fraction=None``
+        (the halo-bearing floor needs the sky, which a target pixel file supplies in
+        ``FLUX_BKG``); without one of those a ``ValueError`` is raised.
+    aperture_mask : str or ndarray, optional
+        Overrides ``MaskConfig.aperture_mask``.
+    split_times : array-like of float, optional
+        Times strictly inside the observation at which to split it; each segment
+        is fitted separately and the segments are stitched (``WEIGHTMAP`` then has
+        one map per segment, plus ``SPLIT_TIMES`` and ``SEGMENT_SCALES``).
+    objective : str or callable, optional
+        A name in :data:`~halophot.OBJECTIVES` or a custom JAX function (see
+        :func:`optimise_halo`). Overrides ``OptimConfig.objective``.
+    lag : int, optional
+        Overrides ``OptimConfig.lag``.
+    sigclip : bool, optional
+        Overrides ``OptimConfig.sigclip`` (default ``False``): leave local flux
+        outliers out of the weight fit and mark them in ``inlier_mask``.
+    normalize : bool, default True
+        If ``True`` the flux is divided by its mean (unit-mean light curve); if
+        ``False`` it is the weighted sum of the pixel fluxes in their own units.
+    compute_uncertainty : bool, optional
+        Overrides ``OptimConfig.compute_uncertainty``: orbit block-jackknife weight
+        uncertainties (``WEIGHTMAP_ERR``).
+    superpixels : {"none", "contained"}, optional
+        Overrides ``MaskConfig.superpixels``. ``"contained"`` is the opt-in
+        contained-column superpixel mode for *TESS* 20-s and 2-min data; it
+        cannot be combined with ``solver="lp"``.
+    w_init : ndarray, optional
+        Initial weights, ``(M,)`` for the fitted pixels or ``(ny, nx)``.
+    times : array-like or astropy ``Time``, optional
+        Times of the cadences, in days, for a raw array (``btjd`` unless the
+        median exceeds 2.4e6, then ``jd``). Without it, a spacing of
+        1/48 day (30 minutes) is assumed.
+    flux_err : ndarray, optional
+        Per-pixel flux uncertainties, shape ``(N_cad, ny, nx)``, for a raw array.
+    mask_config, optim_config : MaskConfig, OptimConfig, optional
+        Whole configuration objects. Any field of either may instead be given
+        as a keyword argument (for example ``solver="lp"``,
+        ``halo_fraction=0.05``, ``sky_level=20.0``, ``maxiter=300``); a keyword
+        overrides the field in the config object.
+    legacy_tv : bool, optional
+        Deprecated, has no effect.
+
+    Returns
+    -------
+    HaloLightCurve
+        Columns ``time``, ``flux``, ``flux_err``, ``centroid_col``, ``centroid_row``,
+        ``inlier_mask`` and ``halo_quality`` (plus ``flux_err_empirical`` in
+        contained-column mode). ``lc.meta`` holds ``WEIGHTMAP`` and the solver
+        outcome (``HALOCONV``, ``HALOEXIT``, ...); ``HALOCONV = False`` is the
+        expected result on long light curves and is not a measure of accuracy.
+
+    Raises
+    ------
+    ValueError
+        For unsupported option combinations, among them ``solver="lp"`` with
+        ``sigclip=True``, ``lag != 1``, a non-``"tv"`` objective,
+        ``compute_uncertainty=True`` or ``superpixels="contained"``, and for a
+        missing sky level (see ``tpf``).
     """
     if legacy_tv is not None:
         warnings.warn(
@@ -2736,14 +2800,6 @@ def extract_halo_lightcurve(
         flux_scale=flux_scale,
         mask_cfg=mask_cfg,
     )
-    if mask_cfg.superpixels != "none":
-        validate_superpixel_mode(
-            mask_cfg.superpixels,
-            mission=aux["mission_val"],
-            dt_days=dt_days,
-            solver=optim_cfg.solver,
-        )
-
     crmiten = _header_crmiten(tpf_obj)
     input_cad_ok = _cadence_quality_mask(tpf_obj, times_all, aux["mission_val"])
     mask_res = build_halo_masks(
