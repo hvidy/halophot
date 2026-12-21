@@ -11,11 +11,12 @@ and the objective is the mean absolute lag-1 step over the ``S`` gap-safe steps
 
 How it becomes an LP (names as in :func:`solve_tv_lp`)
 ------------------------------------------------------
-Let ``pb[i] = mean(P[i])``, ``scale[i] = |pb[i]|``, ``sgn[i] = sign(pb[i])``
-(``scale = 1`` and ``sgn = +1`` where ``|pb| <= 1e-30``) and ``Q = P / scale[:, None]``.
-For weights with ``mean(w @ P) > 0``, the Charnes-Cooper substitution
-``z[i] = scale[i] * w[i] / mean(w @ P)`` (flux shares) gives ``f = z @ Q`` and turns
-the mean normalisation into the linear constraint ``sgn @ z = 1``, ``z >= 0``.
+Let ``pb[i] = mean(P[i])``, ``scale[i] = |pb[i]|`` (``1`` where ``|pb| <= 1e-30``),
+``sgn = pb / scale`` (so ``sign(pb)``, or about ``0`` for a zero-mean pixel) and
+``Q = P / scale[:, None]``. For weights with ``mean(w @ P) > 0``, the Charnes-Cooper
+substitution ``z[i] = scale[i] * w[i] / mean(w @ P)`` (flux shares) gives ``f = z @ Q``,
+and because ``mean(w @ P) = pb @ w``, the mean normalisation becomes the linear
+constraint ``sgn @ z = 1``, ``z >= 0``.
 With ``dt_mat[i, k] = Q[i, idx[k] + 1] - Q[i, idx[k]]`` the problem is the LP::
 
     minimise  sum_k |(z @ dt_mat)[k]|   subject to  z >= 0,  sgn @ z = 1.
@@ -197,7 +198,7 @@ def solve_tv_lp(
         raise ValueError("solver='lp' needs at least one gap-safe step.")
 
     pb = np.mean(p_arr, axis=1)
-    if not bool(np.any(pb > 0.0)):
+    if not bool(np.any(pb > 1e-30)):
         raise ValueError("solver='lp' needs at least one pixel with positive mean flux.")
 
     if m_pix == 1:
@@ -216,7 +217,7 @@ def solve_tv_lp(
         )
 
     if float(np.mean(pb)) <= 0.0:
-        pos = pb > 0.0
+        pos = pb > 1e-30
         w_cold = np.where(pos, 1.0 / float(np.sum(pos)), 0.0)
     else:
         w_cold = np.full(m_pix, 1.0 / float(m_pix), dtype=np.float64)
@@ -224,7 +225,9 @@ def solve_tv_lp(
 
     # Notation as in the module docstring.
     scale = np.where(np.abs(pb) > 1e-30, np.abs(pb), 1.0)
-    sgn = np.where((pb >= 0.0) | (np.abs(pb) <= 1e-30), 1.0, -1.0)
+    # pb / scale is exactly +1 or -1 where |pb| > 1e-30, and pb itself (about 0) elsewhere,
+    # so a zero-mean pixel adds nothing to the normalisation.
+    sgn = pb / scale
     q_mat = p_arr / scale[:, None]
     dt_mat = q_mat[:, idx + 1] - q_mat[:, idx]  # (M, S)
 

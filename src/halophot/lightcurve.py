@@ -2800,16 +2800,6 @@ def extract_halo_lightcurve(
         flux_scale=flux_scale,
         mask_cfg=mask_cfg,
     )
-    if mask_cfg.superpixels != "none":
-        # Checked again now that the mission is also read from the FITS headers (the early
-        # check above only sees the TPF attribute); split runs re-enter here per segment.
-        validate_superpixel_mode(
-            mask_cfg.superpixels,
-            mission=aux["mission_val"],
-            dt_days=dt_days,
-            solver=optim_cfg.solver,
-        )
-
     crmiten = _header_crmiten(tpf_obj)
     input_cad_ok = _cadence_quality_mask(tpf_obj, times_all, aux["mission_val"])
     mask_res = build_halo_masks(

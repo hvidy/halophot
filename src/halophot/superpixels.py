@@ -6,27 +6,40 @@ Used by ``extract_halo_lightcurve(..., superpixels="contained")`` (TESS 20-s and
 
 Units
 -----
-For each column of the stamp, ``p99[r]`` is the 99th percentile over good cadences
-of the calibrated (background added back) flux in row ``r``. A column is
-*saturated* where ``p99 >= SAT_WELL_FRACTION * fw``; its saturated rows span
+For each column, ``p99[r]`` is the 99th percentile over good cadences of the
+calibrated (background added back) flux in row ``r``. A pixel is *saturated* where
+``p99 >= SAT_WELL_FRACTION * fw``. Only columns that cross the target's own saturated
+blob are candidates: the 8-connected saturated component with the most flux (other
+saturated stars in the stamp are ignored). A candidate column's saturated rows span
 ``[core_lo, core_hi]``. Rule E1 walks outward from each end of the core until
 ``E1_CONSECUTIVE_LOW_ROWS`` rows in a row fall below ``TRAIL_LOW_WELL_FRACTION * fw``,
 then adds ``E1_MARGIN_ROWS`` more rows, giving the inclusive envelope
 ``[row_lo, row_hi]``. The column is ``"EDGE"`` (not offered) if any of the
 ``EDGE_ZONE_ROWS`` rows at either end of the stamp exceeds the low threshold or the
-walk ran off the stamp; otherwise it is ``"CONTAINED"``. A contained column becomes
-an *offered unit* unless a quality gate drops it (``SuperpixelUnit.drop_reason``:
-it reaches CCD row 1 or 2048, has more than one saturated run, has flagged pixels,
-too few finite cadences (``MIN_FINITE_CADENCE_FRACTION``), too many invalid cadences
-(``MAX_INVALID_CADENCE_FRACTION``, see below) or a non-positive mean).
+walk ran off the stamp. With at least 4 good cadences the same test is repeated on
+the p99 of each half of the light curve (first and second half of the good
+cadences, each giving its own envelope); the column is ``"CONTAINED"`` only if it is
+contained in the full light curve and in both halves (a column not saturated in one
+half is ``"EDGE"``). A column whose envelope reaches CCD row 1 or 2048 is also
+``"EDGE"``.
+
+Every candidate column is reported; it becomes an *offered unit* unless
+``SuperpixelUnit.drop_reason`` gives a reason: ``"ccd_edge"`` or ``"edge"`` (above),
+``"multiple_runs"`` (more than one saturated run), ``"pixel_quality"`` (flagged
+pixels), ``"too_few_finite_cadences"`` (``MIN_FINITE_CADENCE_FRACTION``),
+``"invalid_cadence_fraction"`` (``MAX_INVALID_CADENCE_FRACTION``, see below) or
+``"non_positive_flux"``.
 
 Each offered unit is one fixed superpixel, the background-subtracted column sum::
 
     U_k(t) = sum_{r = row_lo .. row_hi} F(t, r, col)
 
-A cadence is invalid for unit ``k`` (flagged ``SUPERPIXEL_INVALID``) when any of
-the outer ``VALIDITY_END_ROWS`` rows at either end of its envelope reaches
-``TRAIL_LOW_WELL_FRACTION * fw``, i.e. charge may have bled out of the sum.
+A cadence is invalid for unit ``k`` (flagged ``SUPERPIXEL_INVALID``) when, in
+calibrated flux, any of the outer ``VALIDITY_END_ROWS`` rows at either end of the
+envelope ``[row_lo, row_hi]`` reaches ``TRAIL_LOW_WELL_FRACTION * fw``, i.e. charge
+may have bled out of the sum. With the half split, the same test is also applied
+out of sample: a cadence in one half must also pass it on the envelope built from
+the other half.
 
 Solve
 -----

@@ -85,6 +85,7 @@ __all__ = [
     "HaloMaskResult",
     "KEPLER_SAT_RATE_E_PER_S",
     "MaskConfig",
+    "SUPERPIXEL_MODES",
     "TESS_SAT_RATE_E_PER_S",
     "_estimate_target_mag",
     "_resolve_tpf_obs_time",

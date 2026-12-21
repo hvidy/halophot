@@ -383,3 +383,21 @@ def test_lp_excessive_duality_gap_raises(monkeypatch: pytest.MonkeyPatch) -> Non
     msg = str(exc_info.value)
     assert f"{expected_gap:.3e}" in msg
     assert f"{LP_REL_GAP_TOL:.3e}" in msg
+
+
+def test_zero_mean_pixel_adds_nothing_to_normalisation() -> None:
+    """A zero-mean pixel may cancel jitter but must not count towards the unit mean."""
+    t3 = np.arange(3, dtype=np.float64)
+    star = np.array([100.0, 130.0, 70.0])
+
+    # The zero-mean row cancels the jitter: the true unit-mean minimum is TV = 0.15.
+    sol = solve_tv_lp(np.vstack([star, [10.0, -20.0, 10.0]]), t3, 1.0)
+    assert sol.weights[1] > 0.0
+    assert abs(sol.tv_mean - 0.15) <= 1e-12
+    assert sol.rel_gap <= LP_REL_GAP_TOL
+
+    # A dead or near-zero row cannot lower TV, so it gets no weight.
+    for other in ([0.0, 0.0, 0.0], [0.0, 1e-4, -1e-4]):
+        sol = solve_tv_lp(np.vstack([star, other]), t3, 1.0)
+        np.testing.assert_allclose(sol.weights, [1.0, 0.0], atol=1e-12)
+        assert abs(sol.tv_mean - 0.45) <= 1e-12

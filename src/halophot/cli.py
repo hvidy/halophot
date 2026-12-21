@@ -30,9 +30,8 @@ from .halo_tools import (
     translate_greek,
 )
 from .lightcurve import extract_halo_lightcurve
-from .masking import _estimate_target_mag
+from .masking import SUPERPIXEL_MODES, _estimate_target_mag
 from .optimise import _lp_option_error, cadence_scaled_savgol_window
-from .superpixels import SUPERPIXEL_MODES
 
 
 def _parse_float_array(text: str) -> np.ndarray:
