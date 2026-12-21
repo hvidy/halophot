@@ -15,6 +15,7 @@ from astropy.io import fits
 import _no_halo_floor
 import halophot.cli as cli
 import halophot.lightcurve
+import halophot.lp
 from halophot.lp import LP_REL_GAP_TOL, exact_tv_mean, solve_tv_lp
 from halophot.objectives import compute_step_mask
 from halophot.optimise import EXIT_REASONS, OptimConfig, SolverDiagnostics, optimise_halo
@@ -336,3 +337,49 @@ def test_cli_solver_flag(capsys: pytest.CaptureFixture[str]) -> None:
         assert exc_info.value.code == 2
         err = capsys.readouterr().err
         assert expected_flag in err
+
+
+def test_lp_nonoptimal_status_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    p_mat, t = _case(7, 60, 4)
+    real_linprog = halophot.lp.linprog
+
+    def _nonoptimal_linprog(*args: Any, **kwargs: Any) -> Any:
+        res = real_linprog(*args, **kwargs)
+        return types.SimpleNamespace(
+            status=1,
+            message="Iteration limit reached",
+            fun=res.fun,
+            nit=res.nit,
+            ineqlin=res.ineqlin,
+        )
+
+    monkeypatch.setattr(halophot.lp, "linprog", _nonoptimal_linprog)
+    with pytest.raises(RuntimeError, match="did not reach optimality"):
+        solve_tv_lp(p_mat, t, DT)
+
+
+def test_lp_excessive_duality_gap_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    p_mat, t = _case(7, 60, 4)
+    baseline = solve_tv_lp(p_mat, t, DT)
+    scaled_dual = 0.5 * baseline.dual_value
+    expected_gap = max(0.0, baseline.tv_mean - scaled_dual) / max(scaled_dual, 1e-6)
+    assert expected_gap > LP_REL_GAP_TOL
+
+    real_linprog = halophot.lp.linprog
+
+    def _gapped_linprog(*args: Any, **kwargs: Any) -> Any:
+        res = real_linprog(*args, **kwargs)
+        return types.SimpleNamespace(
+            status=res.status,
+            message=res.message,
+            fun=0.5 * float(res.fun),
+            nit=res.nit,
+            ineqlin=res.ineqlin,
+        )
+
+    monkeypatch.setattr(halophot.lp, "linprog", _gapped_linprog)
+    with pytest.raises(RuntimeError) as exc_info:
+        solve_tv_lp(p_mat, t, DT)
+    msg = str(exc_info.value)
+    assert f"{expected_gap:.3e}" in msg
+    assert f"{LP_REL_GAP_TOL:.3e}" in msg

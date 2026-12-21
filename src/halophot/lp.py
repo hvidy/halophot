@@ -224,9 +224,8 @@ def solve_tv_lp(
     weights = w_unnorm / w_sum
 
     tv_val = exact_tv_mean(weights, p_arr, ok)
-    dual_val = float(-res.fun / float(s_steps))
-    if dual_val == 0.0:
-        dual_val = 0.0
+    # Add +0.0 so IEEE-754 negative zero (when res.fun == 0.0) normalizes to +0.0.
+    dual_val = float(-res.fun / float(s_steps)) + 0.0
     rel_gap = max(0.0, tv_val - dual_val) / max(dual_val, 1e-6)
     if not np.isfinite(rel_gap) or rel_gap > LP_REL_GAP_TOL:
         raise RuntimeError(

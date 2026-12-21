@@ -141,7 +141,7 @@ def build_parser() -> ArgumentParser:
         help=(
             "Exact lag-1 TV via an LP ('lp') or smoothed L-BFGS ('lbfgs', default); 'lp' "
             "needs --hlsp-fits, --no-sigclip, --objective tv, --lag 1, and no --uncertainty, "
-            "and ignores -maxiter"
+            "and ignores -maxiter, --random-init, and --analytic"
         ),
     )
     ap.add_argument(

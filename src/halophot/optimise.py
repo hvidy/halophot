@@ -13,7 +13,7 @@ import numpy as np
 from astropy.stats import mad_std, sigma_clip
 
 from ._precision import in_float64
-from .lp import LP_REL_GAP_TOL, exact_tv_mean, solve_tv_lp
+from .lp import LP_REL_GAP_TOL, solve_tv_lp
 from .objectives import compute_step_mask, normalized_flux, resolve_objective
 from .simplex import initial_logits, logits_to_weights
 
@@ -1483,41 +1483,22 @@ def _optimise_halo_lp(
     gap_tol: float,
 ) -> HaloFitResult:
     """Solve the exact unsmoothed lag-1 TV objective via HiGHS LP into ``HaloFitResult``."""
-    m_pix, n_valid = pix_np.shape
-    if m_pix == 1:
-        step_mask = compute_step_mask(t_np, lag=1, dt_nom=dt_nom, gap_tol=gap_tol)
-        if not bool(np.any(step_mask)):
-            raise ValueError("solver='lp' needs at least one gap-safe step.")
-        if float(np.mean(pix_np[0])) <= 0.0:
-            raise ValueError("solver='lp' needs at least one pixel with positive mean flux.")
-        weights = np.ones(1, dtype=np.float64)
-        tv_val = exact_tv_mean(weights, pix_np, step_mask)
-        tv_cold = tv_val
-        n_iter = 0
-        rel_gap = 0.0
-    else:
-        sol = solve_tv_lp(pix_np, t_np, dt_nom, gap_tol=gap_tol)
-        weights = sol.weights
-        tv_val = sol.tv_mean
-        tv_cold = sol.tv_mean_cold
-        n_iter = sol.n_iter
-        rel_gap = sol.rel_gap
-
-    raw_lc = weights @ pix_np
-    inliers = np.ones(n_valid, dtype=bool)
+    sol = solve_tv_lp(pix_np, t_np, dt_nom, gap_tol=gap_tol)
+    raw_lc = sol.weights @ pix_np
+    inliers = np.ones(pix_np.shape[1], dtype=bool)
     denom = float(np.mean(raw_lc))
     safe_denom = denom if abs(denom) > 1e-30 else 1.0
     norm_lc = raw_lc / safe_denom
     return HaloFitResult(
-        weights=weights,
+        weights=sol.weights,
         norm_flux=norm_lc,
         raw_flux=raw_lc,
         inlier_mask=inliers,
-        loss_init=tv_cold,
-        loss_final=tv_val,
+        loss_init=sol.tv_mean_cold,
+        loss_final=sol.tv_mean,
         converged=True,
-        n_steps=n_iter,
-        kkt_gap=rel_gap,
+        n_steps=sol.n_iter,
+        kkt_gap=sol.rel_gap,
         fw_gap=float("nan"),
         exit_reason="lp_optimal",
         kkt_tol=LP_REL_GAP_TOL,
