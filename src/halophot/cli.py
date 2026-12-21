@@ -321,6 +321,19 @@ def build_parser() -> ArgumentParser:
         default=False,
         help="Compute orbit block-jackknife pixel weight uncertainties in --hlsp-fits mode",
     )
+    ap.add_argument(
+        "--superpixels",
+        choices=("none", "contained"),
+        default="none",
+        help="--hlsp-fits mode (TESS 20-s/2-min only): sum saturated columns whose E1 bleed "
+        "envelope stays strictly inside the stamp into fixed column superpixels (default: none)",
+    )
+    ap.add_argument(
+        "--full-well-rate",
+        type=float,
+        default=None,
+        help="--hlsp-fits mode: override CCD full-well electron rate in e-/s for --superpixels contained",
+    )
     return ap
 
 
@@ -477,6 +490,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Run the ``halo`` command-line workflow."""
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.solver == "lp" and args.superpixels != "none":
+        ap.error("--solver lp does not support --superpixels contained yet.")
     if args.solver == "lp":
         if not args.hlsp_fits:
             ap.error("--solver lp requires --hlsp-fits (legacy CLI mode is unsupported).")
@@ -607,6 +622,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 float(args.oscillation_band[0]),
                 float(args.oscillation_band[1]),
             )
+        if args.full_well_rate is not None:
+            eligibility_kwargs["full_well_rate"] = float(args.full_well_rate)
         lc = extract_halo_lightcurve(
             tpf_lk,
             rr=rr_tuple,
@@ -626,6 +643,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             cache_dir=resolved_cache_dir,
             strict_hpc=args.strict_hpc,
             compute_uncertainty=args.uncertainty,
+            superpixels=args.superpixels,
             **eligibility_kwargs,
         )
         out_fits = join(args.save_dir, f"{args.name}_halo_lc_{args.objective}.fits")
@@ -687,6 +705,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 print(f"Everything saved to {out_png}")
         return
 
+    if args.superpixels != "none":
+        raise ValueError("--superpixels='contained' requires --hlsp-fits.")
     if args.uncertainty:
         warnings.warn(
             "--uncertainty requires --hlsp-fits and is ignored in legacy mode.",

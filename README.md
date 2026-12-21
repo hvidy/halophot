@@ -59,6 +59,27 @@ wmap = halophot.read_weightmap("target_halo_lc.fits")
 
 For array-only workflows (without `lightkurve` or `matplotlib`), call `halophot.optimise_halo(pixels, times)` directly on a 2D `(M, N)` pixel array.
 
+### Contained-column superpixel mode (*TESS* 20-s and 2-min)
+
+For very bright *TESS* stars whose outer saturated bleed columns remain strictly inside the stamp and CCD, `extract_halo_lightcurve` provides an opt-in contained-column superpixel mode (`superpixels="contained"`, default `"none"`, CLI `--superpixels contained` with `--hlsp-fits`):
+
+```python
+lc = halophot.extract_halo_lightcurve(
+    tpf,
+    superpixels="contained",
+    sigclip=True,
+)
+rep = lc.meta["SUPERPIXEL_REPORT"]
+sp_table = rep.to_table()
+```
+
+Each saturated column whose fixed rule-E1 row envelope terminates before the outer 10 rows of the stamp (in both the full sector and both chronological half-sectors) and stays clear of CCD rows 1 and 2048 is summed after background subtraction into a static column-superpixel unit and offered alongside eligible unsaturated halo pixels from the remaining columns in $\varepsilon_{\mathrm{eff}}$-matched flux-contribution space. Columns whose bleed envelope reaches the stamp boundary (`EDGE`) or the CCD edge are never offered; columns with multiple disconnected saturated runs are skipped with a warning, whereas unresolved binaries sharing a single contiguous saturated run (such as $\alpha$ Cen A+B) form a single blended unit.
+
+When `superpixels="contained"` is active, per-cadence outer-row envelope excursions drop the affected cadences and set `HALO_QUALITY` bit `256` (`HaloQuality.SUPERPIXEL_INVALID`), primary FITS headers record `SP*` summary cards (including `SPSIGHF`, `SPSIGPH`, `SPSCATF`, and half-sector out-of-sample scatter `SPOOS12`/`SPOOS21`), HDU 1 gains an empirically scaled `FLUX_ERR_EMP` (`lc["flux_err_empirical"]`) column alongside the detector-model `FLUX_ERR`, and a `SUPERPIXELS` `BinTableHDU` stores per-column envelopes, leak fractions, and coherent error budgets. Unit signal gain $= 1$ for contained superpixels (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`) is an assumption, not an independently calibrated detector property; `scripts/pollux_superpixel_regression.py` prints the Pollux S20 comparison for you to inspect by eye. With `superpixels="none"` (the default) or when zero contained units are offered, light curves and weights remain bit-for-bit identical to halo-only extraction.
+
+**Solver accuracy at full-sector length.** At full-sector length (about 15,000 cadences) the default L-BFGS solver in contained mode, with the default 500 steps, is 48 to 103 ppm rms away in light-curve space from the exact optimum of the same total-variation problem (measured on Pollux S20 and Procyon S7 against an exact linear-programming solution). The reported non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is therefore expected at this length and is not informative; raising `maxiter` does not fix it. This is of the same order as the solar-like oscillation signal, so inspect the power spectrum before drawing conclusions. The exact solver exists as the opt-in `solver="lp"`, but it is not the default and does not support contained mode yet: `superpixels="contained"` with `solver="lp"` (CLI `--superpixels contained --solver lp`) raises an error. `maxiter`, tolerances and all defaults are unchanged here. The tests for this mode are synthetic; the real-data Pollux S20 comparison is a script for interactive inspection, not a test.
+
+
 ### Writing and testing custom JAX objective functions
 
 Every built-in objective lives in [`src/halophot/objectives.py`](src/halophot/objectives.py) (`OBJECTIVES`: `"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"`, `"owl"`). You can pass **any JAX function** directly to `optimise_halo(..., objective=my_fn)` or `extract_halo_lightcurve(..., objective=my_fn)` with zero edits to `halophot` internals. Parameter names are inspected once before JIT so all three styles work out of the box:
