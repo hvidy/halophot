@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import inspect
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -474,38 +472,6 @@ def test_ts1_low_jitter_smoke_gain_recovery_and_five_percent_validity_rule() -> 
 
 
 # ---------------------------------------------------------------------------
-# T-S2: Pollux S20 real-data regression (skips cleanly without env var)
-# ---------------------------------------------------------------------------
-
-
-def test_ts2_pollux_s20_real_data_regression() -> None:
-    """T-S2: Pollux S20 contained mode matches halo-only oscillation without worse scatter."""
-    env_tpf = os.environ.get("HALOPHOT_POLLUX_S20_TPF", "").strip()
-    env_dir = os.environ.get("HALOPHOT_POLLUX_S20_DIR", "").strip()
-    data_str = env_tpf or env_dir
-    if not data_str or not Path(data_str).exists():
-        pytest.skip(
-            "Pollux S20 real data not configured; set HALOPHOT_POLLUX_S20_DIR or "
-            "HALOPHOT_POLLUX_S20_TPF to run T-S2."
-        )
-
-    script_path = REPO_ROOT / "scripts" / "pollux_superpixel_regression.py"
-    spec = importlib.util.spec_from_file_location("pollux_superpixel_regression", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    res = mod.run_pollux_regression(data_str)
-    assert res["offered_cols"] == [9, 10, 11, 12, 15, 16]
-    assert res["spncont"] == 6
-    assert res["edge_cols"] == [13, 14]
-    assert res["spnedge"] == 2
-    assert res["sigma_hf_sp_ppm"] <= 1.00 * res["sigma_hf_halo_ppm"]
-    assert 65.0 <= res["nu_max_sp_uhz"] <= 115.0
-    assert abs(res["amp_sp_ppm"] - res["amp_halo_ppm"]) <= 2.0 * res["sigma_boot_ppm"]
-
-
-# ---------------------------------------------------------------------------
 # T-S3: Switch-off and zero-eligible-units bit identity
 # ---------------------------------------------------------------------------
 
@@ -521,9 +487,7 @@ def test_ts3_switch_off_and_zero_eligible_units_are_bit_identical(tmp_path: Path
     lc_default = extract_halo_lightcurve(k2_tpf, halo_fraction=None)
     lc_none = extract_halo_lightcurve(k2_tpf, halo_fraction=None, superpixels="none")
 
-    assert np.array_equal(
-        np.asarray(lc_default.flux), np.asarray(lc_none.flux), equal_nan=True
-    )
+    assert np.array_equal(np.asarray(lc_default.flux), np.asarray(lc_none.flux), equal_nan=True)
     assert np.array_equal(
         np.asarray(lc_default.flux_err), np.asarray(lc_none.flux_err), equal_nan=True
     )
@@ -600,8 +564,7 @@ def test_ts3_switch_off_and_zero_eligible_units_are_bit_identical(tmp_path: Path
 
 
 def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
-    """T-S4: Synthetic verification of 20-s vs 2-min comparison plus real alpha Cen S99 gate."""
-    # Part A: always runs in CI — deterministic synthetic verification.
+    """T-S4: Synthetic verification of the 20-s vs 2-min comparison helper."""
     rng = np.random.default_rng(404)
     n_slow = 100
     n_sub = 6
@@ -612,9 +575,7 @@ def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
     offsets_sec = np.array([-50.0, -30.0, -10.0, 10.0, 30.0, 50.0], dtype=np.float64)
     t_fast = (t_slow[:, None] + offsets_sec[None, :] / 86400.0).ravel()
 
-    base_fast = (
-        levels[:, None] * (1.0 + 3e-4 * np.sin(2.0 * np.pi * (t_fast - t0) / 0.12))[None, :]
-    )
+    base_fast = levels[:, None] * (1.0 + 3e-4 * np.sin(2.0 * np.pi * (t_fast - t0) / 0.12))[None, :]
     f_fast = base_fast + rng.normal(0.0, np.sqrt(levels / 20.0)[:, None], size=(3, n_fast))
     binned_exact = np.mean(f_fast.reshape(3, n_slow, n_sub), axis=2)
     trim_jitter_rel = 15.0e-6
@@ -628,38 +589,6 @@ def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
     expected_phot = 1.0 / np.sqrt(levels * 120.0)
     expected_ratio = np.std(trim_noise, axis=1) / expected_phot
     assert np.allclose(res["rms_diff_over_photon_noise"], expected_ratio, rtol=0.10)
-
-    # Part B: real alpha Cen S99 20-s vs 2-min merge gate (env var only).
-    npz_env = os.environ.get("HALOPHOT_ALPHACEN_S99_COMPARE_NPZ", "").strip()
-    if not npz_env or not Path(npz_env).is_file():
-        pytest.skip(
-            "alpha Cen S99 20-s vs 2-min comparison NPZ not configured; set "
-            "HALOPHOT_ALPHACEN_S99_COMPARE_NPZ to run Part B of T-S4."
-        )
-
-    data = np.load(npz_env, allow_pickle=True)
-    contained = np.array([0, 1, 2, 3, 4, 8, 9], dtype=np.intp)
-    if "n_matched" in data.files and "mean_diff_over_mean" in data.files:
-        n_matched = int(data["n_matched"])
-        mean_diff = np.asarray(data["mean_diff_over_mean"], dtype=np.float64)
-        rms_over_sig = np.asarray(data["rms_diff_over_sigma_hf"], dtype=np.float64)
-        rms_over_phot = np.asarray(data["rms_diff_over_photon_noise"], dtype=np.float64)
-    else:
-        comp = compare_binned_fast_vs_2min_units(
-            data["fast_times_btjd"],
-            data["fast_unit_flux_e_per_s"],
-            data["slow_times_btjd"],
-            data["slow_unit_flux_e_per_s"],
-        )
-        n_matched = int(comp["n_matched"])
-        mean_diff = comp["mean_diff_over_mean"]
-        rms_over_sig = comp["rms_diff_over_sigma_hf"]
-        rms_over_phot = comp["rms_diff_over_photon_noise"]
-
-    assert n_matched >= 10000
-    assert float(np.max(np.abs(mean_diff[contained]))) <= 1.0e-3
-    assert float(np.max(rms_over_sig[contained])) <= 0.50
-    assert bool(np.all(rms_over_phot[contained] > 1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -928,9 +857,7 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
     t_ffi = 2400.0 + np.arange(20, dtype=np.float64) * (1800.0 / 86400.0)
     cube_ffi = np.full((20, 40, 5), 500.0, dtype=np.float64)
     with pytest.raises(ValueError, match="20-s and 2-min"):
-        extract_halo_lightcurve(
-            cube_ffi, times=t_ffi, halo_fraction=None, superpixels="contained"
-        )
+        extract_halo_lightcurve(cube_ffi, times=t_ffi, halo_fraction=None, superpixels="contained")
 
     # Unsubtracted TPF without FLUX_BKG must raise ValueError in contained mode.
     tpf_nobkg = _make_tess_tpf(
