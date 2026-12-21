@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
+from scipy import ndimage
 from scipy.signal import savgol_filter
 
 from ._contract import BkgCovariance
@@ -629,6 +630,7 @@ def build_superpixel_units(
     full_well_rate: float | None = None,
     pos_corr1: np.ndarray | None = None,
     pos_corr2: np.ndarray | None = None,
+    pixel_quality_2d: np.ndarray | None = None,
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
     """Identify saturated columns, build E1 superpixels, validate cross-half, and budget errors."""
     # Deferred import avoids a circular dependency and keeps `import halophot.superpixels` light.
@@ -736,11 +738,24 @@ def build_superpixel_units(
     )
 
     dt_sec = max(float(dt_days) * 86400.0, 1.0)
-    sat_cols = [
-        c
-        for c in range(nx)
-        if bool(np.any(np.isfinite(p99_cal[:, c]) & (p99_cal[:, c] >= sat_rate)))
-    ]
+    # Candidates are limited to the target's own saturated blob: the 8-connected component of
+    # saturated pixels carrying the most flux. Disconnected saturated stars are not offered.
+    sat_img = np.isfinite(p99_cal) & (p99_cal >= sat_rate)
+    blob_labels, n_blobs = ndimage.label(sat_img, structure=np.ones((3, 3), dtype=int))
+    target_blob = np.zeros_like(sat_img)
+    if n_blobs >= 1:
+        blob_flux = ndimage.sum(
+            np.where(np.isfinite(med_sub), np.maximum(med_sub, 0.0), 0.0),
+            blob_labels,
+            index=np.arange(1, n_blobs + 1),
+        )
+        target_blob = blob_labels == (int(np.argmax(blob_flux)) + 1)
+    sat_cols = [c for c in range(nx) if bool(np.any(target_blob[:, c]))]
+    bad_pq_bits = np.uint16(0)
+    if pixel_quality_2d is not None:
+        from ._contract import PixelQuality
+
+        bad_pq_bits = np.uint16(PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK)
 
     units: list[SuperpixelUnit] = []
     multi_run_cols: list[int] = []
@@ -763,7 +778,8 @@ def build_superpixel_units(
                     col_h1, sat_rate=sat_rate, low_rate=low_rate
                 )
             else:
-                lo1, hi1, cls1 = row_lo, row_hi, cls_full
+                # Not saturated in this half: non-stationary, so it cannot be validated.
+                lo1, hi1, cls1 = row_lo, row_hi, "EDGE"
 
             col_h2 = p99_cal_h2[:, col]
             if bool(np.any(np.isfinite(col_h2) & (col_h2 >= sat_rate))):
@@ -771,7 +787,7 @@ def build_superpixel_units(
                     col_h2, sat_rate=sat_rate, low_rate=low_rate
                 )
             else:
-                lo2, hi2, cls2 = row_lo, row_hi, cls_full
+                lo2, hi2, cls2 = row_lo, row_hi, "EDGE"
         else:
             lo1, hi1, cls1 = row_lo, row_hi, cls_full
             lo2, hi2, cls2 = row_lo, row_hi, cls_full
@@ -861,6 +877,11 @@ def build_superpixel_units(
             offered = False
             drop_reason = "multiple_runs"
             multi_run_cols.append(col)
+        elif pixel_quality_2d is not None and bool(
+            np.any((np.asarray(pixel_quality_2d)[row_lo : row_hi + 1, col] & bad_pq_bits) != 0)
+        ):
+            offered = False
+            drop_reason = "pixel_quality"
         elif finite_frac < MIN_FINITE_CADENCE_FRACTION:
             offered = False
             drop_reason = "too_few_finite_cadences"

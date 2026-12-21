@@ -175,24 +175,33 @@ def _oscillation_metrics(
     times: np.ndarray,
     flux: np.ndarray,
     *,
-    n_boot: int = 200,
-    seed: int = 20261220,
-) -> tuple[float, float, np.ndarray]:
-    """Return ``(nu_max_uhz, excess_rms_ppm, boot_rms_ppm)`` from Lomb-Scargle PSD."""
+    df_day: float | None = None,
+) -> tuple[float, float, np.ndarray, float]:
+    """Return ``(nu_max_uhz, excess_rms_ppm, excess_band_psd, df_uhz)`` from a Lomb-Scargle PSD.
+
+    The PSD is normalized by Parseval's theorem over the *full* one-sided band
+    ``(0, f_Nyquist]`` so that it integrates to the time-domain variance; only the
+    ``[20, 450]`` uHz part is then used. ``df_day`` fixes the frequency grid so that two
+    light curves can be compared bin by bin.
+    """
     ok = np.isfinite(times) & np.isfinite(flux)
     t = times[ok]
     y = flux[ok]
     y = (y / float(np.median(y)) - 1.0) * 1e6
 
-    t_span_days = float(t[-1] - t[0])
-    df_day = 1.0 / (4.0 * max(t_span_days, 1.0))
-    freqs_day = np.arange(20.0 / DAY_TO_MUHZ, 450.0 / DAY_TO_MUHZ, df_day)
-    freqs_uhz = freqs_day * DAY_TO_MUHZ
-    df_uhz = float(freqs_uhz[1] - freqs_uhz[0])
+    if df_day is None:
+        df_day = 1.0 / (4.0 * max(float(t[-1] - t[0]), 1.0))
+    dt_med_day = float(np.median(np.diff(t)))
+    f_nyq_day = 0.5 / dt_med_day
+    freqs_full = np.arange(df_day, f_nyq_day, df_day)
+    df_uhz = float(df_day * DAY_TO_MUHZ)
 
     ls = LombScargle(t, y, normalization="psd")
-    power = ls.power(freqs_day)
-    psd = power * (float(np.var(y)) / max(float(np.sum(power) * df_uhz), 1e-30))
+    power_full = ls.power(freqs_full, method="fast")
+    psd_full = power_full * (float(np.var(y)) / max(float(np.sum(power_full) * df_uhz), 1e-30))
+    band = (freqs_full * DAY_TO_MUHZ >= 20.0) & (freqs_full * DAY_TO_MUHZ < 450.0)
+    freqs_uhz = freqs_full[band] * DAY_TO_MUHZ
+    psd = psd_full[band]
 
     bg_mask = (freqs_uhz >= 250.0) & (freqs_uhz <= 400.0)
     white_bg = float(np.median(psd[bg_mask]))
@@ -212,18 +221,30 @@ def _oscillation_metrics(
     excess_var = max(float(np.sum(ex_band) * df_uhz), 0.0)
     excess_rms = math.sqrt(excess_var)
 
-    # Frequency-bin block bootstrap (blocks of 4 oversampled bins = 1 independent resolution element).
-    rng = np.random.default_rng(seed)
-    blk = 4
-    n_blocks = max(1, ex_band.size // blk)
-    blocks = ex_band[: n_blocks * blk].reshape(n_blocks, blk)
-    boot_rms = np.empty(n_boot, dtype=np.float64)
-    for b in range(n_boot):
-        draw = rng.integers(0, n_blocks, size=n_blocks)
-        b_var = max(float(np.sum(blocks[draw]) * df_uhz), 0.0)
-        boot_rms[b] = math.sqrt(b_var)
+    return nu_max, excess_rms, ex_band, df_uhz
 
-    return nu_max, excess_rms, boot_rms
+
+def _paired_bootstrap_sigma(
+    ex_a: np.ndarray, ex_b: np.ndarray, df_uhz: float, *, n_boot: int = 500, seed: int = 20261220
+) -> float:
+    """Std of ``rms_a - rms_b`` over frequency-block resamples shared by both spectra.
+
+    Both light curves are extractions of the same stellar signal, so their excess power is
+    strongly correlated; resampling the same blocks for each keeps that covariance.
+    """
+    blk = 4  # 4 oversampled bins = 1 independent resolution element
+    n = min(ex_a.size, ex_b.size)
+    n_blocks = max(1, n // blk)
+    ba = ex_a[: n_blocks * blk].reshape(n_blocks, blk)
+    bb = ex_b[: n_blocks * blk].reshape(n_blocks, blk)
+    rng = np.random.default_rng(seed)
+    diff = np.empty(n_boot, dtype=np.float64)
+    for k in range(n_boot):
+        draw = rng.integers(0, n_blocks, size=n_blocks)
+        ra = math.sqrt(max(float(np.sum(ba[draw]) * df_uhz), 0.0))
+        rb = math.sqrt(max(float(np.sum(bb[draw]) * df_uhz), 0.0))
+        diff[k] = ra - rb
+    return float(np.std(diff))
 
 
 def run_pollux_regression(data_path: str | Path) -> dict[str, Any]:
@@ -247,9 +268,13 @@ def run_pollux_regression(data_path: str | Path) -> dict[str, Any]:
     sig_halo = _sigma_hf(t_h[inl_h], f_h[inl_h])
     sig_sp = _sigma_hf(t_s[inl_s], f_s[inl_s])
 
-    nu_halo, amp_halo, boot_halo = _oscillation_metrics(t_h[inl_h], f_h[inl_h])
-    nu_sp, amp_sp, boot_sp = _oscillation_metrics(t_s[inl_s], f_s[inl_s])
-    sigma_boot = float(math.hypot(np.std(boot_halo), np.std(boot_sp)))
+    span = max(float(t_h[inl_h][-1] - t_h[inl_h][0]), float(t_s[inl_s][-1] - t_s[inl_s][0]))
+    df_day = 1.0 / (4.0 * max(span, 1.0))
+    nu_halo, amp_halo, ex_halo, df_uhz = _oscillation_metrics(
+        t_h[inl_h], f_h[inl_h], df_day=df_day
+    )
+    nu_sp, amp_sp, ex_sp, _ = _oscillation_metrics(t_s[inl_s], f_s[inl_s], df_day=df_day)
+    sigma_boot = _paired_bootstrap_sigma(ex_sp, ex_halo, df_uhz)
 
     return {
         "offered_cols": offered_cols,
@@ -293,8 +318,16 @@ def main() -> None:
     print(
         f"Excess RMS [60, 120] uHz: contained = {res['amp_sp_ppm']:.1f} ppm, "
         f"halo-only = {res['amp_halo_ppm']:.1f} ppm "
-        f"(combined sigma_boot = {res['sigma_boot_ppm']:.1f} ppm)"
+        f"(paired sigma_boot = {res['sigma_boot_ppm']:.1f} ppm)"
     )
+
+    for tag, key in (("halo-only", "lc_halo"), ("contained", "lc_sp")):
+        m = res[key].meta
+        print(
+            f"Solver ({tag}): n_cad={len(res[key])}, HALOCONV={m.get('HALOCONV')}, "
+            f"HALOEXIT={m.get('HALOEXIT')}, HALONIT={m.get('HALONIT')}, "
+            f"HALOKKT={m.get('HALOKKT')}, HALOKTOL={m.get('HALOKTOL')}"
+        )
 
     assert res["offered_cols"] == EXPECTED_CONTAINED_COLS
     assert res["edge_cols"] == EXPECTED_EDGE_COLS

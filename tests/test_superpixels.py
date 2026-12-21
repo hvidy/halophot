@@ -364,8 +364,14 @@ def _solve_exact_tv_lp_charnes_cooper(
 # ---------------------------------------------------------------------------
 
 
-def test_ts1_synthetic_bleed_stamp_gain_recovery_and_five_percent_validity_rule() -> None:
-    """T-S1: Contained gain=1, EDGE marginal gain, <5% amplitude recovery, and 5% validity rule."""
+def test_ts1_low_jitter_smoke_gain_recovery_and_five_percent_validity_rule() -> None:
+    """T-S1 low-jitter smoke test (NOT a realistic-jitter test).
+
+    The synthetic stamp uses far smaller pointing jitter than a real TESS sector, so the
+    unit gain of 1 checked here is only a smoke test of the arithmetic. The real-data
+    unit-gain check is T-S2 on Pollux S20 (``HALOPHOT_POLLUX_S20_DIR``). Checks: contained
+    gain=1, EDGE marginal gain, <5% amplitude recovery, and the 5% validity rule.
+    """
     sim = _simulate_tess_bleed_tpf()
     tpf = sim["tpf"]
     sub_nojit = sim["sub_nojit"]
@@ -757,6 +763,15 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
     tpf_sub_false = _make_tess_tpf(
         sub2 + bkg2, t2, flux_err=err2, flux_bkg=bkg2, bkgsub=False, dt_days=dt_2m
     )
+    # Contained mode needs background-subtracted FLUX: unsubtracted input is refused.
+    with pytest.raises(ValueError, match="BKGSUB=True"):
+        extract_halo_lightcurve(
+            tpf_sub_false,
+            superpixels="contained",
+            sub=16,
+            exclude_zero_mean_sky=False,
+            sigclip=False,
+        )
     lc1 = extract_halo_lightcurve(
         tpf_sub_true,
         superpixels="contained",
@@ -764,19 +779,7 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
         exclude_zero_mean_sky=False,
         sigclip=False,
     )
-    lc2 = extract_halo_lightcurve(
-        tpf_sub_false,
-        superpixels="contained",
-        sub=16,
-        exclude_zero_mean_sky=False,
-        sigclip=False,
-    )
-    assert np.allclose(
-        np.asarray(lc1.flux, dtype=np.float64),
-        np.asarray(lc2.flux, dtype=np.float64),
-        rtol=0.0,
-        atol=1e-12,
-    )
+    assert np.all(np.isfinite(np.asarray(lc1.flux, dtype=np.float64)[lc1["inlier_mask"]]))
 
     # 3. Error budget scaling: two contained units with exact 2:1 length ratio (27 vs 54 rows),
     # equal mean flux, uniform SMEAR_ERR = 4.0 e-/s, and rank-1 spatially uniform BKG_CHOL = 2.0.
@@ -799,6 +802,8 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
     sub3[:, :, 6] = 256.0 * (1.0 + common_rel[:, None])
     sub3[:, 50, 2] = col2_core_flux * (1.0 + common_rel)
     sub3[:, 36:64, 6] = col6_core_flux * (1.0 + common_rel[:, None])
+    # Bridge saturated row joining cols 2 and 6 so both belong to the one target blob.
+    sub3[:, 50, 3:6] = col6_core_flux * (1.0 + common_rel[:, None])
 
     smear3 = np.full((n_c3, nx3), 4.0, dtype=np.float64)
     basis3 = np.ones((1, ny3, nx3), dtype=np.float64)
@@ -843,10 +848,10 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
     with fits.open(tmp_fits) as hdul:
         assert hdul[0].header["SPMODE"] == "contained"
         assert hdul[0].header["SPFWSRC"] == "header"
-        assert hdul[0].header["SPNCONT"] == 2
+        assert hdul[0].header["SPNCONT"] == 5
         assert "FLUX_ERR_EMP" in {c.name.upper() for c in hdul[1].columns}
         assert "SUPERPIXELS" in hdul
-        assert len(hdul["SUPERPIXELS"].data) == 2
+        assert len(hdul["SUPERPIXELS"].data) == 5
 
     tmp_fits2 = tmp_path / "sp_write_fits.fits"
     write_lightcurve_fits(lc3, tmp_fits2, overwrite=True)

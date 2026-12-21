@@ -216,6 +216,22 @@ def _solver_meta(fit: HaloFitResult) -> dict[str, Any]:
     return meta
 
 
+def _segmented_superpixel_hdu(reports: tuple[SuperpixelReport, ...]) -> fits.BinTableHDU:
+    """Concatenate per-segment ``SUPERPIXELS`` tables, adding a 1-based ``SEGMENT`` column."""
+    hdus = [rep.to_fits_hdu() for rep in reports]
+    cols = [
+        fits.Column(
+            name=c.name,
+            format=c.format,
+            array=np.concatenate([np.asarray(h.data[c.name]) for h in hdus]),
+        )
+        for c in hdus[0].columns
+    ]
+    seg = np.concatenate([np.full(len(h.data), i + 1, dtype=np.int32) for i, h in enumerate(hdus)])
+    cols.insert(0, fits.Column(name="SEGMENT", format="J", array=seg))
+    return fits.BinTableHDU.from_columns(cols, name="SUPERPIXELS")
+
+
 def _add_superpixel_diagnostics(lc: Any, hdul: fits.HDUList) -> bool:
     """Append primary ``SP*`` cards, ``FLUX_ERR_EMP``, and ``SUPERPIXELS`` HDU idempotently."""
     meta = getattr(lc, "meta", None)
@@ -264,8 +280,12 @@ def _add_superpixel_diagnostics(lc: Any, hdul: fits.HDUList) -> bool:
                 )
                 changed = True
 
+    seg_reports = meta.get("SUPERPIXEL_SEGMENT_REPORTS")
     if isinstance(sp_report, SuperpixelReport) and "SUPERPIXELS" not in hdul:
         hdul.append(sp_report.to_fits_hdu())
+        changed = True
+    elif seg_reports and "SUPERPIXELS" not in hdul:
+        hdul.append(_segmented_superpixel_hdu(tuple(seg_reports)))
         changed = True
 
     return changed
@@ -1710,7 +1730,7 @@ def _stitch_halo_segments(
         for sp_key in _SP_HEADER_COMMENTS:
             if sp_key in seg_lcs[0].meta:
                 stitched_base.meta[sp_key] = seg_lcs[0].meta[sp_key]
-        for max_key in ("SPSCATF", "SPSIGHF", "SPOOS12", "SPOOS21"):
+        for max_key in ("SPSIGHF", "SPSIGPH", "SPOOS12", "SPOOS21"):
             vals = [
                 float(seg.meta[max_key])
                 for seg in seg_lcs
@@ -1718,11 +1738,24 @@ def _stitch_halo_segments(
             ]
             if vals:
                 stitched_base.meta[max_key] = float(max(vals))
+        sig_hf = stitched_base.meta.get("SPSIGHF")
+        sig_ph = stitched_base.meta.get("SPSIGPH")
+        if sig_hf is not None and sig_ph is not None and float(sig_ph) > 0.0:
+            # Same definition as the single-segment card: SPSCATF = SPSIGHF / SPSIGPH.
+            stitched_base.meta["SPSCATF"] = float(sig_hf) / float(sig_ph)
         stitched_base.meta["SPNINV"] = int(
             sum(int(seg.meta.get("SPNINV", 0)) for seg in seg_lcs)
         )
         if len(seg_lcs) > 1:
+            seg_reports = tuple(
+                seg.meta["SUPERPIXEL_REPORT"]
+                for seg in seg_lcs
+                if seg.meta.get("SUPERPIXEL_REPORT") is not None
+            )
             stitched_base.meta.pop("SUPERPIXEL_REPORT", None)
+            if seg_reports:
+                # One SUPERPIXELS row block per segment (SEGMENT column).
+                stitched_base.meta["SUPERPIXEL_SEGMENT_REPORTS"] = seg_reports
     solver_keys = {key for key, _ in _SOLVER_HEADER_CARDS}
     for key in solver_keys & set(stitched_base.meta):
         del stitched_base.meta[key]  # stitch() keeps the first segment's cards
@@ -2197,6 +2230,12 @@ def _extract_contained_superpixels_lightcurve(
     w_init: np.ndarray | None,
 ) -> HaloLightCurve:
     """Extract a halo light curve in ``superpixels='contained'`` mode."""
+    if tpf_obj is not None and not aux["bkgsub"]:
+        raise ValueError(
+            "superpixels='contained' requires a background-subtracted FLUX (BKGSUB=True): "
+            "the coherent background variance of a column sum is only propagated for "
+            "background-subtracted input."
+        )
     n_cad, ny, nx = flux_view.shape
     bg_mask_2d = (aux["pq_2d"] & np.uint16(PixelQuality.BKG_USED)) != 0
 
@@ -2244,6 +2283,7 @@ def _extract_contained_superpixels_lightcurve(
         full_well_rate=mask_cfg.full_well_rate,
         pos_corr1=aux["pc1"],
         pos_corr2=aux["pc2"],
+        pixel_quality_2d=aux["pq_2d"],
     )
 
     offered_units = tuple(u for u in sp_report.units if u.offered)
