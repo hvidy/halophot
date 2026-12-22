@@ -9,9 +9,9 @@ This page is for someone who wants to change the code. `halophot.extract_halo_li
 | 3 | Sum saturated columns, if asked to | `superpixels.py` |
 | 4 | Find the weights | `optimise.py` |
 | 5 | Work out the uncertainties | `noise.py` |
-| 6 | Build the light curve and write the file | `output.py` |
+| 6 | Build the light curve | `lightcurve.py`, `output.py` |
 
-With `split_times`, `segments.py` splits the observation, steps 2 to 5 run on each part, and the parts are joined.
+With `split_times`, `segments.py` splits the observation, steps 2 to 6 run on each part, and the parts are joined. `lc.to_fits` writes the file; that code is in `output.py`.
 
 ## Where to look to change a thing
 
@@ -30,14 +30,14 @@ With `split_times`, `segments.py` splits the observation, steps 2 to 5 run on ea
 | how it is minimised | `lbfgs.py` (default) or `lp.py` (exact) |
 | which cadences `sigclip` leaves out | `clipping.py` |
 | the diagnostic figure | `plotting.py` |
-| header cards and quality flags | `output.py` |
+| FITS header entries and quality flags | `output.py`; `eligibility.py` for the entries about removed pixels |
 | the `halo` command | `cli.py` |
 
 ## Leave these alone
 
-- `_contract.py` and `_precision.py` are shared with `mundey` and `tessbkgd`, which carry their own copies. The three packages have to agree on them, and no test here notices if they stop doing so.
-- `halo_tools.py` and `halo_objectives.py` are version 1. They are kept so that old scripts give the same numbers.
+- `_contract.py` and `_precision.py` are shared with `mundey` and `tessbkgd`, which carry their own copies. If you must change one, change it in all three packages: no test here notices a difference.
+- `halo_tools.py` and `halo_objectives.py` are version 1, kept so that old scripts give the same numbers. They also use `objectives.py`, `simplex.py`, `lbfgs.py` and `noise.py`, so a change there can alter those numbers.
 
 ## After a change
 
-Run the tests with `pytest` and the style check with `ruff check src tests`. If a change is not meant to alter results, extract one light curve before and after it and compare them with `np.array_equal`. The numbers should be identical, not just close.
+You need the [development install](install.md). Run the tests with `pytest` and the style check with `ruff check src tests`. If a change is not meant to alter results, extract one light curve before and after it and compare them with `np.array_equal(before.flux.value, after.flux.value, equal_nan=True)`. The numbers should be identical, not just close.
