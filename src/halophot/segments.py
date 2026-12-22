@@ -177,6 +177,9 @@ def _superpixel_cards(segments: list[HaloLightCurve]) -> dict[str, Any]:
     if "SPSIGHF" in cards and cards.get("SPSIGPH", 0.0) > 0.0:
         cards["SPSCATF"] = cards["SPSIGHF"] / cards["SPSIGPH"]
     cards["SPNINV"] = sum(int(meta["SPNINV"]) for meta in metas)
+    # One part with a lower limit makes the whole light curve one.
+    if any(meta.get("SPGAINM") == "lower_limit" for meta in metas):
+        cards["SPGAINM"] = "lower_limit"
     return cards
 
 
@@ -207,6 +210,8 @@ def join_segments(
     joined.meta |= _solver_cards(segments)
     if "SPMODE" in segments[0].meta:
         joined.meta |= _superpixel_cards(segments)
+        if joined.meta.get("SPGAINM") == "lower_limit":
+            joined.meta.pop("SPGAIN", None)  # stitch() may have kept that of another part
         joined.meta["SUPERPIXEL_SEGMENT_REPORTS"] = tuple(
             segment.meta["SUPERPIXEL_REPORT"] for segment in segments
         )

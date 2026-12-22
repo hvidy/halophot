@@ -182,14 +182,13 @@ def _add_superpixels(lc: Any, hdul: fits.HDUList) -> None:
     """Add what summing saturated columns did: cards, empirical errors and the table."""
     report = lc.meta.get("SUPERPIXEL_REPORT")
     segments = lc.meta.get("SUPERPIXEL_SEGMENT_REPORTS")
-    cards = {}
-    if isinstance(report, SuperpixelReport):
-        cards = {key: value for key, (value, _) in report.header_cards().items()}
+    cards = report.header_cards() if isinstance(report, SuperpixelReport) else {}
+    values = {key: value for key, (value, _) in cards.items()}
+    # The comments depend on the mode, which all the parts of a split observation share.
+    described = segments[0].header_cards() if segments else cards
+    comments = SUPERPIXEL_CARDS | {key: comment for key, (_, comment) in described.items()}
     # What stands in lc.meta wins: after split_times it describes all the parts together.
-    _set_cards(hdul[0].header, cards | dict(lc.meta), SUPERPIXEL_CARDS)
-    # The usual comment names only the other two modes; it stays, so that their files do not change.
-    if hdul[0].header.get("SPMODE") == "all":
-        hdul[0].header.comments["SPMODE"] = "Superpixel mode (none, contained or all)"
+    _set_cards(hdul[0].header, values | dict(lc.meta), comments)
     _add_column(lc, "flux_err_empirical", hdul, "FLUX_ERR_EMP", "D")
     if isinstance(report, SuperpixelReport):
         hdul.append(superpixels_hdu([report]))

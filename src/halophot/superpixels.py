@@ -45,6 +45,8 @@ and ``"invalid_cadence_fraction"`` do not apply, and every cadence with a finite
 A column that is full from top to bottom carries no signal, and is dropped as ``"pinned"``:
 either every row is saturated in most cadences, or the sum varies less from one cadence to the
 next than its photon noise. ``"CONTAINED"`` columns are treated as with ``"contained"``.
+If an ``"EDGE"`` column is used the gain is unknown: there is no ``SPGAIN``, and ``SPGAINM``
+is ``"lower_limit"``.
 
 Each offered unit is one fixed superpixel, the background-subtracted column sum::
 
@@ -625,7 +627,7 @@ def build_superpixel_units(
         lossy = use_edge_columns and at_edge  # summed although some charge may be lost
 
         whole, other = _column_sums(pixels, good, col, envelope, halves, levels)
-        if lossy:  # charge is lost whatever the cadence, so every finite sum is used
+        if lossy:  # charge may be lost in any cadence, so every finite sum is used
             whole, other = (x._replace(valid=x.finite) for x in (whole, other))
         valid = whole.valid if lossy else whole.valid & other.valid
         valid_fraction = float(np.mean(valid))
@@ -700,15 +702,17 @@ def build_superpixel_units(
     n_lossy = sum(unit.classification == "EDGE" for unit in offered)
     if n_lossy:
         warn_user(
-            f"{n_lossy} saturated column(s) lose charge at the edge of the stamp or CCD, "
-            "so amplitudes are lower limits."
+            f"{n_lossy} saturated column(s) may lose charge at the edge of the stamp or CCD, "
+            "so treat amplitudes as lower limits."
         )
 
     invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
     # A cadence is lost if a sum is not finite (glitch) or charge may have left it (invalid).
     glitch[good[not_finite]] = True
     invalid[good[not_valid & ~not_finite]] = True
-    edge = [unit for unit in units if unit.classification == "EDGE" and not unit.offered]
+    edge = [unit for unit in units if unit.classification == "EDGE"]
+    left_out = [unit for unit in edge if not unit.offered]
+    n_contained = len(offered) - n_lossy
     halo_flux = float(np.sum(_positive(np.where(halo, images.median_net, 0.0))))
     report = SuperpixelReport(
         mode=mode,
@@ -719,8 +723,8 @@ def build_superpixel_units(
         ccd_row0=first_row,
         units=tuple(units),
         n_saturated_cols=len(units),
-        n_contained_offered=len(offered) - n_lossy,
-        n_contained_dropped=len(units) - len(offered) - len(edge),
+        n_contained_offered=n_contained,
+        n_contained_dropped=len(units) - len(edge) - n_contained,
         n_edge_cols=len(edge),
         n_ccd_edge_cols=sum(unit.reaches_ccd_edge for unit in units),
         n_halo_pixels=int(np.sum(halo)),
@@ -729,9 +733,11 @@ def build_superpixel_units(
         n_glitch_cadences_dropped=int(np.sum(glitch)),
         stamp_flux_e_per_s=stamp_flux,
         contained_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in offered)),
-        edge_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in edge)),
+        edge_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in left_out)),
         halo_flux_fraction=halo_flux / stamp_flux if stamp_flux > 0.0 else 0.0,
     )
+    if n_lossy:  # a column that loses charge has a gain below 1, by an unknown amount
+        report = dataclasses.replace(report, assumed_gain=float("nan"), gain_method="lower_limit")
     return report, halo, invalid, glitch
 
 

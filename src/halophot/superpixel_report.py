@@ -145,6 +145,8 @@ class SuperpixelReport:
         cards: dict[str, tuple[Any, str]] = {}
         for key, (name, comment) in _CARDS.items():
             value = getattr(self, name)
+            if self.mode == "all":
+                comment = _ALL_COMMENTS.get(key, comment)
             value = value.item() if isinstance(value, np.generic) else value
             if not isinstance(value, float) or np.isfinite(value):
                 cards[key] = (value, comment)
@@ -168,6 +170,11 @@ _CARDS: dict[str, tuple[str, str]] = {
     if "card" in f.metadata
 }
 SUPERPIXEL_CARDS: dict[str, str] = {key: comment for key, (_, comment) in _CARDS.items()}
+#: Comments that are different with ``superpixels="all"``.
+_ALL_COMMENTS: dict[str, str] = {
+    "SPMODE": "Superpixel mode (none, contained or all)",
+    "SPNEDGE": "Edge bleed columns, used or not",
+}
 _DTYPES = {"J": "i4", "L": "?", "D": "f8", "12A": "U12", "28A": "U28"}
 #: ``(column, attribute of the unit, FITS format, numpy dtype)``.
 _COLUMNS: tuple[tuple[str, str, str, str], ...] = tuple(
