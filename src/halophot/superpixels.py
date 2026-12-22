@@ -1,4 +1,10 @@
-"""Contained-column superpixel construction, cross-half validation, and contribution-space solve.
+"""Use the light in saturated columns: ``superpixels="contained"``.
+
+Charge from a saturated pixel spills along its column but is not lost, so the sum over the
+column still follows the star. If all the charge of a column stays on the stamp (the column is
+*contained*), that sum becomes one more time series, a *unit*, with a weight of its own.
+:func:`build_superpixel_units` finds these columns, and :func:`solve_in_contribution_space`
+finds the weights of the units and the halo pixels together.
 
 Used by ``extract_halo_lightcurve(..., superpixels="contained")`` (TESS 20-s and
 2-min data only). All rates are in e-/s per pixel; ``fw`` is the full-well rate

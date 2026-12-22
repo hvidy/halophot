@@ -4,7 +4,7 @@ The steps, in the order they run:
 
 1. :func:`~halophot.stamp.read_stamp` reads the file and converts it to e-/s.
 2. :func:`~halophot.masking.build_halo_masks` chooses the pixels and cadences.
-3. ``_read_inputs`` reads what will be added up: one row per halo pixel. With
+3. ``_prepare_inputs`` reads what will be added up: one row per halo pixel. With
    ``superpixels="contained"`` there are also rows that are the sum of a saturated column.
    From here on both are treated alike.
 4. ``_fit`` finds the weight of every row (:func:`~halophot.optimise_halo`).
@@ -119,11 +119,12 @@ def _resolve_configs(
 class _Inputs:
     """The time series that the light curve is a weighted sum of.
 
-    The first rows of ``series`` are column sums, one for each of ``units`` (none, unless
-    ``superpixels="contained"``). The others are single halo pixels, at ``(rows, cols)``.
+    Each row of ``series`` gets one weight. The first rows are summed saturated columns, which
+    ``sums`` describes (none, unless ``superpixels="contained"``). The others are single halo
+    pixels, at ``(rows, cols)``.
     """
 
-    units: tuple[SuperpixelUnit, ...]
+    sums: tuple[SuperpixelUnit, ...]
     rows: np.ndarray
     cols: np.ndarray
     #: Numbers of the cadences used, and their times.
@@ -145,7 +146,7 @@ class _Inputs:
     @property
     def pixels(self) -> np.ndarray:
         """The rows of ``series`` that are single pixels."""
-        return self.series[len(self.units) :]
+        return self.series[len(self.sums) :]
 
     @property
     def any_repaired(self) -> bool:
@@ -163,15 +164,15 @@ class _Inputs:
     def on_stamp(self, values: np.ndarray, elsewhere: float = 0.0) -> np.ndarray:
         """An image with one value per row of ``series`` at the pixels that it came from."""
         image = np.full(self.halo.shape, elsewhere)
-        for value, unit in zip(values, self.units, strict=False):
+        for value, unit in zip(values, self.sums, strict=False):
             image[unit.row_lo : unit.row_hi + 1, unit.col] = value
-        image[self.rows, self.cols] = values[len(self.units) :]
+        image[self.rows, self.cols] = values[len(self.sums) :]
         return image
 
     def every_pixel(self) -> tuple[np.ndarray, np.ndarray]:
-        """Rows and columns of all pixels that have a weight, those of the units first."""
-        rows = [np.arange(unit.row_lo, unit.row_hi + 1) for unit in self.units]
-        cols = [np.full(unit.n_rows, unit.col) for unit in self.units]
+        """Rows and columns of all pixels that have a weight, those of the summed columns first."""
+        rows = [np.arange(unit.row_lo, unit.row_hi + 1) for unit in self.sums]
+        cols = [np.full(unit.n_rows, unit.col) for unit in self.sums]
         return np.concatenate([*rows, self.rows]), np.concatenate([*cols, self.cols])
 
     def starting_weights(self, w_init: np.ndarray | None) -> np.ndarray | None:
@@ -187,7 +188,7 @@ class _Inputs:
             raise ValueError(f"w_init must be 1D ({n},) or 2D {shape}, got shape {w_init.shape}.")
         if w_init.shape != shape:
             raise ValueError(f"2D w_init shape {w_init.shape} does not match {shape}.")
-        in_units = [np.nanmean(w_init[x.row_lo : x.row_hi + 1, x.col]) for x in self.units]
+        in_units = [np.nanmean(w_init[x.row_lo : x.row_hi + 1, x.col]) for x in self.sums]
         start = np.concatenate([in_units, w_init[self.rows, self.cols]])
         start = np.where(np.isfinite(start) & (start > 0.0), start, 0.0)
         total = float(np.sum(start))
@@ -223,14 +224,18 @@ def _choose_pixels(stamp: Stamp, config: MaskConfig) -> HaloMaskResult:
     )
 
 
-def _noise_with_floor(
+def _noise_with_fallback(
     stamp: Stamp,
     cadences: np.ndarray,
     rows: np.ndarray,
     cols: np.ndarray,
     mean_rates: np.ndarray | None = None,
 ) -> NoiseData:
-    """The uncertainties of ``stamp``, with the least variance of the pixels ``(rows, cols)``."""
+    """The uncertainties of ``stamp``, plus the shot noise of the pixels ``(rows, cols)``.
+
+    Shot noise is only a fallback, for a pixel whose own noise cannot be told apart from the
+    errors that it shares with other pixels (``noise._random_variance``).
+    """
     noise = stamp.noise or NoiseData(stamp.flux.shape[0])
     if rows.size == 0 or not is_photon_rate(stamp.unit):
         return noise
@@ -265,7 +270,7 @@ def _contained_columns(
         halo_pixel_mask=choice.pixel_mask,
         tpf_obj=stamp.tpf,
         background=stamp.background,
-        noise=_noise_with_floor(stamp, cadences, *np.nonzero(wanted)),
+        noise=_noise_with_fallback(stamp, cadences, *np.nonzero(wanted)),
         bkgsub=stamp.background_subtracted,
         dt_days=stamp.dt_days,
         sky_level=config.sky_level,
@@ -283,32 +288,36 @@ def _every_nth(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarray, 
     return rows[keep], cols[keep]
 
 
-def _read_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
-    """Choose the pixels and cadences, read them, and mend cosmic-ray hits."""
+def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
+    """Choose the pixels and cadences, read them, and mend cosmic-ray hits.
+
+    This is where ``superpixels="contained"`` differs from the ordinary path: it puts summed
+    columns above the pixels, and takes their pixels out of the halo.
+    """
     choice = _choose_pixels(stamp, config)
     halo, use = choice.pixel_mask, choice.cadence_mask
-    report, charge_lost, not_finite, units = None, None, None, ()
+    report, charge_lost, not_finite, sums = None, None, None, ()
     if config.superpixels == "contained":
         report, halo, charge_lost, not_finite = _contained_columns(stamp, choice, config)
-        units = tuple(unit for unit in report.units if unit.offered)
-        if units:
+        sums = tuple(unit for unit in report.units if unit.offered)
+        if sums:
             use = use & ~charge_lost & ~not_finite
         else:  # no column is summed, so no cadence needs dropping for it
             charge_lost = not_finite = None
     cadences = np.flatnonzero(use)
     rows, cols = _every_nth(*np.nonzero(halo), int(config.sub))
-    if len(units) + rows.size < 1:
+    if len(sums) + rows.size < 1:
         offered = "" if report is None else "offered superpixel units or "
         raise ValueError(f"No {offered}halo pixels remained after subsampling.")
-    if units and cadences.size < 2:
+    if sums and cadences.size < 2:
         raise ValueError(
             "Fewer than 2 valid cadences remained after superpixel validity filtering."
         )
 
-    series = np.empty((len(units) + rows.size, cadences.size))
-    for k, total in enumerate(unit_series(stamp.flux, units, cadences)):
+    series = np.empty((len(sums) + rows.size, cadences.size))
+    for k, total in enumerate(unit_series(stamp.flux, sums, cadences)):
         series[k] = total
-    pixels = series[len(units) :]
+    pixels = series[len(sums) :]
     for where, values in stamp.flux.blocks(cadences, rows, cols, BLOCK):
         pixels[:, where] = values.T
     times, repairs = stamp.times[cadences], None
@@ -317,7 +326,7 @@ def _read_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
         if fast or cosmic_rays_mitigated(stamp.tpf) is False:
             repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
     return _Inputs(
-        units=units,
+        sums=sums,
         rows=rows,
         cols=cols,
         cadences=cadences,
@@ -337,7 +346,7 @@ def _fit(
 ) -> tuple[HaloFitResult, np.ndarray]:
     """Find the weight of every row. Returns the fit, and each row's share of the flux."""
     start = inputs.starting_weights(w_init)
-    if inputs.units:
+    if inputs.sums:
         return solve_in_contribution_space(
             inputs.series, inputs.times, w_init_phys=start, config=config
         )
@@ -396,7 +405,7 @@ def _flux_error(stamp: Stamp, inputs: _Inputs, weightmap: np.ndarray, norm: floa
         return error
     rows, cols = inputs.every_pixel()
     mean_rates = np.mean(inputs.pixels, axis=1) if inputs.any_repaired else None
-    noise = _noise_with_floor(stamp, inputs.cadences, rows, cols, mean_rates)
+    noise = _noise_with_fallback(stamp, inputs.cadences, rows, cols, mean_rates)
     repairs = None
     if inputs.any_repaired:
         repairs = inputs.repairs.in_cube(inputs.rows, inputs.cols, inputs.cadences, nx)
@@ -413,7 +422,6 @@ def _describe(
     if not isinstance(objective, str):
         objective = getattr(objective, "__name__", "custom")
     meta: dict[str, Any] = {
-        "WEIGHTMAP": inputs.on_stamp(fit.weights),
         "HALO_OBJ": str(objective)[:32],
         "HALO_LAG": int(config.lag),
         "BKGSUB": bool(stamp.background_subtracted),
@@ -426,7 +434,7 @@ def _describe(
     # Reported, never tuned to: what the masks removed and where the weight went.
     eligibility = inputs.choice.eligibility
     cards = dict(eligibility.header_cards())
-    weights = fit.weights[len(inputs.units) :]
+    weights = fit.weights[len(inputs.sums) :]
     if float(np.sum(weights)) > 0.0:
         cards |= weight_diagnostics(
             weights,
@@ -492,9 +500,10 @@ def _light_curve(
 
     flux = np.full(n_cadences, np.nan)
     flux[used] = fit.raw_flux / norm
-    meta = _describe(stamp, inputs, fit, config, flux)
-    flux_err = _flux_error(stamp, inputs, meta["WEIGHTMAP"], norm)
-    centroid_col, centroid_row = _centroids(stamp, inputs, meta["WEIGHTMAP"])
+    weightmap = inputs.on_stamp(fit.weights)
+    flux_err = _flux_error(stamp, inputs, weightmap, norm)
+    centroid_col, centroid_row = _centroids(stamp, inputs, weightmap)
+    meta = {"WEIGHTMAP": weightmap} | _describe(stamp, inputs, fit, config, flux)
 
     report = inputs.report
     if report is not None:
@@ -551,7 +560,7 @@ def _extract(
     w_init: np.ndarray | None,
 ) -> HaloLightCurve:
     """Extract the light curve of one unsplit observation."""
-    inputs = _read_inputs(stamp, mask_config)
+    inputs = _prepare_inputs(stamp, mask_config)
     fit, shares = _fit(inputs, w_init, optim_config)
     return _light_curve(stamp, inputs, fit, shares, optim_config, normalize)
 
@@ -632,7 +641,7 @@ def extract_halo_lightcurve(
         ``False`` it is the weighted sum of the pixel fluxes in their own units.
     compute_uncertainty : bool, optional
         Also estimate the uncertainties of the weights (``WEIGHTMAP_ERR``), by leaving out
-        one spacecraft orbit at a time (default ``False``).
+        one block of time at a time (default ``False``; four blocks, split at long gaps).
     superpixels : {"none", "contained"}, optional
         ``"contained"`` also uses the summed charge of saturated columns, for *TESS* 20-s and
         2-min data; it cannot be combined with ``solver="lp"``.
@@ -656,7 +665,8 @@ def extract_halo_lightcurve(
     lag : int, optional
         Compare each cadence with the one ``lag`` later (default 1).
     w_init : ndarray, optional
-        Weights to start from, ``(M,)`` for the fitted pixels or a ``(ny, nx)`` map.
+        Weights to start from: a ``(ny, nx)`` map, or one weight per fitted pixel (after one
+        per summed column, with ``superpixels="contained"``).
     legacy_tv : bool, optional
         Deprecated, has no effect.
 

@@ -57,7 +57,8 @@ class NoiseData:
     background_pixels: np.ndarray | None = None
     #: Order of the polynomial background.
     background_order: int | None = None
-    #: Least variance the detector allows, per pixel (or per cadence and pixel).
+    #: Shot noise of each pixel (or cadence and pixel), as a variance. Used only where the
+    #: pixel's own noise is lost in rounding (see ``_random_variance``).
     shot_var: np.ndarray | None = None
 
     def shot_var_at(self, where: slice, rows: np.ndarray, cols: np.ndarray) -> np.ndarray | None:
@@ -575,7 +576,8 @@ def compute_coherent_flux_err(
 ) -> np.ndarray:
     """1-sigma error of the light curve ``sum(weightmap_2d * flux) / norm_factor``.
 
-    Errors that pixels share (smear and background) are added coherently; see the
+    For use on plain arrays. ``extract_halo_lightcurve`` does not call it: both call
+    :func:`light_curve_error`, which is where to change the noise model. Errors that pixels share (smear and background) are added coherently; see the
     description at the top of this module.
 
     Args:
@@ -588,7 +590,7 @@ def compute_coherent_flux_err(
         bkg_cov: Covariance of the background coefficients (``BKG_CHOL``, ``BKG_BASIS``).
         flux_bkg_err: Error of the background in every pixel; used without ``bkg_cov``.
         bg_mask: Pixels that the background was fitted to.
-        shot_var: Least variance per pixel, for pixels whose error is nearly all shared.
+        shot_var: Shot-noise variance per pixel, for pixels whose error is nearly all shared.
         bkgsub: Whether the background was subtracted from ``flux``.
         bkg_order: Order of the polynomial background.
         norm_factor: What the light curve was divided by.

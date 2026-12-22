@@ -16,7 +16,11 @@ Supported signatures are inspected automatically before JIT compilation:
 * ``def my_fn(flux, step_mask): ...`` — light curve plus boolean gap-safe
   difference mask of shape ``(N - lag,)``.
 * Keyword-aware functions accepting any subset of
-  ``(flux, *, step_mask, weights, pixels, times, dt_nom, lag)``.
+  ``(flux, *, step_mask, weights, pixels, times, dt_nom, lag, eps, tau, gap_tol)``.
+
+``weights`` has one value per pixel, ``pixels`` is ``(pixel, cadence)`` flux, ``times`` and
+``dt_nom`` are the times and usual spacing of the cadences in days, and ``lag``, ``eps``, ``tau``
+and ``gap_tol`` are the solver options (``eps`` is the smoothing, already scaled to the data).
 """
 
 from __future__ import annotations
@@ -282,6 +286,7 @@ def resolve_objective(
             f"objective must be a registered objective name or callable, got {type(objective).__name__}."
         )
 
+    # Which of the values in _CONTEXT_KEYS does fn ask for? Known names are passed by name.
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
     pos_params = [
@@ -301,7 +306,7 @@ def resolve_objective(
     kw_keys: list[str] = []
     if all_pos_named:
         kw_keys.extend(p.name for p in pos_params)
-    else:
+    else:  # names of the user's own, such as f(x, m): the first is the flux, then the mask
         fallbacks = ["flux", "step_mask"]
         for p in pos_params:
             if p.name in _CONTEXT_KEYS:
