@@ -912,7 +912,7 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
         )
 
     # Default strict_hpc=False warns (never raises) on live query with /fred/ cache path
-    import halophot.masking as hm_mod
+    import halophot.catalogue as hm_mod
 
     orig_resolve = hm_mod.resolve_cache_dir
     monkeypatch.setattr(
@@ -1323,7 +1323,7 @@ def test_fp32_cancellation_floor_and_algol_eclipse_sigclip_preservation(tmp_path
 
 def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path) -> None:
     """Verify [HALO-IO-03], [HALO-IO-04], [HALO-IO-14] on Gaia+Tmag PM, visual binaries, and missing G<3."""
-    from halophot.masking import _propagate_catalogue_coords
+    from halophot.catalogue import _propagate_catalogue_coords
 
     ra_acen, dec_acen = 219.8738, -60.8322
     obs_2023 = Time(2023.3, format="jyear", scale="tdb")
@@ -1525,13 +1525,13 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
     assert not np.any(m_mgiant)
 
     # remove_stars on raw 3D K2 array with mission="K2" uses zp=25.3 (not TESS 20.44)
-    from halophot.masking import _estimate_target_mag
+    from halophot.tpf import estimate_target_mag
 
     k2_arr = np.full((10, 5, 5), 4000.0, dtype=np.float64)  # sum = 1e5 -> Kp = 25.3 - 12.5 = 12.8
-    assert _estimate_target_mag(flux=k2_arr, mission="K2") == pytest.approx(12.8, abs=0.05)
-    assert _estimate_target_mag(flux=k2_arr, mission="TESS") == pytest.approx(7.94, abs=0.05)
+    assert estimate_target_mag(flux=k2_arr, mission="K2") == pytest.approx(12.8, abs=0.05)
+    assert estimate_target_mag(flux=k2_arr, mission="TESS") == pytest.approx(7.94, abs=0.05)
 
-    # Integrated count TPF passed to remove_stars converts to e-/s before _estimate_target_mag
+    # Integrated count TPF passed to remove_stars converts to e-/s before estimate_target_mag
     sir_cnt_path = tmp_path / "sirius_counts_remove_stars.fits"
     _build_synthetic_halocver_tpf_file(
         sir_cnt_path,
@@ -1755,7 +1755,7 @@ def test_bkgsub_false_earthshine_saturation_units_and_split_centroids(tmp_path: 
 
 def test_cancelled_pixel_shot_var_fallback_and_time_array_obs_time(tmp_path: Path) -> None:
     """Verify E2E fixes: shot_var fallback on cancelled float32 pixels and 1D Time obs_time."""
-    from halophot.masking import _coerce_obs_time
+    from halophot.catalogue import _coerce_obs_time
 
     # Defect A.1: compute_coherent_flux_err shot_var fallback triggers ONLY when
     # FLUX_ERR^2 - BKG_VAR - SMEAR_ERR^2 <= 4 * ulp_floor, leaving uncancelled pixels exact!
