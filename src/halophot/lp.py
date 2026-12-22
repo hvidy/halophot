@@ -284,11 +284,11 @@ def lp_option_error(options: Any, *, superpixels: str = "none", cli: bool = Fals
     if superpixels != "none":
         if cli:
             return (
-                "The exact solver (--solver lp) does not support --superpixels contained yet; "
+                f"The exact solver (--solver lp) does not support --superpixels {superpixels} yet; "
                 "use --solver lbfgs (the default) or --superpixels none."
             )
         return (
-            "The exact solver (solver='lp') does not support superpixels='contained' yet; "
+            f"The exact solver (solver='lp') does not support superpixels={superpixels!r} yet; "
             "use solver='lbfgs' (the default) or superpixels='none'."
         )
 

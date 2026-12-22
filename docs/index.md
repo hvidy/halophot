@@ -92,6 +92,8 @@ lc.to_fits("target_halo_lc.fits", overwrite=True)
 
 `extract_halo_lightcurve` takes a `lightkurve` target pixel file, the path to one, or a 3D `(cadences, rows, columns)` array.
 
+For a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](bright-tess-star.md).
+
 ## Licence and citation
 
 We invite anyone interested to use and modify this code under a GPL v3 licence. We request that anyone using this code for photometry of stars observed under the bright star GO programmes in *K2* include White and Pope as coauthors on any publications. If you use our code, please cite

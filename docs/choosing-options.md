@@ -1,6 +1,6 @@
 # Which options should I use?
 
-Start with the defaults. The examples continue from the [Quickstart](index.md#quickstart).
+Start with the defaults. But for a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](bright-tess-star.md). The examples continue from the [Quickstart](index.md#quickstart).
 
 <!-- notest -->
 ```python
@@ -21,6 +21,7 @@ All are given to `extract_halo_lightcurve` by name.
 | `split_times` | Fit parts of the observation separately, for example on each side of a gap |
 | `remove_contaminants=True` | Leave out the pixels of other stars, using a catalogue |
 | `superpixels="contained"` | Also use saturated columns: for very bright stars ([below](#contained-column-mode)) |
+| `superpixels="all"` | Also use columns that run off the stamp: for the very brightest stars ([below](#contained-column-mode)) |
 | `solver="lp"` | The exact solver ([below](#the-exact-solver)) |
 | `aperture_mask` | Which pixels may be used at all (default: the whole stamp) |
 | `halo_fraction` | How far out pixels are used: to where the halo falls to this fraction of the sky (default 0.1) |
@@ -36,9 +37,11 @@ Apart from that, no option is better for every star. Change one at a time and co
 
 `superpixels="contained"` adds up each saturated column that fits inside the stamp and uses these totals together with the halo. Use it for a star so bright that several columns are saturated: the halo alone is then considerably noisier. It works only on *TESS* 20-second and 2-minute data. If no column fits inside the stamp, you get the same light curve as without it. See [Saturated columns](superpixels.md).
 
+For the very brightest stars, try `superpixels="all"` if `"contained"` shows no clear oscillations. It also uses the columns that run off the stamp or the detector. It can find the frequencies, but the amplitudes are only lower limits, so do not measure amplitudes with it. See [Columns that lose charge at the edge](superpixels.md#columns-that-lose-charge-at-the-edge).
+
 ## The exact solver
 
-`solver="lp"` solves a slightly different version of the same problem exactly. Use it to check the default result: if the two light curves differ in the frequency range you care about, do not trust that range yet. It cannot be combined with `sigclip=True` or `superpixels="contained"`. See [Solvers](solvers.md).
+`solver="lp"` solves a slightly different version of the same problem exactly. Use it to check the default result: if the two light curves differ in the frequency range you care about, do not trust that range yet. It cannot be combined with `sigclip=True` or with `superpixels="contained"` or `"all"`. See [Solvers](solvers.md).
 
 ```python
 import numpy as np

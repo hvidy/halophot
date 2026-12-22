@@ -86,7 +86,7 @@ def _saturation_level(stamp: Stamp, cadences: np.ndarray, config: MaskConfig) ->
 def _reference_image(stamp: Stamp, config: MaskConfig) -> np.ndarray:
     """Median image of the whole observation, without saturated samples.
 
-    Contained-column mode sums saturated pixels, so there they are kept.
+    Saturated pixels are kept if saturated columns are summed.
     """
     cadences = _steady_cadences(stamp)
     level = _saturation_level(stamp, cadences, config)
@@ -98,7 +98,7 @@ def _reference_image(stamp: Stamp, config: MaskConfig) -> np.ndarray:
     for row in range(ny):
         rows = np.full(nx, row)
         values = stamp.flux.read(cadences, rows, cols)
-        if config.superpixels != "contained" and np.isfinite(level):
+        if config.superpixels == "none" and np.isfinite(level):
             total = values
             if sky is not None:
                 sky_values = sky.read(cadences, rows, cols)
@@ -177,6 +177,9 @@ def _superpixel_cards(segments: list[HaloLightCurve]) -> dict[str, Any]:
     if "SPSIGHF" in cards and cards.get("SPSIGPH", 0.0) > 0.0:
         cards["SPSCATF"] = cards["SPSIGHF"] / cards["SPSIGPH"]
     cards["SPNINV"] = sum(int(meta["SPNINV"]) for meta in metas)
+    # One part with a lower limit makes the whole light curve one.
+    if any(meta.get("SPGAINM") == "lower_limit" for meta in metas):
+        cards["SPGAINM"] = "lower_limit"
     return cards
 
 
@@ -207,6 +210,8 @@ def join_segments(
     joined.meta |= _solver_cards(segments)
     if "SPMODE" in segments[0].meta:
         joined.meta |= _superpixel_cards(segments)
+        if joined.meta.get("SPGAINM") == "lower_limit":
+            joined.meta.pop("SPGAIN", None)  # stitch() may have kept that of another part
         joined.meta["SUPERPIXEL_SEGMENT_REPORTS"] = tuple(
             segment.meta["SUPERPIXEL_REPORT"] for segment in segments
         )

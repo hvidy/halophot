@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import math
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ from halophot.lightcurve import (
 from halophot.masking import MaskConfig
 from halophot.objectives import compute_step_mask
 from halophot.optimise import OptimConfig, _compute_charbonnier_eps_eff, optimise_halo
+from halophot.segments import join_segments
 from halophot.superpixels import (
     DEFAULT_TESS_FULL_WELL_RATE_E_PER_S,
     SuperpixelReport,
@@ -1118,8 +1121,9 @@ def test_cli_and_mask_config_validation(tmp_path: Path) -> None:
     """Validate MaskConfig and CLI --superpixels parsing and legacy guard."""
     assert MaskConfig().superpixels == "none"
     assert MaskConfig(superpixels="CONTAINED", full_well_rate=1.2e5).superpixels == "contained"
+    assert MaskConfig(superpixels=" All ").superpixels == "all"
     with pytest.raises(ValueError, match="MaskConfig.superpixels"):
-        MaskConfig(superpixels="all")
+        MaskConfig(superpixels="everything")
     with pytest.raises(ValueError, match="full_well_rate"):
         MaskConfig(full_well_rate=-10.0)
 
@@ -1151,3 +1155,197 @@ def test_contained_mode_rejects_exact_lp_solver() -> None:
 
     with pytest.raises(SystemExit):
         cli.main(["dummy.fits", "--hlsp-fits", "--superpixels", "contained", "--solver", "lp"])
+
+
+# ---------------------------------------------------------------------------
+# superpixels="all": also sum the columns that lose charge at the edge
+# ---------------------------------------------------------------------------
+
+
+def _build_units(
+    cube: np.ndarray, *, use_edge_columns: bool, **kwargs: Any
+) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`build_superpixel_units` on a bare cube that is already background subtracted."""
+    n_cad, ny, nx = cube.shape
+    return build_superpixel_units(
+        cube,
+        good_cadence_mask=np.ones(n_cad, dtype=bool),
+        halo_pixel_mask=np.ones((ny, nx), dtype=bool),
+        full_well_rate=1.0e5,
+        use_edge_columns=use_edge_columns,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "ccd_row0, edge_cols, reason_if_contained",
+    [(None, {7}, "edge"), (1, {6, 7, 8}, "ccd_edge")],
+    ids=["stamp", "ccd"],
+)
+def test_all_uses_the_column_that_loses_charge(
+    ccd_row0: int | None, edge_cols: set[int], reason_if_contained: str
+) -> None:
+    """Column 7 bleeds past the lowest row of the stamp.
+
+    If that row is the first of the CCD (``ccd_row0`` is 1), columns 6 and 8, whose sums start
+    there, count as reaching the edge too.
+    """
+    sim = _simulate_tess_bleed_tpf(n_cad=120)
+    cube = sim["sub_noisy"]
+    tpf = _make_tess_tpf(cube, sim["times_btjd"], ccd_row0=ccd_row0)
+    given = {"tpf_obj": tpf, "sky_level": sim["sky"]}
+
+    contained, halo_c, _, _ = _build_units(cube, use_edge_columns=False, **given)
+    with pytest.warns(UserWarning, match="may lose charge .* treat amplitudes as lower limits"):
+        everything, halo_a, invalid, _ = _build_units(cube, use_edge_columns=True, **given)
+
+    left_out = {u.col: u for u in contained.units}
+    used = {u.col: u for u in everything.units}
+    assert sorted(used) == sorted(left_out) == [5, 6, 7, 8, 9]
+    for col, unit in used.items():
+        before = left_out[col]
+        # Only "offered" changes: the rows and the class of a column are as before.
+        assert (unit.row_lo, unit.row_hi) == (before.row_lo, before.row_hi)
+        assert unit.classification == before.classification
+        assert unit.classification == ("EDGE" if col in edge_cols else "CONTAINED")
+        assert (unit.offered, unit.drop_reason) == (True, "")
+        assert before.offered is (col not in edge_cols)
+    assert left_out[7].drop_reason == reason_if_contained
+    assert used[7].reaches_ccd_edge == (ccd_row0 == 1)
+    # Its outer rows are full of bled charge in every cadence, and no cadence is dropped for it.
+    assert used[7].valid_cadence_fraction == 1.0
+    assert not np.any(invalid)
+    # Its pixels leave the halo, as those of every summed column do.
+    assert np.any(halo_c[:, 7]) and not np.any(halo_a[:, 7])
+
+    assert (contained.mode, everything.mode) == ("contained", "all")
+    # "all" counts the EDGE columns whether or not it uses them, so the counts still add up.
+    assert contained.n_edge_cols == everything.n_edge_cols == len(edge_cols)
+    for report in (contained, everything):
+        counted = report.n_contained_offered + report.n_contained_dropped + report.n_edge_cols
+        assert counted == report.n_saturated_cols
+    assert (contained.assumed_gain, contained.gain_method) == (1.0, "assumed_contained_1")
+    assert np.isnan(everything.assumed_gain) and everything.gain_method == "lower_limit"
+    assert contained.n_contained_offered == everything.n_contained_offered == 5 - len(edge_cols)
+    assert contained.n_contained_dropped == everything.n_contained_dropped == 0
+
+
+@pytest.mark.parametrize(
+    "top, noise", [(80, 400.0), (31, 0.0)], ids=["full_from_top_to_bottom", "constant"]
+)
+def test_all_drops_a_column_without_signal_as_pinned(top: int, noise: float) -> None:
+    """Either test is enough: every row saturated, or less scatter than the photon noise."""
+    rng = np.random.default_rng(704)
+    n_cad, ny, nx = 60, 80, 15
+    cube = rng.normal(100.0, 4.0, size=(n_cad, ny, nx))
+    cube[:, :top, 7] = 1.05e5 + rng.normal(0.0, noise, size=(n_cad, top))
+
+    report, halo, _, _ = _build_units(cube, use_edge_columns=True)
+
+    (unit,) = report.units
+    assert (unit.classification, unit.offered, unit.drop_reason) == ("EDGE", False, "pinned")
+    assert (unit.sigma_hf_over_photon < 1.0) == (noise == 0.0)
+    assert np.all(halo[:, 7])  # as for any column that is left out
+    assert report.n_edge_cols == 1 and report.n_contained_dropped == 0
+
+
+def test_all_is_the_same_as_contained_when_every_column_is_contained() -> None:
+    """A fainter star, whose charge all stays on the stamp."""
+    tpf = _simulate_tess_bleed_tpf(n_cad=120, f_star=6.0e6, row_c=40.0)["tpf"]
+    contained = extract_halo_lightcurve(tpf, superpixels="contained")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        everything = extract_halo_lightcurve(tpf, superpixels="all")
+
+    assert not any("lower limits" in str(w.message) for w in caught)
+    assert contained.meta["SPNCONT"] > 0 and contained.meta["SPNEDGE"] == 0
+    for name in ("flux", "flux_err", "flux_err_empirical", "halo_quality"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(everything[name], "value", everything[name])),
+            np.asarray(getattr(contained[name], "value", contained[name])),
+        )
+    np.testing.assert_array_equal(everything.meta["WEIGHTMAP"], contained.meta["WEIGHTMAP"])
+    report = everything.meta["SUPERPIXEL_REPORT"]
+    assert report.mode == "all"
+    np.testing.assert_equal(
+        dataclasses.asdict(dataclasses.replace(report, mode="contained")),
+        dataclasses.asdict(contained.meta["SUPERPIXEL_REPORT"]),
+    )
+
+
+def test_all_recovers_an_oscillation_as_a_lower_limit_and_writes_it(tmp_path: Path) -> None:
+    """The column that loses charge follows only about half of the change in the star's light."""
+    sim = _simulate_tess_bleed_tpf()
+    with pytest.warns(UserWarning, match="treat amplitudes as lower limits"):
+        lc = extract_halo_lightcurve(sim["tpf"], superpixels="all")
+
+    flux = np.asarray(lc.flux.value, dtype=np.float64)
+    ok = np.isfinite(flux)
+    amplitude = _fit_sinusoid_amplitude(sim["t_sec"][ok], flux[ok], sim["nu_hz"])
+    # There, but too small: the edge column alone would give 0.54 of the true amplitude.
+    assert 0.45 * sim["a_inj"] < amplitude <= sim["a_inj"]
+
+    path = tmp_path / "all.fits"
+    lc.to_fits(path, overwrite=True)
+    with fits.open(path) as hdul:
+        assert hdul[0].header["SPMODE"] == "all"
+        assert hdul[0].header.comments["SPMODE"] == "Superpixel mode (none, contained or all)"
+        assert (hdul[0].header["SPNCONT"], hdul[0].header["SPNEDGE"]) == (4, 1)
+        assert "SPGAIN" not in hdul[0].header and hdul[0].header["SPGAINM"] == "lower_limit"
+        assert "contained or all" in hdul[0].header.comments["SPMODE"]
+        assert "used or not" in hdul[0].header.comments["SPNEDGE"]
+        table = hdul["SUPERPIXELS"].data
+        at_edge = table[table["CLASS"] == "EDGE"]
+        assert list(at_edge["COL"]) == [7] and bool(at_edge["OFFERED"][0])
+        assert "FLUX_ERR_EMP" in hdul[1].columns.names
+        np.testing.assert_allclose(hdul[1].data["FLUX"], flux, rtol=1e-6)
+
+
+def test_all_on_the_command_line_and_with_split_times(tmp_path: Path) -> None:
+    """``--superpixels all`` writes a file, and each part of a split observation is summed."""
+    sim = _simulate_tess_bleed_tpf(n_cad=120)
+    source = tmp_path / "bright_tp.fits"
+    # lightkurve only reads a file back as a TESS target pixel file if it says who made it.
+    sim["tpf"].hdu[0].header["ORIGIN"] = "NASA/Ames"
+    sim["tpf"].hdu[0].header["CREATOR"] = "TargetPixelExporterPipelineModule"
+    sim["tpf"].hdu.writeto(source)
+    middle = float(sim["times_btjd"][60])
+
+    with pytest.warns(UserWarning, match="treat amplitudes as lower limits"):
+        cli.main(
+            [str(source), "--hlsp-fits", "--superpixels", "all", "--offline", "--quiet"]
+            + ["--splits", str(middle), "--name", "bright"]
+            + ["--save-dir", str(tmp_path)]
+        )
+
+    (written,) = tmp_path.glob("bright_halo_lc_*.fits")
+    with fits.open(written) as hdul:
+        assert hdul[0].header["SPMODE"] == "all"
+        assert "SPGAIN" not in hdul[0].header and hdul[0].header["SPGAINM"] == "lower_limit"
+        assert "contained or all" in hdul[0].header.comments["SPMODE"]
+        assert np.all(np.isfinite(hdul[1].data["FLUX"]))
+        table = hdul["SUPERPIXELS"].data
+        at_edge = table[table["CLASS"] == "EDGE"]
+        assert list(at_edge["SEGMENT"]) == [1, 2] and np.all(at_edge["OFFERED"])
+
+    with pytest.raises(ValueError, match="--superpixels='all' requires --hlsp-fits"):
+        cli.main([str(source), "--save-dir", str(tmp_path), "--superpixels", "all"])
+    with pytest.raises(SystemExit):
+        cli.main([str(source), "--hlsp-fits", "--superpixels", "all", "--solver", "lp"])
+
+
+def test_one_lossy_part_makes_a_split_light_curve_a_lower_limit() -> None:
+    """A later part with a lower limit is not hidden by an earlier part without one."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parts = [
+            extract_halo_lightcurve(
+                _simulate_tess_bleed_tpf(n_cad=120, **star)["tpf"], superpixels="all"
+            )
+            for star in ({"f_star": 6.0e6, "row_c": 40.0}, {})
+        ]
+    assert [part.meta["SPGAINM"] for part in parts] == ["assumed_contained_1", "lower_limit"]
+
+    joined = join_segments(parts, np.array([2000.0]), None)
+
+    assert "SPGAIN" not in joined.meta and joined.meta["SPGAINM"] == "lower_limit"

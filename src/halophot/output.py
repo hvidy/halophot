@@ -181,14 +181,16 @@ def _add_column(lc: Any, column: str, hdul: fits.HDUList, name: str, fits_format
 
 
 def _add_superpixels(lc: Any, hdul: fits.HDUList) -> None:
-    """Add what contained-column mode did: cards, empirical errors and the table of columns."""
+    """Add what summing saturated columns did: cards, empirical errors and the table."""
     report = lc.meta.get("SUPERPIXEL_REPORT")
     segments = lc.meta.get("SUPERPIXEL_SEGMENT_REPORTS")
-    cards = {}
-    if isinstance(report, SuperpixelReport):
-        cards = {key: value for key, (value, _) in report.header_cards().items()}
+    cards = report.header_cards() if isinstance(report, SuperpixelReport) else {}
+    values = {key: value for key, (value, _) in cards.items()}
+    # The comments depend on the mode, which all the parts of a split observation share.
+    described = segments[0].header_cards() if segments else cards
+    comments = SUPERPIXEL_CARDS | {key: comment for key, (_, comment) in described.items()}
     # What stands in lc.meta wins: after split_times it describes all the parts together.
-    _set_cards(hdul[0].header, cards | dict(lc.meta), SUPERPIXEL_CARDS)
+    _set_cards(hdul[0].header, values | dict(lc.meta), comments)
     _add_column(lc, "flux_err_empirical", hdul, "FLUX_ERR_EMP", "D")
     if isinstance(report, SuperpixelReport):
         hdul.append(superpixels_hdu([report]))
@@ -220,7 +222,7 @@ def write_lightcurve_fits(
     Calls :func:`halophot._contract.write_lightcurve_fits`, which owns the file layout,
     and appends the scalar summary of what the masks removed and where the weight went
     (``lc.meta["ELIGIBILITY"]``, see :mod:`halophot.eligibility`) to the primary header.
-    When ``superpixels="contained"`` was used, also appends the primary ``SP*`` cards,
+    When saturated columns were summed, also appends the primary ``SP*`` cards,
     the ``FLUX_ERR_EMP`` column, and the ``SUPERPIXELS`` binary table extension.
     Non-finite values are skipped because FITS headers cannot hold them.
     """
@@ -233,11 +235,11 @@ def write_lightcurve_fits(
     if not isinstance(meta, Mapping):
         return out
     cards = meta.get("ELIGIBILITY") or {}
-    contained = meta.get("SPMODE") == "contained" or meta.get("SUPERPIXEL_REPORT") is not None
-    if cards or contained:
+    summed = meta.get("SPMODE", "none") != "none" or meta.get("SUPERPIXEL_REPORT") is not None
+    if cards or summed:
         hdul = _read_copy(out)
         _set_cards(hdul[0].header, cards, dict.fromkeys(cards, "halophot pixel eligibility"))
-        if contained:
+        if summed:
             _add_superpixels(lc, hdul)
         hdul.writeto(out, overwrite=True)
     return out
