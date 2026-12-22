@@ -72,9 +72,14 @@ class Stars:
         return Stars(**{k: None if v is None else v[which] for k, v in values.items()})
 
     def join(self, other: Stars) -> Stars:
-        """These stars followed by ``other``."""
-        names = [f.name for f in fields(self)]
-        return Stars(**{k: np.concatenate([getattr(self, k), getattr(other, k)]) for k in names})
+        """These stars followed by ``other``. A field that neither table has stays ``None``."""
+        joined = {}
+        for name in (f.name for f in fields(self)):
+            mine, theirs = getattr(self, name), getattr(other, name)
+            if (mine is None) != (theirs is None):
+                raise ValueError(f"Only one of the two star tables has {name!r}.")
+            joined[name] = None if mine is None else np.concatenate([mine, theirs])
+        return Stars(**joined)
 
 
 # -------------------------------------------------------------------- scales and positions
@@ -105,12 +110,14 @@ def _target_radius_arcsec(pixel_scale: float) -> float:
 
 def sky_position(coord: SkyCoord | tuple[float, float] | None) -> SkyCoord | None:
     """``coord`` (a ``SkyCoord`` or ``(ra, dec)`` in degrees) in ICRS; ``None`` if unknown."""
-    if coord is None or isinstance(coord, SkyCoord):
-        return None if coord is None else coord.icrs
-    ra, dec = float(coord[0]), float(coord[1])
-    if not (math.isfinite(ra) and math.isfinite(dec)):
+    if coord is None:
         return None
-    return SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+    if isinstance(coord, SkyCoord):
+        position = coord.icrs
+    else:
+        position = SkyCoord(ra=float(coord[0]) * u.deg, dec=float(coord[1]) * u.deg, frame="icrs")
+    known = np.all(np.isfinite([position.ra.deg, position.dec.deg]))
+    return position if known else None
 
 
 def _coerce_obs_time(obs_time: Time | str | float | None, wcs: WCS) -> Time | None:
@@ -508,6 +515,9 @@ def add_gaia(
     stars = replace(stars, variability=variability, label=label)
     if gaia is None or config.gaia_mag_limit is None or stars.mag is None:
         return stars
+    on_grid = np.isfinite(stars.col) & np.isfinite(stars.row)
+    if not np.any(on_grid):
+        return stars
 
     new = np.flatnonzero(
         np.isfinite(gaia.ra) & np.isfinite(gaia.dec) & (gaia.g_mag < float(config.gaia_mag_limit))
@@ -530,7 +540,6 @@ def add_gaia(
         variability=gaia.variability[new],
         label=gaia.label[new],
     )
-    on_grid = np.isfinite(stars.col) & np.isfinite(stars.row)
     col, row = stars.col[on_grid], stars.row[on_grid]
     inside = (added.col >= np.min(col)) & (added.col <= np.max(col))
     inside &= (added.row >= np.min(row)) & (added.row <= np.max(row))

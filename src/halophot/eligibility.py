@@ -178,7 +178,7 @@ class EligibilityReport:
             cards[REMOVED_CARDS[name]] = count
         for i, count in enumerate(self.band_counts):
             cards[f"ELBAND{i + 1}"] = count
-        return {k: v for k, v in cards.items() if not isinstance(v, float) or math.isfinite(v)}
+        return {k: v for k, v in cards.items() if v is not None and math.isfinite(v)}
 
 
 def count_removed(removed: dict[str, np.ndarray]) -> dict[str, int]:
