@@ -37,15 +37,11 @@ Use **Python 3.12 or newer**.
 You can use `halophot` on its own with any `lightkurve` target pixel file, a FITS path, or a plain array; the companions improve the input for very bright *TESS* stars. As with `halophot`, the PyPI releases of these packages can lag behind, so install the `dev` branches:
 
 ```bash
-pip install "git+https://github.com/hvidy/mundey.git@dev"
+pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
 pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
 ```
 
-`mundey` has an optional `hpc` extra (`fsspec`, `s3fs`) for streaming calibration files from the anonymous MAST S3 bucket; to add it:
-
-```bash
-pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
-```
+Keep the `[hpc]`, on a laptop too: it adds `fsspec` and `s3fs`, which `mundey` needs to download its calibration files.
 
 Both packages require Python 3.11 or newer; see their own READMEs for their options.
 

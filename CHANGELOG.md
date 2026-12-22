@@ -27,11 +27,11 @@ The details follow.
 - Rewrote the README and `docs/` for the current API: install instructions (`pip install halophot` gives the PyPI v1 package), a "which options should I use" guide, solver and convergence-flag guidance, contained-column mode, pixel eligibility, outputs and CLI pages, runnable synthetic examples, with no change to the code.
 
 ### Changed
-- **One extraction path (`lightcurve.py` and eight new modules, listed in `src/README.md`)**. Results are unchanged, and every public name still imports from its old module.
+- **One extraction path (`lightcurve.py` and nine new modules, listed in `src/README.md`)**. Results are unchanged, and every public name of version 2.0.1 still imports from its old module.
   - `superpixels="contained"` runs through the same code as the default: a summed column is one more input.
   - The error model is in `noise.py`, FITS output in `output.py`, the figure in `plotting.py` and the default solver in `lbfgs.py`.
   - `optimise_halo` takes its solver options as `**options`; all keyword calls work as before.
-  - `build_superpixel_units` takes `background` (a `Cube`) and `noise` (a `NoiseData`) instead of twelve separate arrays and scales.
+  - For code that imports the internals of `halophot.superpixels`, which are newer than 2.0.1: `build_superpixel_units` takes `background` (a `Cube`) and `noise` (a `NoiseData`) instead of twelve separate arrays and scales, `finalize_superpixel_report` has new argument names, and `unit_series` replaces `extract_offered_unit_series`.
   - The v1 code in `halo_tools.py` is marked as legacy. It gives the same numbers.
 - **Masking code split into named steps (`masking.py` and nine new modules, listed in `src/README.md`)**. Results are unchanged.
   - `build_halo_masks` takes its options from `config=MaskConfig(...)`, from keywords, or both; a keyword wins. Its other arguments describe the data. `config.aperture_mask` is used when `aperture_mask` is not given.

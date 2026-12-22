@@ -20,7 +20,7 @@ calibrated = mundey.recalibrate_tpf(raw)
 mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 ```
 
-`mundey` downloads the calibration files it needs from MAST the first time. For a computer without internet, fetch them beforehand with `mundey prefetch --tpf tess...-s_tp.fits`, then pass `offline=True`. In the figure, columns that were negative in the raw file should now look like their neighbours.
+`mundey` downloads the calibration files it needs from MAST the first time. This needs the `[hpc]` part of its [installation](install.md#companion-packages), on any computer. For a computer without internet, fetch them beforehand with `mundey prefetch --tpf tess...-s_tp.fits`, then pass `offline=True`. In the figure, columns that were negative in the raw file should now look like their neighbours.
 
 `mundey` also flags saturated pixels, and columns whose smear it could not repair, in the target pixel file. The next two steps read these flags by themselves.
 
@@ -34,7 +34,7 @@ clean, sky = tessbkgd.subtract_background(calibrated, return_diagnostics=True)
 sky.plot(calibrated)
 ```
 
-The cyan line in the first panel surrounds the pixels used as sky. Check that they lie outside the star's halo. If the halo fills the whole stamp, `tessbkgd` stops and says that no sky pixels are left. Then use a wider cutout, or give it a sky level that you know with `sky_level=` (e⁻/s per pixel).
+The cyan line in the first panel surrounds the pixels used as sky. Check that they lie outside the star's halo. If the halo fills the whole stamp, `tessbkgd` stops and says that no sky pixels are left. Files from MAST have a fixed size, so then give it a sky level that you know, with `sky_level=` (e⁻/s per pixel).
 
 `tessbkgd` also marks cadences with scattered light, and `halophot` drops them. Leave `flag_target` at its default for this: `halophot` does not read the flags that the other choice, `"halo_quality"`, writes.
 
@@ -66,6 +66,7 @@ Use the names of the *Gaia* archive: `ra`, `dec`, `pmra`, `pmdec`, `parallax`, `
 
 ## If something goes wrong
 
+- **`mundey` asks for `fsspec` and `s3fs`.** Install `mundey[hpc]`; see [Installation](install.md#companion-packages).
 - **`mundey` cannot find calibration files.** The computer has no internet, or `offline=True` is set and the files are not in `cache_dir`.
 - **`halophot` says that no pixels are left.** The message lists how many pixels each criterion removed. [Pixel eligibility](eligibility.md) explains the criteria.
 - **Many cadences are missing.** `lc["halo_quality"]` gives the reason for each one; see [Outputs](outputs.md).

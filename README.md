@@ -29,7 +29,7 @@ Use **Python 3.12 or newer**. Python 3.11 is declared supported, but JAX 0.11 an
 For very bright *TESS* stars, prepare the target pixel files with the companion packages [`mundey`](https://github.com/hvidy/mundey) (smear and bleed recalibration) and [`tessbkgd`](https://github.com/hvidy/tessbkgd) (background subtraction), installed from their `dev` branches:
 
 ```bash
-pip install "git+https://github.com/hvidy/mundey.git@dev"
+pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
 pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
 ```
 

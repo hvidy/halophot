@@ -30,13 +30,15 @@ With `split_times`, `segments.py` splits the observation, steps 2 to 6 run on ea
 | how it is minimised | `lbfgs.py` (default) or `lp.py` (exact) |
 | which cadences `sigclip` leaves out | `clipping.py` |
 | the diagnostic figure | `plotting.py` |
-| FITS header entries and quality flags | `output.py`; `eligibility.py` for the entries about removed pixels |
+| FITS header entries and quality flags | `output.py`; `eligibility.py` for the entries about removed pixels, `superpixel_report.py` for those about summed columns |
 | the `halo` command | `cli.py` |
+
+[`src/README.md`](https://github.com/hvidy/halophot/blob/dev/src/README.md) lists every module.
 
 ## Leave these alone
 
 - `_contract.py` and `_precision.py` are shared with `mundey` and `tessbkgd`, which carry their own copies. If you must change one, change it in all three packages: no test here notices a difference.
-- `halo_tools.py` and `halo_objectives.py` are version 1, kept so that old scripts give the same numbers. They also use `objectives.py`, `simplex.py`, `lbfgs.py` and `noise.py`, so a change there can alter those numbers.
+- `halo_tools.py` and `halo_objectives.py` are version 1, kept so that old scripts give the same numbers. They also use parts of `objectives.py`, `simplex.py`, `optimise.py`, `lbfgs.py`, `noise.py`, `masking.py` and `catalogue.py`, so a change there can alter those numbers.
 
 ## After a change
 
