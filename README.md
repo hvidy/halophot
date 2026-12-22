@@ -18,7 +18,7 @@ Tim White, Benjamin Pope, Jonatan Rudrasingam
 pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-Use **Python 3.12 or newer**. For Python 3.11, a development install, and the companion packages [`mundey`](https://github.com/hvidy/mundey) and [`tessbkgd`](https://github.com/hvidy/tessbkgd) that prepare *TESS* files of very bright stars, see [docs/install.md](docs/install.md).
+Use **Python 3.12**. For very bright *TESS* stars you also want [`mundey`](https://github.com/hvidy/mundey), [`tessbkgd`](https://github.com/hvidy/tessbkgd) and `sippy`: [docs/install.md](docs/install.md) installs them all.
 
 ## What it does
 
@@ -58,11 +58,11 @@ star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want
 cube = halo[None] * star[:, None, None]
 cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
 
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, maxiter=2000)
 print(len(lc), lc.colnames)
 ```
 
-You will see a warning that the solver "did not converge". That is common and is not an error: [Solvers and diagnostics](docs/solvers.md#the-default-solver-and-its-convergence-flag) says what it means and what to do.
+`maxiter` is the limit on solver steps; with the default, 500, this example stops at the limit and warns. If a real light curve gives that warning, run again with `maxiter=2000` and compare the two.
 
 Start with the default options. [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
 
@@ -72,16 +72,19 @@ Start with the default options. [Which options should I use?](docs/choosing-opti
 - [Tutorial](docs/notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data
 - [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`
 - [Which options should I use?](docs/choosing-options.md)
-- [Solvers and diagnostics](docs/solvers.md): default and exact solvers, exit reasons, measured accuracy
-- [Contained-column superpixel mode](docs/superpixels.md)
-- [Pixel eligibility and masking](docs/eligibility.md)
-- [Outputs](docs/outputs.md): columns, `halo_quality` bits, FITS header cards
 - [Command line](docs/cli.md) (`halo`)
-- [Custom JAX objective functions](docs/objectives.md)
-- [HPC (Swinburne NT / OzSTAR)](docs/hpc.md)
 - [Migrating from v1](docs/migrating.md)
-- [How halophot works inside](docs/how-it-works.md)
+
+API and technical reference:
+
 - [API reference](docs/api.md)
+- [Solvers and diagnostics](docs/solvers.md)
+- [Saturated columns (superpixels)](docs/superpixels.md)
+- [Pixel selection (eligibility)](docs/eligibility.md)
+- [Outputs](docs/outputs.md)
+- [Custom objectives](docs/objectives.md)
+- [HPC](docs/hpc.md)
+- [How halophot works inside](docs/how-it-works.md)
 
 ## Licence
 

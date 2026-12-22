@@ -33,7 +33,7 @@ With `split_times`, `segments.py` splits the observation, steps 2 to 6 run on ea
 | FITS header entries and quality flags | `output.py`; `eligibility.py` for the entries about removed pixels, `superpixel_report.py` for those about summed columns |
 | the `halo` command | `cli.py` |
 
-[`src/README.md`](https://github.com/hvidy/halophot/blob/dev/src/README.md) lists every module.
+[`src/README.md`](https://github.com/hvidy/halophot/blob/v2.1.0/src/README.md) lists every module.
 
 ## Leave these alone
 

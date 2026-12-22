@@ -30,4 +30,8 @@ The `hpc/` directory of the repository has Apptainer and Slurm templates for Swi
     sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_gpu.sbatch
     ```
 
-Run one extraction per process or per array task: see the thread-pool note under [Installation](install.md#python-version).
+## One extraction per process
+
+Run one extraction per process or per array task.
+
+Use Python 3.12 or newer. Python 3.11 also works. It gets an older JAX, which can hang on a machine with 2 or 3 cores; `halophot` sets an XLA option when it is imported to prevent this. So import `halophot` before your script runs any JAX computation.
