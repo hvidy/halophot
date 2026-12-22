@@ -811,7 +811,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         try:
             _run_hlsp(args, fname)
         except ValueError as error:
-            if "only supported for TESS" not in str(error):
+            if "superpixels=" not in str(error):
                 raise
             ap.exit(2, f"halo: error: {error}\n")
     else:

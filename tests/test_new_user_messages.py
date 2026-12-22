@@ -6,8 +6,10 @@ import warnings
 from pathlib import Path
 
 import lightkurve as lk
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from astropy.io import fits
 
 import halophot
 from halophot.cli import main
@@ -22,16 +24,24 @@ K2_TPF = Path(__file__).resolve().parents[1] / "data" / "ktwo205897543-c03_lpd-t
 def tpf(tmp_path: Path) -> lk.TessTargetPixelFile:
     path = tmp_path / "tess_tp.fits"
     _write_synthetic_tess_tpf(path)
+    with fits.open(path, mode="update") as hdul:  # values that nothing would make up
+        hdul[1].data["CADENCENO"] += 5000
+        hdul[1].data["QUALITY"][3] = 64  # a flag that is kept
+        hdul[1].data["QUALITY"][7] = 1  # a flag whose cadence is left out
     return lk.read(path, quality_bitmask="none")
 
 
 def test_several_files_are_refused_before_they_are_read(tpf) -> None:
     collection = lk.TargetPixelFileCollection([tpf, tpf])
-    for several in (collection, lk.SearchResult(), [tpf, tpf]):
+    paths = ["a_tp.fits", "b_tp.fits"]
+    for several in (collection, lk.SearchResult(), [tpf, tpf], paths, (Path(paths[0]),)):
         with pytest.raises(TypeError, match=r"collection\[0\]"):
             halophot.extract_halo_lightcurve(several)
     with pytest.raises(TypeError, match="got dict"):
         halophot.extract_halo_lightcurve({"flux": 1.0})
+    light_curve = lk.LightCurve(time=[1.0, 2.0], flux=[1.0, 1.0])
+    with pytest.raises(TypeError, match="search_targetpixelfile"):
+        halophot.extract_halo_lightcurve(light_curve)
 
 
 @pytest.mark.parametrize("legacy", [halo_tpf, halo_tpf_tess])
@@ -63,14 +73,11 @@ def test_saved_light_curve_keeps_cadence_numbers_and_quality(tpf, tmp_path: Path
 
 
 def test_k2_plot_and_save_are_free_of_stray_warnings(tmp_path: Path) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
     k2 = lk.read(K2_TPF)[:200]
     lc = halophot.extract_halo_lightcurve(k2, maxiter=20)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        halophot.plot_diagnostics(lc, k2)
+        plt.close(halophot.plot_diagnostics(lc, k2))
         lc.to_fits(tmp_path / "lc.fits")
     messages = [f"{w.category.__name__}: {w.message}" for w in caught]
     assert not [m for m in messages if "All-NaN" in m or "TimeDelta" in m], messages

@@ -15,6 +15,7 @@ from typing import Any
 import lightkurve as lk
 import numpy as np
 from astropy.io import fits
+from astropy.table import Table
 from astropy.time import Time
 from lightkurve.targetpixelfile import TargetPixelFile
 
@@ -280,13 +281,19 @@ def _refuse_non_arrays(source: Any) -> None:
 
     A collection of files would be read one by one, for minutes and gigabytes.
     """
+    one_file = (TargetPixelFile, str, os.PathLike, fits.HDUList)
     several = isinstance(source, lk.SearchResult | lk.collections.Collection) or (
-        isinstance(source, list | tuple) and any(isinstance(x, TargetPixelFile) for x in source)
+        isinstance(source, list | tuple) and any(isinstance(x, one_file) for x in source)
     )
     if several:
         raise TypeError(
             f"Expected one target pixel file, got a {type(source).__name__}. Pass one file, "
             "for example search.download() or collection[0], and repeat for the others."
+        )
+    if isinstance(source, Table):  # a light curve is a Table
+        raise TypeError(
+            f"Expected a target pixel file, got a {type(source).__name__}. Download one with "
+            "lightkurve.search_targetpixelfile, not search_lightcurve."
         )
     if not (hasattr(source, "__array__") or isinstance(source, list | tuple)):
         raise TypeError(
