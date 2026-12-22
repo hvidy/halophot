@@ -23,7 +23,7 @@ For the brightest *TESS* stars the standard target pixel files are not good enou
 
 Python does not give back the memory of an earlier step. So run each of the four steps below in a fresh Python session (or restart the notebook kernel). Each step saves its result with `.to_fits(...)`, and the next one reads it back with `lightkurve.read`.
 
-To try things out first, take a short piece of the file in step 1: `raw = lk.read("tess...-s_tp.fits")[:2000]`.
+To test that everything runs, you can take a short piece of the file in step 1: `raw = lk.read("tess...-s_tp.fits")[:2000]`. This is only a test. The whole file is still read and the calibration files are still downloaded, and the results differ from those of the full sector, because the flags and the smear repair use all cadences.
 
 ## 1. Recalibrate the pixels
 
@@ -67,7 +67,7 @@ plt.show()
 clean.to_fits("clean_tp.fits", overwrite=True)
 ```
 
-In the first panel, the pixels used to measure the sky are coloured cyan. In a good result they all lie outside the star's glow and its saturated columns. If cyan pixels touch the glow, part of the star is being taken for sky: pass a larger `exclusion_radius=` (in pixels). If the halo fills the whole stamp, `tessbkgd` stops and says that no sky pixels are left. Files from MAST have a fixed size, so then give it a sky level that you know, with `sky_level=` (e⁻/s per pixel).
+In the first panel, the pixels used to measure the sky are outlined in cyan. In a good result they all lie outside the star's glow and its saturated columns. If the cyan outlines reach into the glow, part of the star is being taken for sky: pass a larger `exclusion_radius=` (in pixels). If the halo fills the whole stamp, `tessbkgd` stops and says that no sky pixels are left. Files from MAST have a fixed size, so then give it a sky level that you know, with `sky_level=` (e⁻/s per pixel).
 
 Some scattered light is always present, and it is subtracted with the sky. Only the cadences where it rises too fast or too high to subtract cleanly are marked, and `halophot` leaves those out. Leave `flag_target` at its default for this: `halophot` does not read the flags that the other choice, `"halo_quality"`, writes.
 
@@ -115,16 +115,18 @@ lc = lk.read("my_star_halo_lc.fits")
 t = lc.time.value                                      # days
 flux = np.asarray(lc.flux.value, dtype=float)
 
-# Drop points that are not finite, and convert to parts per million (ppm).
-ok = valid_cadences(t, flux)
-t, flux = t[ok], flux[ok]
+# Drop points that are not finite or were clipped by sigclip, and convert
+# to parts per million (ppm).
+cad = np.asarray(lc["cadenceno"])
+ok = valid_cadences(t, flux) & np.asarray(lc["inlier_mask"], dtype=bool)
+t, cad, flux = t[ok], cad[ok], flux[ok]
 y = (flux / np.median(flux) - 1) * 1e6
 
 # The noise on each point, from the scatter between neighbouring points.
 sigma = np.full(t.size, 1.4826 * np.median(np.abs(np.diff(y))) / np.sqrt(2))
 
-# The co-trending vectors of your star's camera and CCD, at the same times.
-cbv = sippy.load_spoc_cbvs("tess...-s_cbv.fits", time_btjd=t)
+# The co-trending vectors of your star's camera and CCD, at the same cadences.
+cbv = sippy.load_spoc_cbvs("tess...-s_cbv.fits", cadenceno=cad, time_btjd=t)
 ok = valid_cadences(cbv)
 t, y, sigma, cbv = t[ok], y[ok], sigma[ok], cbv[ok]
 
@@ -133,8 +135,8 @@ spline = sippy.spline_basis(t, sigma, knot_hours=6.0)
 A, lam = sippy.combine_bases(cbv, None, spline)
 
 f_uhz = np.arange(60.0, 2000.0, 0.1)                   # frequencies in µHz
-# t is in days, so sippy wants cycles per day: 1 cycle per day is 11.574 µHz.
-pg = sippy.periodogram(t, y, sigma, f_uhz / 11.574, basis=A, Lambda=lam)
+# t is in days, so sippy wants cycles per day: 1 µHz is 0.0864 cycles per day.
+pg = sippy.periodogram(t, y, sigma, f_uhz * 0.0864, basis=A, Lambda=lam)
 
 plt.plot(f_uhz, pg.amplitude**2, lw=0.5)
 plt.xlabel("frequency [µHz]")
@@ -150,7 +152,7 @@ Before you trust a peak, go through [What to check](choosing-options.md#what-to-
 
 - **`mundey` asks for `fsspec` and `s3fs`.** Install `mundey[hpc]`; see [Installation](install.md).
 - **`mundey` cannot find calibration files.** The computer has no internet, or `offline=True` is set and the files are not in `cache_dir`.
-- **"Halo-aware sky selection failed ... using the fixed exclusion_radius=15 px".** The run continues. Check in the sky figure that the cyan sky pixels lie outside the halo.
-- **"Fitted background correlates strongly with target aperture flux".** Some starlight may be subtracted as sky. Check the sky figure in the same way, and try a larger `exclusion_radius=`.
+- **"Halo-aware sky selection failed ... using the fixed exclusion_radius=15 px".** The run continues. Check in the sky figure that the sky pixels, outlined in cyan, lie outside the halo.
+- **"Fitted background correlates strongly with target aperture flux".** Some starlight may be subtracted as sky. Check the sky figure in the same way, and try a larger `exclusion_radius=`. A short burst of strong scattered light can also cause this warning; the last panel of the sky figure shows whether that is so.
 - **`halophot` says that no pixels are left.** The message lists how many pixels each rule removed. [Pixel selection](eligibility.md) explains the rules.
 - **Many cadences are missing.** `lc["halo_quality"]` gives the reason for each one; see [Outputs](outputs.md#halo_quality-bits).

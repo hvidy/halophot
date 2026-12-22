@@ -25,4 +25,4 @@ Code written for 2.0.1 still runs, unless it passes a plain array of fluxes: the
 
 ## [1.0.2] - 2021-02-01
 
-- The last release of version 1, for *Kepler*, *K2* and *TESS*.
+- Version 1, for *Kepler*, *K2* and *TESS*.

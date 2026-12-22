@@ -19,7 +19,8 @@ print("dropped cadences (NaN flux):", int(np.sum(~np.isfinite(lc.flux.value))))
 | `centroid_col`, `centroid_row` | Weight-averaged centroid of the weighted pixels, per cadence |
 | `inlier_mask` | `False` for cadences that `sigclip` left out of the weight fit (all `True` without `sigclip`) |
 | `halo_quality` | What `halophot` itself did to each cadence (next section) |
-| `cadenceno`, `quality` | Cadence number and quality flag of the input file (`CADENCENO` and `QUALITY` in the saved file) |
+| `cadenceno`, `quality` | Only for a target pixel file: its cadence numbers and quality flags (`CADENCENO` and `QUALITY` in the saved file) |
+| `pos_corr1`, `pos_corr2` | Only for a target pixel file that has them: the pointing offsets |
 | `flux_err_empirical` | Only in [contained-column mode](superpixels.md): an empirically scaled uncertainty |
 
 A cadence that `halophot` dropped has `flux = NaN` and a nonzero `halo_quality`. The input's own `QUALITY` column, if any, is passed through unchanged.
@@ -62,7 +63,7 @@ for flag in HaloQuality:
 
 ### Checks recorded in the file
 
-Each name is a primary-header card of the saved file, and is also in `lc.meta` (the `EL…` cards in `lc.meta["ELIGIBILITY"]`).
+Each name below, except `WEIGHTMAP_ERR`, is a primary-header card of the saved file. In memory, `HALOEXIT` and `HALOCONV` are in `lc.meta`; all the others are in the dictionary `lc.meta["ELIGIBILITY"]`.
 
 - **Solver:** `HALOEXIT` and `HALOCONV`. `converged=False` is common and is not a measure of accuracy; see [Solvers and diagnostics](solvers.md#the-default-solver-and-its-convergence-flag).
 - **Weights:** `ELWSTRAP` (share on strap columns) and `ELWSPIKE` (share on the diffraction spikes).
@@ -70,7 +71,7 @@ Each name is a primary-header card of the saved file, and is also in `lc.meta` (
 - **Sky and halo model:** `HALOSKY`, `ELSKYN` (how many cadences the sky came from; 0 means your `sky_level` argument), `HALORH` (the eligibility radius) and `HALOFRAC`. A wrong `sky_level` moves the eligibility radius.
 - **Contamination, if a catalogue was used:** `ELDIL`, `ELCONT`, `ELNFALLB` and `CATFROMW` (1 means the catalogue could not be registered to the image).
 - **Pointing:** `ELPCORR1` and `ELPCORR2`. A large correlation with `POS_CORR` means that pointing jitter is still in the light curve.
-- **Weight stability:** `compute_uncertainty=True` computes a block-jackknife uncertainty on the pixel weights (`WEIGHTMAP_ERR`). It tells you how stable the weights are, not the photometric error, which is `flux_err`. It cannot be used with `solver="lp"`.
+- **Weight stability:** `compute_uncertainty=True` computes a block-jackknife uncertainty on the pixel weights (`lc.meta["WEIGHTMAP_ERR"]`; in the saved file it is an image extension, read with `halophot.read_weightmap_err`). It tells you how stable the weights are, not the photometric error, which is `flux_err`. It cannot be used with `solver="lp"`.
 
 `halophot.write_fits(lc, path)` is the lower-level writer behind `lc.to_fits`: it writes the same file except the `HALO_QUALITY` column and the solver `HALO*` header cards.
 

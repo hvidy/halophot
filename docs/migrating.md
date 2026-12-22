@@ -5,7 +5,7 @@ In version 1 you made a `halo_tpf` (*K2*) or `halo_tpf_tess` (*TESS*) object and
 | v1 | Now |
 |---|---|
 | `tpf.halo(...)` on a `halo_tpf` or `halo_tpf_tess` | `halophot.extract_halo_lightcurve(tpf, ...)` |
-| returns `(weightmap, lc)` | returns `lc`; the weight map is `lc.meta["WEIGHTMAP"]`, with rows and columns in the same order as the image |
+| returns `(weightmap, lc)`, where `weightmap` is a dictionary | returns `lc`; `lc.meta["WEIGHTMAP"]` is the weight map itself, an array with rows and columns in the same order as the image (not a dictionary) |
 | uses the pipeline aperture | uses the whole stamp; pass `aperture_mask="pipeline"` for the old aperture (with `halo_fraction=None`, because a small aperture leaves too little halo to model) |
 | `deathstar=True` | `remove_contaminants=True` |
 
