@@ -30,8 +30,9 @@ from halophot.optimise import OptimConfig, _compute_charbonnier_eps_eff, optimis
 from halophot.superpixels import (
     DEFAULT_TESS_FULL_WELL_RATE_E_PER_S,
     SuperpixelReport,
+    _consecutive,
+    _step_scatter,
     build_superpixel_units,
-    compare_binned_fast_vs_2min_units,
     solve_in_contribution_space,
 )
 
@@ -563,6 +564,106 @@ def test_ts3_switch_off_and_zero_eligible_units_are_bit_identical(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 
+def compare_binned_fast_vs_2min_units(
+    fast_times_btjd: np.ndarray,
+    fast_unit_flux_e_per_s: np.ndarray,
+    slow_times_btjd: np.ndarray,
+    slow_unit_flux_e_per_s: np.ndarray,
+    *,
+    fast_dt_sec: float = 20.0,
+    slow_dt_sec: float = 120.0,
+    sub_exposures_per_slow: int = 6,
+    match_tol_sec: float = 2.0,
+) -> dict[str, np.ndarray]:
+    """Compare 20-s unit fluxes averaged onto 2-min cadences against native 2-min unit fluxes."""
+    t_fast = np.asarray(fast_times_btjd, dtype=np.float64)
+    f_fast = np.asarray(fast_unit_flux_e_per_s, dtype=np.float64)
+    t_slow = np.asarray(slow_times_btjd, dtype=np.float64)
+    f_slow = np.asarray(slow_unit_flux_e_per_s, dtype=np.float64)
+
+    if t_fast.ndim != 1 or t_slow.ndim != 1:
+        raise ValueError("fast_times_btjd and slow_times_btjd must be 1D arrays.")
+    if f_fast.ndim != 2 or f_slow.ndim != 2:
+        raise ValueError("fast_unit_flux_e_per_s and slow_unit_flux_e_per_s must be 2D (K, N).")
+    if f_fast.shape[1] != t_fast.shape[0] or f_slow.shape[1] != t_slow.shape[0]:
+        raise ValueError("Unit flux time axis length must match its timestamps.")
+    if f_fast.shape[0] != f_slow.shape[0]:
+        raise ValueError(
+            f"Unit count mismatch: fast has {f_fast.shape[0]}, slow has {f_slow.shape[0]}."
+        )
+    if float(fast_dt_sec) <= 0.0 or float(slow_dt_sec) <= 0.0 or int(sub_exposures_per_slow) < 1:
+        raise ValueError("Cadence durations and sub_exposures_per_slow must be positive.")
+
+    k_units = f_fast.shape[0]
+    fast_ok = np.isfinite(t_fast) & np.all(np.isfinite(f_fast), axis=0)
+    tf = t_fast[fast_ok]
+    ff = f_fast[:, fast_ok]
+    order_f = np.argsort(tf)
+    tf = tf[order_f]
+    ff = ff[:, order_f]
+
+    slow_ok = np.isfinite(t_slow) & np.all(np.isfinite(f_slow), axis=0)
+    ts_all = t_slow[slow_ok]
+    fs_all = f_slow[:, slow_ok]
+    order_s = np.argsort(ts_all)
+    ts_all = ts_all[order_s]
+    fs_all = fs_all[:, order_s]
+
+    half_win_days = (0.5 * float(slow_dt_sec) + float(match_tol_sec)) / 86400.0
+    n_sub = int(sub_exposures_per_slow)
+    lo_idx = np.searchsorted(tf, ts_all - half_win_days, side="left")
+    hi_idx = np.searchsorted(tf, ts_all + half_win_days, side="right")
+    matched = np.flatnonzero((hi_idx - lo_idx) == n_sub)
+    n_matched = int(matched.size)
+
+    if n_matched == 0:
+        nan_k = np.full(k_units, np.nan, dtype=np.float64)
+        return {
+            "n_matched": np.asarray(0, dtype=np.int64),
+            "mean_flux_e_per_s": nan_k.copy(),
+            "mean_diff_over_mean": nan_k.copy(),
+            "rms_diff_over_mean": nan_k.copy(),
+            "photon_noise_rel": nan_k.copy(),
+            "rms_diff_over_photon_noise": nan_k.copy(),
+            "sigma_hf_2min_rel": nan_k.copy(),
+            "rms_diff_over_sigma_hf": nan_k.copy(),
+        }
+
+    binned_20s = np.empty((k_units, n_matched), dtype=np.float64)
+    slow_matched = fs_all[:, matched]
+    t_matched = ts_all[matched]
+    for j, m_idx in enumerate(matched):
+        binned_20s[:, j] = np.mean(ff[:, lo_idx[m_idx] : hi_idx[m_idx]], axis=1)
+
+    mean_flux = np.mean(slow_matched, axis=1)
+    denom = np.where(np.abs(mean_flux) > 1e-30, mean_flux, np.nan)
+    diff = slow_matched - binned_20s
+    mean_diff_over_mean = np.mean(diff, axis=1) / denom
+    rms_diff_over_mean = np.std(diff, axis=1) / denom
+    photon_noise_rel = 1.0 / np.sqrt(np.maximum(mean_flux, 1.0) * float(slow_dt_sec))
+    rms_diff_over_photon_noise = rms_diff_over_mean / photon_noise_rel
+
+    step_ok = _consecutive(t_matched)
+    sigma_hf = np.array(
+        [_step_scatter(slow_matched[k] / denom[k], step_ok) for k in range(k_units)],
+        dtype=np.float64,
+    )
+    rms_diff_over_sigma_hf = rms_diff_over_mean / np.where(
+        np.isfinite(sigma_hf) & (sigma_hf > 0.0), sigma_hf, np.nan
+    )
+
+    return {
+        "n_matched": np.asarray(n_matched, dtype=np.int64),
+        "mean_flux_e_per_s": mean_flux,
+        "mean_diff_over_mean": mean_diff_over_mean,
+        "rms_diff_over_mean": rms_diff_over_mean,
+        "photon_noise_rel": photon_noise_rel,
+        "rms_diff_over_photon_noise": rms_diff_over_photon_noise,
+        "sigma_hf_2min_rel": sigma_hf,
+        "rms_diff_over_sigma_hf": rms_diff_over_sigma_hf,
+    }
+
+
 def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
     """T-S4: Synthetic verification of the 20-s vs 2-min comparison helper."""
     rng = np.random.default_rng(404)
@@ -979,7 +1080,7 @@ def test_private_charbonnier_helper_import_and_signature() -> None:
 
 
 def test_cli_and_mask_config_validation(tmp_path: Path) -> None:
-    """Validate MaskConfig and CLI --superpixels / --full-well-rate parsing and legacy guard."""
+    """Validate MaskConfig and CLI --superpixels parsing and legacy guard."""
     assert MaskConfig().superpixels == "none"
     assert MaskConfig(superpixels="CONTAINED", full_well_rate=1.2e5).superpixels == "contained"
     with pytest.raises(ValueError, match="MaskConfig.superpixels"):
@@ -988,11 +1089,8 @@ def test_cli_and_mask_config_validation(tmp_path: Path) -> None:
         MaskConfig(full_well_rate=-10.0)
 
     parser = cli.build_parser()
-    ns = parser.parse_args(
-        ["dummy.fits", "--hlsp-fits", "--superpixels", "contained", "--full-well-rate", "1.1e5"]
-    )
+    ns = parser.parse_args(["dummy.fits", "--hlsp-fits", "--superpixels", "contained"])
     assert ns.superpixels == "contained"
-    assert ns.full_well_rate == pytest.approx(1.1e5)
 
     with pytest.raises(ValueError, match="--hlsp-fits"):
         cli.main(["dummy.fits", "--save-dir", str(tmp_path), "--superpixels", "contained"])

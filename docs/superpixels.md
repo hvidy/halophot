@@ -38,7 +38,7 @@ On the command line it is available only in `--hlsp-fits` mode:
 halo tess...-s_tp.fits --hlsp-fits --superpixels contained
 ```
 
-`full_well_rate` (CLI `--full-well-rate`, in e⁻/s) overrides the CCD full-well electron rate used in the saturation logic.
+`MaskConfig(full_well_rate=...)` (in e⁻/s; Python only) overrides the CCD full-well electron rate used in the saturation logic.
 
 ## Constraints
 

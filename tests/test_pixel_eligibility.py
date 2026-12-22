@@ -760,10 +760,8 @@ def test_realised_dilution_is_reported_for_the_weights_the_optimiser_chose(new_m
     assert 0.0 <= diag["ELDIL"] <= rep.dilution_limit  # a convex combination of per-pixel ratios
 
 
-def test_single_tolerance_rule_is_available_by_name_and_old_name(scene, tol_masks) -> None:
+def test_single_tolerance_rule_is_available_by_name(scene, tol_masks) -> None:
     assert tol_masks.eligibility.contaminant_rule == "tolerance"
     assert tol_masks.eligibility.header_cards()["CONTEPS"] == pytest.approx(4.0e-3)
-    alias = _masks(scene, contaminant_rule="flux_fraction")
-    assert np.array_equal(alias.pixel_mask, tol_masks.pixel_mask)
     with pytest.raises(ValueError, match="contaminant_rule"):
         _masks(scene, contaminant_rule="nonsense")

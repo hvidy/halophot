@@ -106,12 +106,6 @@ def _add_current_method_options(ap: ArgumentParser) -> None:
         "stamp (TESS 20-s and 2-min data only; default: none)",
     )
     group.add_argument(
-        "--full-well-rate",
-        type=float,
-        default=None,
-        help="with --superpixels contained: the full-well rate of the CCD, e-/s",
-    )
-    group.add_argument(
         "--halo-fraction",
         type=float,
         default=None,
@@ -163,18 +157,12 @@ def _add_contaminant_options(ap: ArgumentParser) -> None:
     group = ap.add_argument_group("other stars in the stamp: fine tuning, needs --hlsp-fits")
     group.add_argument(
         "--contaminant-rule",
-        choices=("per_star", "tolerance", "flux_fraction", "local_contrast"),
+        choices=("per_star", "tolerance", "local_contrast"),
         default=None,
         help="per_star (default): keep a pixel if the summed star-to-halo ratio is at most "
-        "--dilution-limit and the variability it brings is below the photon noise; tolerance "
-        "(also called flux_fraction): one limit, --contaminant-tolerance; local_contrast: the "
-        "rule before version 2.1",
-    )
-    group.add_argument(
-        "--contaminant-tolerance",
-        type=float,
-        default=None,
-        help="tolerance rule: largest star-to-halo ratio (default 4e-3)",
+        "--dilution-limit and the variability it brings is below the photon noise; tolerance: "
+        "one limit of 4e-3 (in Python, MaskConfig(contaminant_tolerance=...) changes it); "
+        "local_contrast: the rule before version 2.1",
     )
     group.add_argument(
         "--dilution-limit",
@@ -183,20 +171,13 @@ def _add_contaminant_options(ap: ArgumentParser) -> None:
         help="per_star rule: largest summed star-to-halo ratio (default 0.02)",
     )
     group.add_argument(
-        "--sigma-phot",
-        type=float,
-        default=None,
-        help="per_star rule: photon noise of the light curve per cadence, as a fraction; the "
-        "variability limit is sqrt(0.2) times this (default: estimated from the image)",
-    )
-    group.add_argument(
         "--gaia-table",
         default=None,
         type=str,
         help="per_star rule: Gaia DR3 table (CSV, ECSV, FITS or Parquet; columns source_id, ra, "
         "dec, pmra, pmdec, parallax, phot_g_mean_mag, bp_rp, phot_variable_flag, "
         "teff_gspphot, logg_gspphot) giving each star's class. Without it every star is "
-        "assumed to vary by --variability-class",
+        "assumed to vary by 5e-3 (in Python, MaskConfig(variability_class=...) changes it)",
     )
     group.add_argument(
         "--gaia-mag-limit",
@@ -213,19 +194,6 @@ def _add_contaminant_options(ap: ArgumentParser) -> None:
         default=None,
         help="the target's oscillation band in muHz; giants whose nu_max lies inside it count as "
         "variable (default: every giant does)",
-    )
-    group.add_argument(
-        "--variability-floor",
-        type=float,
-        default=None,
-        help="per_star rule: fractional variability assumed for quiet stars (default 1e-3)",
-    )
-    group.add_argument(
-        "--variability-class",
-        type=float,
-        default=None,
-        help="per_star rule: fractional variability assumed for flagged, in-band-giant, "
-        "instability-strip and unmatched stars (default 5e-3)",
     )
 
 
@@ -382,19 +350,14 @@ def _mask_config(args: Namespace) -> MaskConfig:
         "halo_fraction",
         "sky_level",
         "contaminant_rule",
-        "contaminant_tolerance",
         "dilution_limit",
-        "sigma_phot",
         "gaia_table",
         "gaia_mag_limit",
-        "variability_floor",
-        "variability_class",
         "catalog_table",
         "offline",
         "strict_hpc",
         "cache_dir",
         "superpixels",
-        "full_well_rate",
     )
     options = {name: getattr(args, name) for name in same_name}
     options = {name: value for name, value in options.items() if value is not None}

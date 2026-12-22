@@ -51,18 +51,16 @@ See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
 | `--minflux F` | Minimum flux to include (off by default in `--hlsp-fits` mode) |
 | `--halo-fraction F` | Halo-bearing floor: eligible out to where the fitted halo falls to this fraction of the sky (default 0.1; 0 switches the floor off) |
 | `--sky-level S` | Sky in e⁻/s per pixel, used when the file has no `FLUX_BKG` |
-| `--contaminant-rule {per_star,tolerance,flux_fraction,local_contrast}` | How catalogue stars are masked (default `per_star`; `flux_fraction` is an alias of `tolerance`) |
-| `--contaminant-tolerance X` | The single limit of the `tolerance` rule (default 4e-3) |
+| `--contaminant-rule {per_star,tolerance,local_contrast}` | How catalogue stars are masked (default `per_star`) |
 | `--dilution-limit X` | `per_star` rule: largest summed star-to-halo ratio (default 0.02) |
-| `--sigma-phot X` | `per_star` rule: photon-limited fractional noise per cadence (default: estimated from the image) |
 | `--gaia-table FILE` | Gaia DR3 table giving each star's class |
 | `--gaia-mag-limit G` | Also use Gaia stars brighter than this (default 16; 0 switches it off) |
 | `--oscillation-band LOW HIGH` | The target's oscillation band in µHz |
-| `--variability-floor X`, `--variability-class X` | Assumed fractional variability of quiet and of flagged stars (defaults 1e-3 and 5e-3) |
 | `--deathstar` | Remove background-star pixels using the catalogue |
 | `--catalog-table FILE` | Pre-cached catalogue table (for `--deathstar` or `--offline`) |
 | `--superpixels {none,contained}` | [Contained-column mode](superpixels.md) (*TESS* 20-s and 2-min only) |
-| `--full-well-rate R` | Override the full-well electron rate (e⁻/s) in contained-column mode |
+
+The finer settings are in Python only, as fields of `MaskConfig`: `contaminant_tolerance`, `sigma_phot`, `variability_floor`, `variability_class` and `full_well_rate` (see [Pixel eligibility](eligibility.md) and [Contained-column mode](superpixels.md)).
 
 ## Network and cache
 
