@@ -1,5 +1,7 @@
 # Solvers and diagnostics
 
+The solver is the part of `halophot` that finds the pixel weights. You need this page only to check the default solver against the exact one, or to understand a warning about it.
+
 `halophot` has two solvers for the same problem: find the non-negative weights $w$ (summing to one) on the eligible pixels that minimise the total variation of the unit-mean light curve $f = (P^\top w)/\overline{P^\top w}$, where $P$ is the pixel-by-cadence flux array. The examples on this page continue from the [Quickstart](index.md#quickstart) (they use its `cube` and `times`).
 
 | | `solver="lbfgs"` (default) | `solver="lp"` (opt-in) |

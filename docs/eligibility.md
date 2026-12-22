@@ -1,5 +1,7 @@
 # Pixel eligibility and masking
 
+`halophot` first decides which pixels it may use (not saturated, with enough halo light, not dominated by another star), and only then finds their weights. This page gives the rules and their settings.
+
 Which pixels may carry weight is decided **before** the optimiser runs, by physical criteria, and the optimiser itself is unchanged: pure total variation on the simplex. Everything on this page is controlled by `halophot.MaskConfig`, or by the same names passed as keyword arguments to `extract_halo_lightcurve` (`extract_halo_lightcurve(tpf, halo_fraction=0.05)` and `extract_halo_lightcurve(tpf, mask_config=halophot.MaskConfig(halo_fraction=0.05))` are equivalent). The examples continue from the [Quickstart](index.md#quickstart).
 
 ## The criteria, in the order they are applied
@@ -20,7 +22,7 @@ A pixel is removed by the first criterion it fails. The number removed by each i
 | Glitchy | Pixels with isolated glitches | – |
 | Low signal-to-noise | Pixels below a signal-to-noise cut | `min_snr` (off by default) |
 
-Cadences are dropped separately for pointing excursions, scattered-light glare, a pixel glitch and cosmic-ray-dominated frames; they are marked in `halo_quality` (see [Outputs](outputs.md#halo_quality-bits)).
+Cadences are dropped separately for pointing excursions, scattered light that rises too fast or too high to be subtracted cleanly, a pixel glitch and cosmic-ray-dominated frames; they are marked in `halo_quality` (see [Outputs](outputs.md#halo_quality-bits)).
 
 ### Saturation
 

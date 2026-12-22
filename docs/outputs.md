@@ -1,6 +1,6 @@
 # Outputs
 
-`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)`. (`halophot.write_fits(lc, path)` is the lower-level writer behind it: it writes the same file except the `HALO_QUALITY` column and the solver `HALO*` header cards, which `to_fits` adds.) The examples continue from the [Quickstart](index.md#quickstart).
+`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)`. The examples continue from the [Quickstart](index.md#quickstart).
 
 ## Columns
 
@@ -15,13 +15,25 @@ print("dropped cadences (NaN flux):", int(np.sum(~np.isfinite(lc.flux.value))))
 |---|---|
 | `time` | Cadence times |
 | `flux` | Light curve, normalised to unit mean (with `normalize=False`, the weighted sum of the pixel fluxes in their native units) |
-| `flux_err` | Coherent uncertainty from a detector model: photon and read noise, smear and background covariance, as the input provides them |
+| `flux_err` | Uncertainty of each point, from the detector noise |
 | `centroid_col`, `centroid_row` | Weight-averaged centroid of the weighted pixels, per cadence |
 | `inlier_mask` | `False` for cadences that `sigclip` left out of the weight fit (all `True` without `sigclip`) |
-| `halo_quality` | Bit mask of what `halophot` itself did to each cadence (next section) |
+| `halo_quality` | What `halophot` itself did to each cadence (next section) |
+| `cadenceno`, `quality` | Cadence number and quality flag of the input file (`CADENCENO` and `QUALITY` in the saved file) |
 | `flux_err_empirical` | Only in [contained-column mode](superpixels.md): an empirically scaled uncertainty |
 
 A cadence that `halophot` dropped has `flux = NaN` and a nonzero `halo_quality`. The input's own `QUALITY` column, if any, is passed through unchanged.
+
+To read a saved file back:
+
+<!-- notest -->
+```python
+import lightkurve as lk
+import halophot
+
+lc = lk.read("my_star_halo_lc.fits")
+weights = halophot.read_weightmap("my_star_halo_lc.fits")
+```
 
 ## `halo_quality` bits
 
@@ -36,7 +48,7 @@ for flag in HaloQuality:
 
 | Bit | Name | Meaning |
 |---|---|---|
-| 1 | `GLARE` | Dropped: scattered-light (Earthshine) glare |
+| 1 | `GLARE` | Dropped: scattered light rose too fast or too high to be subtracted cleanly (some is always present, and is subtracted with the sky) |
 | 2 | `COSMIC_RAY_CADENCE` | Dropped: a cosmic ray dominated the whole stamp |
 | 4 | `SIGCLIP_OUTLIER` | Kept, but left out of the weight fit and the normalisation (`sigclip=True`) |
 | 8 | `PIXEL_REPAIRED` | Kept: a halo pixel was interpolated across a cosmic-ray hit |
@@ -46,7 +58,23 @@ for flag in HaloQuality:
 | 128 | `POINTING_OUTLIER` | Dropped: pointing far from the median, or a non-finite `POS_CORR` |
 | 256 | `SUPERPIXEL_INVALID` | Dropped: an offered superpixel's outer rows left its validity envelope (contained-column mode only) |
 
-## `lc.meta`
+## Technical details
+
+### Checks recorded in the file
+
+Each name is a primary-header card of the saved file, and is also in `lc.meta` (the `EL…` cards in `lc.meta["ELIGIBILITY"]`).
+
+- **Solver:** `HALOEXIT` and `HALOCONV`. `converged=False` is common and is not a measure of accuracy; see [Solvers and diagnostics](solvers.md#the-default-solver-and-its-convergence-flag).
+- **Weights:** `ELWSTRAP` (share on strap columns) and `ELWSPIKE` (share on the diffraction spikes).
+- **Eligible pixels:** `ELNELIG`, and the `ELR…` cards for why the others were removed.
+- **Sky and halo model:** `HALOSKY`, `ELSKYN` (how many cadences the sky came from; 0 means your `sky_level` argument), `HALORH` (the eligibility radius) and `HALOFRAC`. A wrong `sky_level` moves the eligibility radius.
+- **Contamination, if a catalogue was used:** `ELDIL`, `ELCONT`, `ELNFALLB` and `CATFROMW` (1 means the catalogue could not be registered to the image).
+- **Pointing:** `ELPCORR1` and `ELPCORR2`. A large correlation with `POS_CORR` means that pointing jitter is still in the light curve.
+- **Weight stability:** `compute_uncertainty=True` computes a block-jackknife uncertainty on the pixel weights (`WEIGHTMAP_ERR`). It tells you how stable the weights are, not the photometric error, which is `flux_err`. It cannot be used with `solver="lp"`.
+
+`halophot.write_fits(lc, path)` is the lower-level writer behind `lc.to_fits`: it writes the same file except the `HALO_QUALITY` column and the solver `HALO*` header cards.
+
+### `lc.meta`
 
 | Key | Meaning |
 |---|---|
@@ -62,7 +90,7 @@ for key in ("HALOCONV", "HALOEXIT", "HALONIT", "HALOKKT", "HALOKTOL", "HALONPAS"
     print(f"{key:9s}", lc.meta[key])
 ```
 
-## FITS file layout
+### FITS file layout
 
 `lc.to_fits(path)` writes a `HALOCVER = 1` file: a primary header, a `LIGHTCURVE` table (`TIME`, `FLUX`, `FLUX_ERR`, `INLIER_MASK`, `HALO_QUALITY`, and `POS_CORR1`/`POS_CORR2` and `FLUX_ERR_EMP` when present), a `WEIGHTMAP` image, and, when they exist, `WEIGHTMAP_ERR`, `SPLIT_TIMES`, `SEGMENT_SCALES` and `SUPERPIXELS` extensions. `halophot.read_weightmap(path)` and `halophot.read_weightmap_err(path)` read the weight maps back from a light curve or a file.
 

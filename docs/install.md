@@ -1,16 +1,46 @@
 # Installation
 
-## Which version you get
-
-`pip install halophot` installs the **PyPI release, which is the old v1 package** (its last release is 0.7.6.1). It does not have the v2 API described in these docs: no `extract_halo_lightcurve`, no `MaskConfig`/`OptimConfig`, no contained-column mode, no exact solver. Install from GitHub instead.
-
-These pages describe version 2.1.0 (see the [changelog](https://github.com/hvidy/halophot/blob/v2.1.0/CHANGELOG.md)):
+Use **Python 3.12**. Make a fresh environment and install all four packages in one go:
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
+python3.12 -m venv halo-env
+source halo-env/bin/activate
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0" \
+    "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@v2.1.0" \
+    "tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0" \
+    "sippy-astro @ git+https://github.com/benjaminpope/sippy.git"
 ```
 
-For development, clone the repository and install the `dev` branch editable. It may be ahead of the release; this also gives you the tests and the `docs` extras:
+This is everything that [A very bright TESS star](bright-tess-star.md) needs. To run notebooks, also `pip install jupyterlab`.
+
+- Do **not** run `pip install halophot`: it installs the old version 1 package from PyPI (its last release is 0.7.6.1), which does not have `extract_halo_lightcurve`.
+- Do **not** run `pip install sippy`: that is an unrelated package. The one here is called `sippy-astro`, and in Python you write `import sippy`.
+
+## Companion packages
+
+For most stars `halophot` is all you need. For the brightest *TESS* stars the packages are used in this order:
+
+1. [`mundey`](https://github.com/hvidy/mundey) recalibrates the target pixel file. Keep the `[hpc]`, on a laptop too: `mundey` needs it to download its calibration files.
+2. [`tessbkgd`](https://github.com/hvidy/tessbkgd) subtracts the sky.
+3. `halophot` makes the light curve.
+4. [`sippy`](https://github.com/benjaminpope/sippy) makes the power spectrum.
+
+## Check the install
+
+```python
+import halophot
+import mundey
+import sippy
+import tessbkgd
+
+print(halophot.__version__)
+```
+
+It should print `2.1.0`.
+
+## Development install
+
+To change the code, clone the repository and install the `dev` branch editable. It may be ahead of the release; this also gives you the tests and the tools that build these pages:
 
 ```bash
 git clone https://github.com/hvidy/halophot.git
@@ -18,46 +48,3 @@ cd halophot
 git checkout dev
 pip install -e ".[dev,docs]"
 ```
-
-## Python version
-
-Use **Python 3.12 or newer**.
-
-- `halophot` declares support for Python 3.11 and newer, and the continuous-integration tests run on 3.11 and 3.12.
-- JAX 0.11 and later need Python 3.12. On Python 3.11, pip installs an older JAX (0.10.x). On JAX 0.10.2 we have seen a thread pool of 2 or 3 workers deadlock inside JAX's CPU runtime. If you must stay on 3.11, do not run several `extract_halo_lightcurve` calls in threads of one process: run one extraction per process (for example a shell loop, a job array or `multiprocessing` with the `spawn` start method).
-
-## Companion packages
-
-`halophot` works on target pixel files. For the brightest stars the standard *TESS* products are not good enough, and two companion packages by the same authors prepare the pixels first. The intended order is
-
-1. [`mundey`](https://github.com/hvidy/mundey): recalibrates *TESS* target pixel files for bright stars (smear, bleed columns, glare), writing the pixel-quality flags and `SMEAR_ERR` that `halophot` reads.
-2. [`tessbkgd`](https://github.com/hvidy/tessbkgd): fits and subtracts a spatially varying sky background.
-3. `halophot`: extracts the halo light curve.
-
-You can use `halophot` on its own with any `lightkurve` target pixel file, a FITS path, or a plain array; the companions improve the input for very bright *TESS* stars. As with `halophot`, the PyPI releases of these packages can lag behind, so install the `dev` branches:
-
-```bash
-pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
-pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
-```
-
-Keep the `[hpc]`, on a laptop too: it adds `fsspec` and `s3fs`, which `mundey` needs to download its calibration files.
-
-Both packages require Python 3.11 or newer; see their own READMEs for their options.
-
-[A very bright TESS star](bright-tess-star.md) shows the three used together.
-
-## `sippy`
-
-`sippy` is a separate package that lives in a private repository. It is not part of `halophot`, is not needed for anything described in these docs, and has no install instructions here.
-
-## Check the install
-
-```python
-import halophot
-
-print(halophot.__version__)
-print(sorted(n for n in halophot.__all__ if not n.startswith("_")))
-```
-
-If `extract_halo_lightcurve` is missing from that list you have the v1 package from PyPI.

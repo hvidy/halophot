@@ -1,5 +1,7 @@
 # Contained-column superpixel mode
 
+Most of the light of a very bright star falls in saturated columns, which `halophot` leaves out by default. This mode adds up each saturated column that fits inside the stamp and uses these totals too; this page gives the rules.
+
 This is an opt-in mode for *TESS* 20-second and 2-minute data of very bright stars. It is off by default (`superpixels="none"`).
 
 ## What it does

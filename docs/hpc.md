@@ -30,4 +30,8 @@ The `hpc/` directory of the repository has Apptainer and Slurm templates for Swi
     sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_gpu.sbatch
     ```
 
-Run one extraction per process or per array task: see the thread-pool note under [Installation](install.md#python-version).
+## One extraction per process
+
+Run one extraction per process or per array task.
+
+Use Python 3.12 or newer. `halophot` declares support for Python 3.11, and the continuous-integration tests run on 3.11 and 3.12, but JAX 0.11 and later need Python 3.12, so on 3.11 pip installs an older JAX (0.10.x). On JAX 0.10.2 we have seen a thread pool of 2 or 3 workers deadlock inside JAX's CPU runtime. If you must stay on 3.11, do not run several `extract_halo_lightcurve` calls in threads of one process: use a shell loop, a job array or `multiprocessing` with the `spawn` start method.

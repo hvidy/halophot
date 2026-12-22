@@ -1,15 +1,38 @@
 # Migrating from v1
 
-`halophot` v2 uses pure-JAX optimisation (`jax`, `numpy`, `scipy`, `astropy` and `lightkurve`; no `optax`, `equinox` or `optimistix`). The v1 entry points `halo_tpf`, `halo_tpf_tess`, `do_lc` and the `deathstar=...` argument remain available but are deprecated (they emit `DeprecationWarning`); `deathstar` maps to `remove_contaminants`.
+In version 1 you made a `halo_tpf` (*K2*) or `halo_tpf_tess` (*TESS*) object and called its `.halo()` method. Now you call one function on an ordinary `lightkurve` target pixel file.
 
-| v1 | v2 |
+| v1 | Now |
 |---|---|
-| `halo_tpf(...)` / `halo_tpf_tess(...)` and `.do_lc(...)` | `halophot.extract_halo_lightcurve(tpf, ...)` |
+| `tpf.halo(...)` on a `halo_tpf` or `halo_tpf_tess` | `halophot.extract_halo_lightcurve(tpf, ...)` |
+| returns `(weightmap, lc)` | returns `lc`; the weight map is `lc.meta["WEIGHTMAP"]`, with rows and columns in the same order as the image |
+| uses the pipeline aperture | uses the whole stamp; pass `aperture_mask="pipeline"` for the old aperture (with `halo_fraction=None`, because a small aperture leaves too little halo to model) |
 | `deathstar=True` | `remove_contaminants=True` |
-| the `--legacy-tv` flag | A deprecated no-op: weights are optimised directly on the simplex |
 
-Note that `pip install halophot` still installs v1; see [Installation](install.md).
+Before, with a *K2* file from the repository's `data/` folder:
 
-Structured options replace long argument lists: masking in `halophot.MaskConfig` ([Pixel eligibility](eligibility.md)), solver settings in `halophot.OptimConfig` ([Solvers](solvers.md)). Either can be passed whole (`mask_config=`, `optim_config=`) or field by field as keyword arguments.
+<!-- notest -->
+```python
+import halophot
 
-Compared with v1 and with v2.0, the pixel selection has changed in v2.1.0: pixels are now selected by physical criteria (a halo-bearing floor and a per-star contaminant rule) rather than a fixed `minflux` cut and a local-contrast contaminant rule, and `STRAP_COL` pixels are no longer excluded. A raw array now needs `sky_level=` (e⁻/s per pixel), or `halo_fraction=None`, because the first criterion compares the halo with the sky. To reproduce the old selection, use the settings given under [Quality flags](eligibility.md#quality-flags).
+tpf = halophot.halo_tpf("ktwo205897543-c03_lpd-targ.fits.gz")
+weightmap, lc = tpf.halo()
+```
+
+After:
+
+<!-- notest -->
+```python
+import lightkurve as lk
+import halophot
+
+tpf = lk.read("ktwo205897543-c03_lpd-targ.fits.gz")
+lc = halophot.extract_halo_lightcurve(tpf, aperture_mask="pipeline", halo_fraction=None)
+weights = lc.meta["WEIGHTMAP"]
+```
+
+The two light curves are not identical: the pixels are also chosen differently now (next paragraph). The old classes still work, with a `DeprecationWarning`.
+
+## Changes in the choice of pixels
+
+Since version 2.1.0, pixels are used where the star's halo is brighter than a tenth of the sky, and pixels of other stars are found in a different way ([Pixel selection](eligibility.md)). So a plain array of fluxes now needs `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`. To get the version 2.0 choice back, use the settings under [Quality flags](eligibility.md#quality-flags).
