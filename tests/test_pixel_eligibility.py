@@ -586,7 +586,7 @@ def test_pixels_never_downlinked_are_reported_as_no_data_not_as_too_few_cadences
 
 
 def test_sky_is_the_quiet_cadence_median_and_the_report_says_so(scene) -> None:
-    from halophot.masking import _sky_level
+    from halophot.sky import _sky_level
 
     n = 400
     quiet = 150.0 + np.random.default_rng(0).normal(0.0, 0.5, n)

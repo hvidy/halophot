@@ -32,7 +32,6 @@ from halophot.lightcurve import (
 from halophot.masking import (
     LEGACY_EXCLUDE_QUALITY,
     MaskConfig,
-    _resolve_tpf_wcs,
 )
 from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
 from halophot.optimise import (
@@ -47,6 +46,7 @@ from halophot.optimise import (
     optimise_halo,
 )
 from halophot.simplex import initial_logits, logits_to_weights
+from halophot.tpf import tpf_wcs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -757,7 +757,7 @@ def test_diag_scale_nonneg_minimal_tpf_smearmod_and_deathstar_alias(tmp_path: Pa
     min_hdul = fits.HDUList([p_hdu, pix_hdu, ap_hdu])
     min_tpf = lk.TessTargetPixelFile(min_hdul)
 
-    resolved_w = _resolve_tpf_wcs(min_tpf)
+    resolved_w = tpf_wcs(min_tpf)
     assert resolved_w is not None and resolved_w.has_celestial
 
     with warnings.catch_warnings(record=True) as rec_min:

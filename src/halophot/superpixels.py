@@ -67,8 +67,9 @@ from scipy import ndimage
 from scipy.signal import savgol_filter
 
 from ._contract import BkgCovariance
-from .masking import SUPERPIXEL_MODES, TESS_SAT_RATE_E_PER_S
+from .config import SUPERPIXEL_MODES
 from .objectives import resolve_objective
+from .observation import TESS_SAT_RATE_E_PER_S
 from .optimise import (
     HaloFitResult,
     OptimConfig,

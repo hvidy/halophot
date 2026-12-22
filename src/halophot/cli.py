@@ -18,6 +18,7 @@ from lightkurve.targetpixelfile import TargetPixelFile
 from scipy.signal import savgol_filter
 
 from ._contract import resolve_cache_dir
+from .config import SUPERPIXEL_MODES
 from .halo_tools import (
     diff_1,
     do_lc,
@@ -30,8 +31,8 @@ from .halo_tools import (
     translate_greek,
 )
 from .lightcurve import extract_halo_lightcurve
-from .masking import SUPERPIXEL_MODES, _estimate_target_mag
 from .optimise import _lp_option_error, cadence_scaled_savgol_window
+from .tpf import estimate_target_mag
 
 
 def _parse_float_array(text: str) -> np.ndarray:
@@ -749,7 +750,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.deathstar:
         deathstar_target_mag = _read_tpf_header_mag(fname)
         if deathstar_target_mag is None:
-            deathstar_target_mag = _estimate_target_mag(flux=tpf, mission=eff_mission_legacy)
+            deathstar_target_mag = estimate_target_mag(flux=tpf, mission=eff_mission_legacy)
 
     if args.rr is not None:
         rmin, rmax = args.rr

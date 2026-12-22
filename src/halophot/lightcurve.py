@@ -35,26 +35,13 @@ from ._contract import (
 )
 from ._contract import write_lightcurve_fits as _write_contract_fits
 from ._precision import in_float64
+from .cosmic_rays import BLOCK_VALUES, FAST_CADENCE_DAYS, contiguous_steps, noise_pairs
 from .eligibility import weight_diagnostics
-from .masking import (
-    _CR_CHUNK_ELEMENTS,
-    _CR_FAST_CADENCE_DAYS,
-    _CR_SIGMA_PAIRS,
-    _LAG1_GAUSS_MAD_SCALE,
+from .masking import MaskConfig, build_halo_masks
+from .observation import (
     KEPLER_SAT_RATE_E_PER_S,
     TESS_SAT_RATE_E_PER_S,
-    MaskConfig,
-    _contiguous_steps,
-    _estimate_target_mag,
-    _integrated_to_rate_unit,
-    _is_integrated_count_unit,
-    _resolve_cadence_exposure_sec,
-    _resolve_hdu_unit,
-    _resolve_tpf_column_unit,
-    _resolve_tpf_obs_time,
-    _resolve_tpf_wcs,
-    _safe_col_nanmedian,
-    build_halo_masks,
+    noise_from_steps,
 )
 from .optimise import HaloFitResult, OptimConfig, optimise_halo
 from .superpixels import (
@@ -65,6 +52,17 @@ from .superpixels import (
     finalize_superpixel_report,
     solve_in_contribution_space,
     validate_superpixel_mode,
+)
+from .tpf import (
+    column_unit,
+    estimate_target_mag,
+    extension_unit,
+    integration_seconds,
+    is_integrated_unit,
+    median_time,
+    rate_unit,
+    tpf_attribute,
+    tpf_wcs,
 )
 
 __all__ = [
@@ -420,14 +418,6 @@ def column_orthogonal_smear_weights(
     return out
 
 
-def _safe_tpf_attr(tpf: Any, name: str, default: Any = None) -> Any:
-    """Read a ``TargetPixelFile`` property safely, returning ``default`` on ``AttributeError`` or ``KeyError``."""
-    try:
-        return getattr(tpf, name)
-    except (AttributeError, KeyError):
-        return default
-
-
 # TESS cadence QUALITY bits excluded before halo fitting (SPOC SDPDD names): attitude tweak (1),
 # safe mode (2), coarse point (4), Earth point (8), Argabrightening (16), reaction-wheel desat
 # (32), manual exclude (128), discontinuity (256), collateral cosmic ray (1024), stray light
@@ -446,7 +436,7 @@ def _cadence_quality_mask(
     cad_mask = np.isfinite(times_all)
     if tpf_obj is None or str(mission_val or "").strip().upper() != "TESS":
         return cad_mask
-    q_raw = _safe_tpf_attr(tpf_obj, "quality")
+    q_raw = tpf_attribute(tpf_obj, "quality")
     if q_raw is None:
         return cad_mask
     q_arr = np.asarray(getattr(q_raw, "value", q_raw))
@@ -1170,7 +1160,7 @@ def _compute_detector_shot_var(
     """
     ny, nx = flux_view.shape[1], flux_view.shape[2]
     exp_sec = (
-        _resolve_cadence_exposure_sec(tpf_obj, dt_days)
+        integration_seconds(tpf_obj, dt_days)
         if tpf_obj is not None
         else max(float(dt_days) * 86400.0, 1.0)
     )
@@ -1208,7 +1198,7 @@ def _compute_detector_shot_var(
     mean_col_unsub = col_sum_unsub / max(float(col_cnt), 1.0)
 
     mission_upper = (
-        str(_safe_tpf_attr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
+        str(tpf_attribute(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
     )
     if mission_upper == "TESS":
         rt_raw = _header_get_first(tpf_obj, ("READTIME",)) if tpf_obj is not None else None
@@ -1375,17 +1365,17 @@ def _construct_halo_lightcurve(
             lc["halo_quality"] = np.asarray(halo_quality, dtype=np.int32)
         return lc
 
-    mission_upper = str(_safe_tpf_attr(tpf, "mission", "") or "").upper()
+    mission_upper = str(tpf_attribute(tpf, "mission", "") or "").upper()
     common_keys: dict[str, Any] = {
         "centroid_col": centroid_col,
         "centroid_row": centroid_row,
-        "quality": _safe_tpf_attr(tpf, "quality"),
-        "cadenceno": _safe_tpf_attr(tpf, "cadenceno"),
-        "ra": _safe_tpf_attr(tpf, "ra"),
-        "dec": _safe_tpf_attr(tpf, "dec"),
+        "quality": tpf_attribute(tpf, "quality"),
+        "cadenceno": tpf_attribute(tpf, "cadenceno"),
+        "ra": tpf_attribute(tpf, "ra"),
+        "dec": tpf_attribute(tpf, "dec"),
         "label": getattr(tpf, "get_keyword", lambda k: None)("OBJECT"),
-        "targetid": _safe_tpf_attr(tpf, "targetid"),
-        "mission": _safe_tpf_attr(tpf, "mission"),
+        "targetid": tpf_attribute(tpf, "targetid"),
+        "mission": tpf_attribute(tpf, "mission"),
         "meta": base_meta,
     }
 
@@ -1394,9 +1384,9 @@ def _construct_halo_lightcurve(
             time=time_obj,
             flux=flux,
             flux_err=flux_err,
-            sector=_safe_tpf_attr(tpf, "sector"),
-            camera=_safe_tpf_attr(tpf, "camera"),
-            ccd=_safe_tpf_attr(tpf, "ccd"),
+            sector=tpf_attribute(tpf, "sector"),
+            camera=tpf_attribute(tpf, "camera"),
+            ccd=tpf_attribute(tpf, "ccd"),
             **common_keys,
         )
     elif isinstance(tpf, KeplerTargetPixelFile) or mission_upper in ("KEPLER", "K2"):
@@ -1404,9 +1394,9 @@ def _construct_halo_lightcurve(
             time=time_obj,
             flux=flux,
             flux_err=flux_err,
-            channel=_safe_tpf_attr(tpf, "channel"),
-            campaign=_safe_tpf_attr(tpf, "campaign"),
-            quarter=_safe_tpf_attr(tpf, "quarter"),
+            channel=tpf_attribute(tpf, "channel"),
+            campaign=tpf_attribute(tpf, "campaign"),
+            quarter=tpf_attribute(tpf, "quarter"),
             **common_keys,
         )
     else:
@@ -1419,8 +1409,8 @@ def _construct_halo_lightcurve(
             meta=base_meta,
         )
 
-    pc1_val = _safe_tpf_attr(tpf, "pos_corr1")
-    pc2_val = _safe_tpf_attr(tpf, "pos_corr2")
+    pc1_val = tpf_attribute(tpf, "pos_corr1")
+    pc2_val = tpf_attribute(tpf, "pos_corr2")
     if pc1_val is not None:
         lc["pos_corr1"] = pc1_val
     if pc2_val is not None:
@@ -1631,8 +1621,8 @@ def _compute_segment_ref_fluxes(
     n_cad, ny, nx = flux_view.shape
     clean_cad = np.isfinite(times_all)
     if tpf_obj is not None:
-        pc1_attr = _safe_tpf_attr(tpf_obj, "pos_corr1")
-        pc2_attr = _safe_tpf_attr(tpf_obj, "pos_corr2")
+        pc1_attr = tpf_attribute(tpf_obj, "pos_corr1")
+        pc2_attr = tpf_attribute(tpf_obj, "pos_corr2")
         pc1 = _raw_view(pc1_attr) if pc1_attr is not None else None
         pc2 = _raw_view(pc2_attr) if pc2_attr is not None else None
         if pc1 is not None and pc2 is not None and pc1.shape == (n_cad,) and pc2.shape == (n_cad,):
@@ -1651,7 +1641,7 @@ def _compute_segment_ref_fluxes(
         sat_cut = lvl if lvl > 0.0 else np.inf
     elif mask_cfg.thresh < 0.0:
         m_up = (
-            str(_safe_tpf_attr(tpf_obj, "mission", "") or "").upper()
+            str(tpf_attribute(tpf_obj, "mission", "") or "").upper()
             if tpf_obj is not None
             else ""
         )
@@ -1834,13 +1824,13 @@ def _extract_split_lightcurve(
         bkgsub_full = read_bkgsub_state(tpf_obj, warn_legacy_mundey=False) if tpf_obj is not None else False
         fb_view: np.ndarray | None = None
         fb_scale = 1.0
-        fb_attr_split = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
+        fb_attr_split = tpf_attribute(tpf_obj, "flux_bkg") if tpf_obj is not None else None
         if tpf_obj is not None and fb_attr_split is not None:
             fb_cand_split = _raw_view(fb_attr_split)
-            fb_unit = _resolve_tpf_column_unit(
+            fb_unit = column_unit(
                 tpf_obj, "FLUX_BKG", getattr(fb_attr_split, "unit", flux_unit_raw)
             )
-            if convert_counts and _is_integrated_count_unit(fb_unit):
+            if convert_counts and is_integrated_unit(fb_unit):
                 fb_scale = 1.0 / exp_sec
             if np.any(np.isfinite(fb_cand_split) & (fb_cand_split != 0.0)):
                 fb_view = fb_cand_split
@@ -1901,13 +1891,13 @@ def _load_tpf_auxiliary_views(
     _, ny, nx = flux_view.shape
     flux_err_view: np.ndarray | None = None
     flux_err_scale = 1.0
-    fe_attr = _safe_tpf_attr(tpf_obj, "flux_err") if tpf_obj is not None else None
+    fe_attr = tpf_attribute(tpf_obj, "flux_err") if tpf_obj is not None else None
     if tpf_obj is not None and fe_attr is not None:
         fe_cand = _raw_view(fe_attr)
-        fe_unit = _resolve_tpf_column_unit(
+        fe_unit = column_unit(
             tpf_obj, "FLUX_ERR", getattr(fe_attr, "unit", flux_unit_raw)
         )
-        if convert_counts and _is_integrated_count_unit(fe_unit):
+        if convert_counts and is_integrated_unit(fe_unit):
             flux_err_scale = 1.0 / exp_sec
         if np.any(np.isfinite(fe_cand) & (fe_cand > 0.0)):
             flux_err_view = fe_cand
@@ -1918,26 +1908,26 @@ def _load_tpf_auxiliary_views(
 
     flux_bkg_view: np.ndarray | None = None
     flux_bkg_scale = 1.0
-    fb_attr = _safe_tpf_attr(tpf_obj, "flux_bkg") if tpf_obj is not None else None
+    fb_attr = tpf_attribute(tpf_obj, "flux_bkg") if tpf_obj is not None else None
     if tpf_obj is not None and fb_attr is not None:
         fb_cand = _raw_view(fb_attr)
-        fb_unit = _resolve_tpf_column_unit(
+        fb_unit = column_unit(
             tpf_obj, "FLUX_BKG", getattr(fb_attr, "unit", flux_unit_raw)
         )
-        if convert_counts and _is_integrated_count_unit(fb_unit):
+        if convert_counts and is_integrated_unit(fb_unit):
             flux_bkg_scale = 1.0 / exp_sec
         if np.any(np.isfinite(fb_cand) & (fb_cand != 0.0)):
             flux_bkg_view = fb_cand
 
     flux_bkg_err_view: np.ndarray | None = None
     flux_bkg_err_scale = 1.0
-    fbe_attr = _safe_tpf_attr(tpf_obj, "flux_bkg_err") if tpf_obj is not None else None
+    fbe_attr = tpf_attribute(tpf_obj, "flux_bkg_err") if tpf_obj is not None else None
     if tpf_obj is not None and fbe_attr is not None:
         fbe_cand = _raw_view(fbe_attr)
-        fbe_unit = _resolve_tpf_column_unit(
+        fbe_unit = column_unit(
             tpf_obj, "FLUX_BKG_ERR", getattr(fbe_attr, "unit", flux_unit_raw)
         )
-        if convert_counts and _is_integrated_count_unit(fbe_unit):
+        if convert_counts and is_integrated_unit(fbe_unit):
             flux_bkg_err_scale = 1.0 / exp_sec
         if np.any(np.isfinite(fbe_cand) & (fbe_cand > 0.0)):
             flux_bkg_err_view = fbe_cand
@@ -1969,33 +1959,33 @@ def _load_tpf_auxiliary_views(
     bkg_order = infer_bkg_poly_order(tpf_obj)
     smear_err_2d = read_smear_err(tpf_obj, quality_mask=True)
     if convert_counts and smear_err_2d is not None:
-        se_unit = _resolve_tpf_column_unit(tpf_obj, "SMEAR_ERR", flux_unit_raw)
-        if _is_integrated_count_unit(se_unit):
+        se_unit = column_unit(tpf_obj, "SMEAR_ERR", flux_unit_raw)
+        if is_integrated_unit(se_unit):
             smear_err_2d = smear_err_2d / exp_sec
     bkg_cov = read_bkg_covariance(tpf_obj, quality_mask=True)
     if convert_counts and bkg_cov is not None:
-        chol_unit = _resolve_tpf_column_unit(
-            tpf_obj, "BKG_CHOL", _resolve_hdu_unit(tpf_obj, "BKG_CHOL", flux_unit_raw)
+        chol_unit = column_unit(
+            tpf_obj, "BKG_CHOL", extension_unit(tpf_obj, "BKG_CHOL", flux_unit_raw)
         )
-        if _is_integrated_count_unit(chol_unit):
+        if is_integrated_unit(chol_unit):
             bkg_cov = BkgCovariance(chol=bkg_cov.chol / exp_sec, basis=bkg_cov.basis)
 
-    pc1_aux = _safe_tpf_attr(tpf_obj, "pos_corr1")
-    pc2_aux = _safe_tpf_attr(tpf_obj, "pos_corr2")
+    pc1_aux = tpf_attribute(tpf_obj, "pos_corr1")
+    pc2_aux = tpf_attribute(tpf_obj, "pos_corr2")
     pc1 = _raw_view(pc1_aux) if pc1_aux is not None else None
     pc2 = _raw_view(pc2_aux) if pc2_aux is not None else None
-    ra_aux = _safe_tpf_attr(tpf_obj, "ra")
-    dec_aux = _safe_tpf_attr(tpf_obj, "dec")
+    ra_aux = tpf_attribute(tpf_obj, "ra")
+    dec_aux = tpf_attribute(tpf_obj, "dec")
     tgt_coord = (
         (float(ra_aux), float(dec_aux))
         if ra_aux is not None and dec_aux is not None
         else None
     )
-    mission_aux = _safe_tpf_attr(tpf_obj, "mission")
+    mission_aux = tpf_attribute(tpf_obj, "mission")
     resolved_tmag = (
         mask_cfg.target_mag
         if mask_cfg.target_mag is not None
-        else _estimate_target_mag(
+        else estimate_target_mag(
             tpf=tpf_obj,
             flux=flux_view,
             mission=mission_aux,
@@ -2018,8 +2008,8 @@ def _load_tpf_auxiliary_views(
         "pc2": pc2,
         "tgt_coord": tgt_coord,
         "resolved_tmag": resolved_tmag,
-        "wcs_obj": _resolve_tpf_wcs(tpf_obj),
-        "obs_time_obj": _resolve_tpf_obs_time(tpf_obj),
+        "wcs_obj": tpf_wcs(tpf_obj),
+        "obs_time_obj": median_time(tpf_obj),
         "mission_val": mission_aux,
     }
 
@@ -2084,7 +2074,7 @@ def _localized_strong_pixels(
 ) -> np.ndarray:
     """``(M, T)`` pixels struck by a cosmic ray at cadences where the stamp does not move.
 
-    Same test as :func:`halophot.masking._impulse_hits`, transposed to the
+    Same test as :func:`halophot.cosmic_rays._impulse_hits`, transposed to the
     ``(pixel, cadence)`` layout: ``delta = cur - (prev + nxt) / 2`` must exceed
     ``max(10 sigma, 120 e-/s, 25%`` of the neighbours``)`` while fewer than 25%
     of pixels exceed ``4 sigma``, so coherent flares and eclipses never match.
@@ -2122,21 +2112,18 @@ def _repair_fast_cosmic_ray_pixels(
     m, n = pixels_active.shape
     if n < 4 or m == 0:
         return _concat_repairs([])
-    step_ok = _contiguous_steps(np.arange(n), dt_days=dt_days, times=times_active, n_cad=n)
-    pairs = np.flatnonzero(step_ok)
+    step_ok = contiguous_steps(np.arange(n), times_active, dt_days)
+    pairs = noise_pairs(step_ok)
     if pairs.size == 0:
         return _concat_repairs([])
-    if pairs.size > _CR_SIGMA_PAIRS:
-        pairs = pairs[np.linspace(0, pairs.size - 1, _CR_SIGMA_PAIRS).astype(np.int64)]
-    diffs = (pixels_active[:, pairs + 1] - pixels_active[:, pairs]).T
-    med = _safe_col_nanmedian(diffs)
-    sigma1 = np.nan_to_num(_safe_col_nanmedian(np.abs(diffs - med)) / _LAG1_GAUSS_MAD_SCALE, nan=0.0)
+    steps = (pixels_active[:, pairs + 1] - pixels_active[:, pairs]).T
+    sigma1 = np.nan_to_num(noise_from_steps(steps), nan=0.0)
 
     split = np.zeros(n, dtype=bool)
     split[1:-2] = step_ok[:-2] & step_ok[1:-1] & step_ok[2:]
     single = np.zeros(n, dtype=bool)
     single[1:-1] = step_ok[:-1] & step_ok[1:]
-    chunk = int(np.clip(_CR_CHUNK_ELEMENTS // m, 16, _ERR_CHUNK_CADENCES))
+    chunk = int(np.clip(BLOCK_VALUES // m, 16, _ERR_CHUNK_CADENCES))
     found: list[PixelRepairs] = []
 
     def _record(hit: np.ndarray, t: np.ndarray, offset: int, a: int, b: int, ca: float, cb: float) -> None:
@@ -2314,7 +2301,7 @@ def _extract_contained_superpixels_lightcurve(
         if (
             mask_cfg.mask_cosmic_rays
             and pixels_active.shape[0] >= 5
-            and (0.0 < dt_days <= _CR_FAST_CADENCE_DAYS or crmiten is False)
+            and (0.0 < dt_days <= FAST_CADENCE_DAYS or crmiten is False)
         ):
             repairs = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
         any_repaired = repairs is not None and repairs.count > 0
@@ -2378,7 +2365,7 @@ def _extract_contained_superpixels_lightcurve(
         if (
             mask_cfg.mask_cosmic_rays
             and pixels_active.shape[0] >= 5
-            and (0.0 < dt_days <= _CR_FAST_CADENCE_DAYS or crmiten is False)
+            and (0.0 < dt_days <= FAST_CADENCE_DAYS or crmiten is False)
         ):
             repairs = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
         any_repaired = repairs is not None and repairs.count > 0
@@ -2502,8 +2489,8 @@ def _extract_contained_superpixels_lightcurve(
         rows_w,
         cols_w,
         w_pix,
-        col_offset=float(_safe_tpf_attr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
-        row_offset=float(_safe_tpf_attr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
+        col_offset=float(tpf_attribute(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
+        row_offset=float(tpf_attribute(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
         flux_scale=flux_scale,
         repaired_pixels=pixels_active if any_repaired else None,
         repaired_columns=np.flatnonzero(repaired_active) if any_repaired else None,
@@ -2752,17 +2739,17 @@ def extract_halo_lightcurve(
     dt_days = float(np.median(pos_diffs)) if pos_diffs.size > 0 else (1.0 / 48.0)
 
     flux_unit_raw = (
-        _resolve_tpf_column_unit(tpf_obj, "FLUX", flux_unit_attr)
+        column_unit(tpf_obj, "FLUX", flux_unit_attr)
         if tpf_obj is not None
         else flux_unit_attr
     )
-    convert_counts = _is_integrated_count_unit(flux_unit_raw)
-    exp_sec = _resolve_cadence_exposure_sec(tpf_obj, dt_days) if (convert_counts and tpf_obj is not None) else 1.0
+    convert_counts = is_integrated_unit(flux_unit_raw)
+    exp_sec = integration_seconds(tpf_obj, dt_days) if (convert_counts and tpf_obj is not None) else 1.0
     flux_scale = (1.0 / exp_sec) if convert_counts else 1.0
-    eff_flux_unit = _integrated_to_rate_unit(flux_unit_raw) if convert_counts else flux_unit_attr
+    eff_flux_unit = rate_unit(flux_unit_raw) if convert_counts else flux_unit_attr
 
     if mask_cfg.superpixels != "none":
-        mission_pre = _safe_tpf_attr(tpf_obj, "mission") if tpf_obj is not None else None
+        mission_pre = tpf_attribute(tpf_obj, "mission") if tpf_obj is not None else None
         validate_superpixel_mode(
             mask_cfg.superpixels,
             mission=mission_pre,
@@ -2869,7 +2856,7 @@ def extract_halo_lightcurve(
     if (
         mask_cfg.mask_cosmic_rays
         and pixels_active.shape[0] >= 5
-        and (0.0 < dt_days <= _CR_FAST_CADENCE_DAYS or crmiten is False)
+        and (0.0 < dt_days <= FAST_CADENCE_DAYS or crmiten is False)
     ):
         repairs = _repair_fast_cosmic_ray_pixels(pixels_active, times_active, dt_days)
     any_repaired = repairs is not None and repairs.count > 0
@@ -2946,8 +2933,8 @@ def extract_halo_lightcurve(
         rows_h,
         cols_h,
         fit.weights,
-        col_offset=float(_safe_tpf_attr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
-        row_offset=float(_safe_tpf_attr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
+        col_offset=float(tpf_attribute(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
+        row_offset=float(tpf_attribute(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
         flux_scale=flux_scale,
         repaired_pixels=pixels_active if any_repaired else None,
         repaired_columns=np.flatnonzero(repaired_active) if any_repaired else None,
