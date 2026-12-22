@@ -51,7 +51,7 @@ For the very brightest stars, the columns with much of the light can run off the
 lc = halophot.extract_halo_lightcurve(tpf, superpixels="all")
 ```
 
-**The amplitudes you then measure are lower limits.** The sum of such a column still follows the star, but some of its charge is lost, so it follows only part of each change in brightness. You do not know how much is missing: the solver looks for the smoothest light curve, a column that has lost charge looks smoother, and so it can take most of the weight. On a synthetic stamp of this kind the amplitude came out at about half the true value. halophot warns when such a column is used.
+**The amplitudes you then measure are lower limits.** The sum of such a column still follows the star, but some of its charge is lost, so it follows only part of each change in brightness. You do not know how much is missing: the solver looks for the smoothest light curve, a column that has lost charge looks smoother, and so it can take most of the weight. The amplitudes can then be much smaller than the true ones. halophot warns when such a column is used.
 
 Try it if the other light curves show no clear oscillations, and `report.to_table()` shows bright columns left out with `DROP_REASON` `edge` or `ccd_edge`. Use it to find frequencies, not to measure amplitudes.
 
@@ -60,14 +60,14 @@ The columns concerned are those with `CLASS` = `EDGE` in the table (this include
 - no cadence is dropped for charge at the ends of the sum, so every finite cadence is used;
 - a column that is full from top to bottom carries no signal, and is dropped as `pinned`: every row saturated in most cadences, or less scatter from one cadence to the next than the photon noise.
 
-Everything else is as in `"contained"` mode, and if no column is `EDGE` the two give the same result. The header has `SPMODE = "all"`; `SPGAIN` stays 1.0, although the gain of an `EDGE` column is below 1.
+Everything else is as in `"contained"` mode, and if no column is `EDGE` the two give the same result. The header has `SPMODE = "all"`. If an `EDGE` column is used, its gain is below 1 by an unknown amount, so there is no `SPGAIN` card and `SPGAINM` is `"lower_limit"`.
 
 ## Constraints
 
 - *TESS* 20-s and 2-min cadences only. Other missions and cadences are refused.
 - Requires background-subtracted flux (`BKGSUB = True`; use `tessbkgd`, or the SPOC background).
 - **It does not work with the exact solver.** `superpixels="contained"` (or `"all"`) together with `solver="lp"` raises a `ValueError` (the command line `--superpixels contained --solver lp` exits with a usage error, code 2). The default L-BFGS solver is therefore the only option in this mode (see [Solvers and diagnostics](solvers.md)).
-- The superpixel signal gain is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property.
+- The signal gain of a contained column is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property. No gain is given when `"all"` uses an `EDGE` column ([above](#columns-that-lose-charge-at-the-edge)).
 
 ## Solver accuracy in this mode
 
@@ -84,14 +84,14 @@ When the mode is active:
     |---|---|
     | `SPMODE` | Superpixel mode (`none`, `contained` or `all`) |
     | `SPFW`, `SPFWSRC` | Full-well rate (e⁻/s) used, and where it came from |
-    | `SPNSAT`, `SPNCONT`, `SPNDROP`, `SPNEDGE`, `SPNCCDE` | Saturated columns inspected; contained units offered; units dropped by the quality gates; edge-bleed columns excluded; columns reaching CCD row 1 or 2048 |
+    | `SPNSAT`, `SPNCONT`, `SPNDROP`, `SPNEDGE`, `SPNCCDE` | Saturated columns inspected; contained units offered; contained units dropped by the quality gates; `EDGE` columns (with `"all"`, whether used or not); columns reaching CCD row 1 or 2048. The first equals the sum of the next three |
     | `SPNHALO`, `SPNINV` | Unsaturated halo pixels offered; cadences dropped for an envelope excursion |
     | `SPFCONT`, `SPFEDGE`, `SPFHALO` | Fraction of the stamp flux in offered units, in excluded edge columns, and in eligible halo pixels |
     | `SPWCONT`, `SPWHALO` | Share of the light-curve flux from superpixels and from halo pixels |
     | `SPSIGHF`, `SPSIGPH`, `SPSCATF` | Measured lag-1 scatter; median detector-model relative `flux_err`; their ratio |
     | `SPOOS12`, `SPOOS21` | Out-of-sample relative scatter, first half to second half and back |
     | `SPPC1R`, `SPPC2R`, `SPPC1HP`, `SPPC2HP` | Correlation of the raw and the high-pass light curve with `POS_CORR1` and `POS_CORR2` |
-    | `SPGAIN`, `SPGAINM` | Assumed signal gain (1.0, uncalibrated) and how it was determined |
+    | `SPGAIN`, `SPGAINM` | Assumed signal gain (1.0, uncalibrated) and how it was determined. If `"all"` uses an `EDGE` column: no `SPGAIN`, and `SPGAINM` is `lower_limit` |
     | `SPERRMOD` | The model used for the `FLUX_ERR` column |
 
 - A `SUPERPIXELS` binary-table extension with per-column envelopes, leak fractions and coherent error budgets (with a `SEGMENT` column when the light curve was split).

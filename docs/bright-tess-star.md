@@ -75,6 +75,8 @@ Some scattered light is always present, and it is subtracted with the sky. Only 
 
 **For a star so bright that several columns are saturated, use `superpixels="contained"`,** as below. It also uses the total light of each saturated column that fits inside the stamp. The default (`superpixels="none"`, halo pixels only) is considerably noisier for such stars.
 
+If `"contained"` shows no clear oscillations, [`superpixels="all"`](superpixels.md#columns-that-lose-charge-at-the-edge) also uses the columns that run off the stamp; its amplitudes are only lower limits.
+
 <!-- notest -->
 ```python
 import lightkurve as lk

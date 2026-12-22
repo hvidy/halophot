@@ -31,7 +31,7 @@ There are two modes.
 | `--objective OBJ` | `tv` (default), `tv_o2`, `tv_exp`, `l2v`, `l3v` or `owl` |
 | `--lag N` | Lag of the objective (default 1) |
 | `-maxiter N` | Maximum L-BFGS steps (default 500) |
-| `--solver {lbfgs,lp}` | `lbfgs` (default) or the exact solver `lp`. `lp` needs `--hlsp-fits` and `--no-sigclip`, the default `--objective tv` and `--lag 1`, and no `--uncertainty`; it ignores `-maxiter`, `--random-init` and `--analytic`. It cannot be combined with `--superpixels contained` |
+| `--solver {lbfgs,lp}` | `lbfgs` (default) or the exact solver `lp`. `lp` needs `--hlsp-fits` and `--no-sigclip`, the default `--objective tv` and `--lag 1`, and no `--uncertainty`; it ignores `-maxiter`, `--random-init` and `--analytic`. It cannot be combined with `--superpixels contained` or `all` |
 | `--sigclip` / `--no-sigclip` | Exclude local flux outliers during weight optimisation and record `inlier_mask`. **On by default on the command line**, whereas `sigclip` defaults to `False` in the Python API; `--solver lp` therefore needs `--no-sigclip` explicitly |
 | `--uncertainty` | Orbit block-jackknife weight uncertainties (`--hlsp-fits`) |
 | `--random-init` | Start from random weights (legacy mode only: ignored, with a warning, under `--hlsp-fits`) |
@@ -58,7 +58,7 @@ See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
 | `--oscillation-band LOW HIGH` | The target's oscillation band in µHz |
 | `--deathstar` | Remove background-star pixels using the catalogue |
 | `--catalog-table FILE` | Pre-cached catalogue table (for `--deathstar` or `--offline`) |
-| `--superpixels {none,contained}` | [Contained-column mode](superpixels.md) (*TESS* 20-s and 2-min only) |
+| `--superpixels {none,contained,all}` | [Use saturated columns](superpixels.md); `all` also those that lose charge at the edge, so amplitudes are lower limits (*TESS* 20-s and 2-min only) |
 
 Finer settings are available only in Python: see `MaskConfig` in the [API reference](api.md).
 

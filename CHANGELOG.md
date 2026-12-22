@@ -7,6 +7,7 @@ The main changes in each version. The commit history has the details.
 This version is better at finding small signals in very bright *TESS* stars. New since 2.0.1:
 
 - **Saturated columns can be used.** Most of the light of a very bright star falls in saturated columns, which `halophot` leaves out by default. With `superpixels="contained"` it adds up each saturated column that fits inside the stamp, and uses these totals together with the halo. More light means less noise, so try this when you look for small oscillations. See [the guide](docs/superpixels.md).
+- **For the very brightest stars, `superpixels="all"`** also adds up the columns that run off the stamp or the detector. Try it if `"contained"` shows no clear oscillations. It can find the frequencies, but the amplitudes are only lower limits.
 - **Halo pixels are chosen by comparing them with the sky.** A pixel is used where the star's halo is brighter than a tenth of the sky. Before, the same fixed limit applied to every star.
 - **Cadences spoiled by strong scattered light are left out.** There is always some scattered light, and it is subtracted with the sky. But when the Earth or Moon shines into the camera, it can rise too fast and too high to be subtracted cleanly. Only those cadences are dropped. The column `halo_quality` says why each cadence was dropped.
 - **There is a tutorial for these stars:** [A very bright TESS star, start to finish](docs/bright-tess-star.md). It also uses `mundey` and `tessbkgd`, so update those to 2.1.0 too.
