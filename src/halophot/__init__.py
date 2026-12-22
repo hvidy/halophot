@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 name = "halophot"
-__version__ = "2.0.2"
+__version__ = "2.1.0"
 
 # jaxlib 0.10.x is the newest release that installs on Python 3.11 (0.11 needs 3.12).
 # It can deadlock in the XLA CPU runtime when the intra-op thread pool has 2 or 3

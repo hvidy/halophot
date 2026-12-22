@@ -827,7 +827,7 @@ def test_hpc_survey_embedded_full_e2e_and_halophot_only(
 def test_license_and_pyproject_metadata() -> None:
     """Verify [HALO-02], [HALO-06], [HALO-IO-13]: GPLv3 LICENSE, pyproject.toml extras, mkdocs.yml."""
     repo_root = Path(__file__).resolve().parents[1]
-    assert halophot.__version__ == "2.0.2"
+    assert halophot.__version__ == "2.1.0"
     lic_path = repo_root / "LICENSE"
     assert lic_path.is_file()
     lic_text = lic_path.read_text(encoding="utf-8")

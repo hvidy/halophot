@@ -11,12 +11,15 @@ A saturated star spills charge along the CCD columns, so its core pixels are unu
 ## Where to go next
 
 - [Installation](install.md): read this first. `pip install halophot` gives the old v1 package.
+- [Tutorial](notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data, in five steps.
+- [A very bright TESS star](bright-tess-star.md): which steps to run in `mundey`, `tessbkgd` and `halophot`.
 - [Which options should I use?](choosing-options.md): the default path, and when to consider contained-column mode or the exact solver.
 - [Solvers and diagnostics](solvers.md): the two solvers, what the convergence flag means and does not mean, and the measured accuracy.
 - [Contained-column superpixel mode](superpixels.md)
 - [Pixel eligibility and masking](eligibility.md)
 - [Outputs](outputs.md): light-curve columns, quality flags and FITS header cards.
 - [Command line](cli.md), [custom objectives](objectives.md), [HPC](hpc.md), [migrating from v1](migrating.md), [API reference](api.md).
+- [How halophot works inside](how-it-works.md): where to look to change something.
 
 ## Quickstart
 

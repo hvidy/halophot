@@ -4,7 +4,7 @@
 
 `pip install halophot` installs the **PyPI release, which is the old v1 package** (its last release is 0.7.6.1). It does not have the v2 API described in these docs: no `extract_halo_lightcurve`, no `MaskConfig`/`OptimConfig`, no contained-column mode, no exact solver. Install from GitHub instead.
 
-The `dev` branch has everything documented here, including the features listed under *Unreleased* in the [changelog](https://github.com/hvidy/halophot/blob/dev/CHANGELOG.md). The `stable` branch is the v2.0.1 release (tag `v2.0.1`) and does not have them.
+The `dev` branch has everything documented here: version 2.1.0, described in the [changelog](https://github.com/hvidy/halophot/blob/dev/CHANGELOG.md). The `stable` branch is the v2.0.1 release (tag `v2.0.1`) and does not have them.
 
 ```bash
 pip install "git+https://github.com/hvidy/halophot.git@dev"
@@ -48,6 +48,8 @@ pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
 ```
 
 Both packages require Python 3.11 or newer; see their own READMEs for their options.
+
+[A very bright TESS star](bright-tess-star.md) shows the three used together.
 
 ## `sippy`
 

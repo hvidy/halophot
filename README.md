@@ -92,6 +92,8 @@ Start with the defaults. Then:
 ## Documentation
 
 - [Installation](docs/install.md)
+- [Tutorial](docs/notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data
+- [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`
 - [Which options should I use?](docs/choosing-options.md)
 - [Solvers and diagnostics](docs/solvers.md): default and exact solvers, exit reasons, measured accuracy
 - [Contained-column superpixel mode](docs/superpixels.md)
@@ -101,6 +103,7 @@ Start with the defaults. Then:
 - [Custom JAX objective functions](docs/objectives.md)
 - [HPC (Swinburne NT / OzSTAR)](docs/hpc.md)
 - [Migrating from v1](docs/migrating.md)
+- [How halophot works inside](docs/how-it-works.md)
 - [API reference](docs/api.md)
 
 ## Licence
