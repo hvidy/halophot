@@ -49,7 +49,7 @@ halo tess...-s_tp.fits --hlsp-fits --superpixels contained
 
 ## Solver accuracy in this mode
 
-At full-sector length (about 15,000 cadences) the default solver in this mode, with the default 500 steps, is 48 to 103 ppm rms away in light-curve space from the exact optimum of the same problem (measured on two real full-sector *TESS* light curves against an exact solution). The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and does not tell you how far away you are. The step limit can matter in this mode, so compare with a run at a larger `maxiter`: see [what to do](solvers.md#the-default-solver-and-its-convergence-flag) and the [measured accuracy](solvers.md#measured-accuracy).
+At full-sector length (about 15,000 cadences) the default solver in this mode, with the default 500 steps, can stop short of the exact optimum of the same problem, by as much as the amplitude of solar-like oscillations. The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and does not tell you how far away you are. The step limit can matter in this mode, so compare with a run at a larger `maxiter`: see [what to do](solvers.md#the-default-solver-and-its-convergence-flag) and the [measured accuracy](solvers.md#measured-accuracy).
 
 ## What is added to the output
 
@@ -77,4 +77,4 @@ When the mode is active:
 
 ## Should I use it?
 
-See [Which options should I use?](choosing-options.md#contained-column-mode). The tests for this mode use synthetic data only, and the real-data regression script in the repository's `scripts/` directory prints metrics for you to inspect by eye; it has no pass/fail criteria.
+See [Which options should I use?](choosing-options.md#contained-column-mode). The tests for this mode use synthetic data only.

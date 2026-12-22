@@ -10,16 +10,16 @@ the star is:
   subgiants whose asteroseismic ``nu_max`` falls inside the target's oscillation
   band, or is unknown (no ``logg``/``Teff``). Without a band every giant counts as
   in band.
-* ``variability_floor`` (default 1e-3) for every other matched star. Measured on
-  Pollux field stars, the in-band excess of bright wing pixels after removing the
-  pointing signal is below about 1e-3; fainter stars sit at their own photon noise,
+* ``variability_floor`` (default 1e-3) for every other matched star. It is meant to
+  cover the in-band variability that bright stars can have without Gaia flagging it,
+  once the pointing signal is removed; fainter stars sit at their own photon noise,
   which is already budgeted in the limit.
 * ``variability_class`` for stars with no Gaia match, and for every star when no
   Gaia table was given, so that the rule degrades safely to roughly the dilution
   limit instead of trusting what it does not know.
 
-Class cuts follow the Gaia census made for the Pollux field (BP-RP against a main
-sequence in absolute G; parallax signal-to-noise at least 5 needed to classify).
+Classes come from Gaia colours and magnitudes (BP-RP against a main sequence in
+absolute G; parallax signal-to-noise at least 5 needed to classify).
 """
 
 from __future__ import annotations

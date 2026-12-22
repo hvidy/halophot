@@ -43,7 +43,7 @@ Consider it only if **all** of these apply:
 - the star is bright enough that its saturated bleed columns carry most of the light, so the unsaturated halo alone is faint;
 - the saturated columns stay inside the stamp and away from the CCD edge (the mode tests this itself, and offers nothing if the tests fail).
 
-What it does is described in [Contained-column superpixel mode](superpixels.md). What we know: with it on, light curves are identical to the default when no column qualifies; when some do, the optimiser may give weight to them. We do not claim it gives a better light curve than the default for every star. Its costs are that it needs the default solver (the exact solver does not support it yet), that at full-sector length the default solver is 48 to 103 ppm rms from the exact optimum in this mode (see [Solvers and diagnostics](solvers.md#measured-accuracy)), and that the superpixel signal gain is assumed to be 1.
+What it does is described in [Contained-column superpixel mode](superpixels.md). What we know: with it on, light curves are identical to the default when no column qualifies; when some do, the optimiser may give weight to them. We do not claim it gives a better light curve than the default for every star. Its costs are that it needs the default solver (the exact solver does not support it yet), that at full-sector length the default solver can stop short of the exact optimum in this mode (see [Solvers and diagnostics](solvers.md#measured-accuracy)), and that the superpixel signal gain is assumed to be 1.
 
 How to decide for your star: run the default and the contained mode, and compare the power spectra and the weight maps. `lc.meta["SPNCONT"]` or the `SUPERPIXEL_REPORT` tells you how many columns were offered, and `SPWCONT` the share of the light curve that comes from them. If the two light curves disagree in the frequency range you care about, you have a measure of the method uncertainty; do not pick one because it looks cleaner.
 
@@ -73,4 +73,4 @@ print(f"default vs exact: {rms_ppm:.0f} ppm rms on this synthetic example")
 6. **Count the dropped cadences** by `halo_quality` bit, and look for gaps.
 7. **Check the pointing correlations** `ELPCORR1`, `ELPCORR2`. A large correlation with `POS_CORR` means pointing jitter is still in the light curve.
 8. **Compare the power spectrum across choices:** default, `solver="lp"` if it applies, contained mode if it applies, a different `halo_fraction`. Features that survive all of them are more believable than features that appear in one. This is a practical check, not a statistical test.
-9. **For oscillations near the noise, remember the measured solver difference** (48 to 103 ppm rms in contained mode at full-sector length) when you decide what is detectable.
+9. **For oscillations near the noise, remember the solver difference** (in contained mode at full-sector length it can be as large as the signal) when you decide what is detectable.
