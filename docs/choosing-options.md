@@ -20,13 +20,13 @@ All are given to `extract_halo_lightcurve` by name.
 | `sigclip=True` | Leave outliers out when the weights are chosen |
 | `split_times` | Fit parts of the observation separately, for example on each side of a gap |
 | `remove_contaminants=True` | Leave out the pixels of other stars, using a catalogue |
-| `superpixels="contained"` | Also use saturated columns ([below](#contained-column-mode)) |
+| `superpixels="contained"` | Also use saturated columns: for very bright stars ([below](#contained-column-mode)) |
 | `solver="lp"` | The exact solver ([below](#the-exact-solver)) |
 | `aperture_mask` | Which pixels may be used at all (default: the whole stamp) |
 | `halo_fraction` | How far out pixels are used: to where the halo falls to this fraction of the sky (default 0.1) |
 | `sky_level` | The sky in e⁻/s per pixel, for an array or a file that does not record it |
 
-No option is better for every star. Change one at a time and compare the power spectra. All other settings are in the [API reference](api.md).
+Apart from that, no option is better for every star. Change one at a time and compare the power spectra. All other settings are in the [API reference](api.md).
 
 ## Outliers
 
@@ -34,7 +34,7 @@ No option is better for every star. Change one at a time and compare the power s
 
 ## Contained-column mode
 
-`superpixels="contained"` adds up each saturated column that fits inside the stamp and uses these totals together with the halo. Try it when you look for small oscillations in a very bright star: more light means less noise. It works only on *TESS* 20-second and 2-minute data. If no column fits inside the stamp, you get the same light curve as without it. See [Saturated columns](superpixels.md).
+`superpixels="contained"` adds up each saturated column that fits inside the stamp and uses these totals together with the halo. Use it for a star so bright that several columns are saturated: the halo alone is then considerably noisier. It works only on *TESS* 20-second and 2-minute data. If no column fits inside the stamp, you get the same light curve as without it. See [Saturated columns](superpixels.md).
 
 ## The exact solver
 

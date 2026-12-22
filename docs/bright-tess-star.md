@@ -17,7 +17,7 @@ For the brightest *TESS* stars the standard target pixel files are not good enou
     mundey prefetch --tpf tess...-s_tp.fits
     ```
 
-- **Allow for memory.** Allow about six times the size of the target pixel file. A full sector of a very bright star at 2-minute cadence can be a 3 GB file, which needs about 18 GB.
+- **Allow for memory.** Allow about six times the size of the target pixel file. For a full sector of a very bright star at 2-minute cadence (a file of about 3 GB), the steps need up to 18 GB, if each runs on its own as below.
 
 ## Memory: one session per step
 
@@ -73,6 +73,8 @@ Some scattered light is always present, and it is subtracted with the sky. Only 
 
 ## 3. Make the light curve
 
+**For a star so bright that several columns are saturated, use `superpixels="contained"`,** as below. It also uses the total light of each saturated column that fits inside the stamp. The default (`superpixels="none"`, halo pixels only) is considerably noisier for such stars.
+
 <!-- notest -->
 ```python
 import lightkurve as lk
@@ -80,7 +82,7 @@ import matplotlib.pyplot as plt
 import halophot
 
 clean = lk.read("clean_tp.fits")
-lc = halophot.extract_halo_lightcurve(clean, sigclip=True)
+lc = halophot.extract_halo_lightcurve(clean, superpixels="contained", sigclip=True)
 halophot.plot_diagnostics(lc, clean)
 plt.show()
 lc.to_fits("my_star_halo_lc.fits", overwrite=True)
@@ -92,10 +94,10 @@ Start with this. Then consider these options one at a time, comparing the power 
 
 | Option | When to try it |
 |---|---|
-| `superpixels="contained"` | You look for small oscillations. It also uses the total light of each saturated column that fits inside the stamp. See [Saturated columns](superpixels.md). |
+| `superpixels="none"` | Few or no columns are saturated, or you want to compare with the halo alone. See [Saturated columns](superpixels.md). |
 | `remove_contaminants=True` | Other stars lie in the halo. It looks them up in the TESS Input Catalog, so it needs internet, or a table in `catalog_table=`. |
 | `gaia_table="stars.csv"` | You use the option above and have a *Gaia* DR3 table of the field ([which columns](eligibility.md#contaminating-stars)). Without it every field star is assumed to vary, and more pixels are removed than necessary. |
-| `solver="lp"` | You want to check the default result against the exact solver. Leave out `sigclip=True` for this. It cannot be combined with `superpixels="contained"`. See [Solvers](solvers.md). |
+| `solver="lp"` | You want to check the default result against the exact solver. Leave out `sigclip=True` and `superpixels="contained"` for both runs that you compare, because the exact solver works with neither. See [Solvers](solvers.md). |
 
 ## 4. Make the power spectrum
 
