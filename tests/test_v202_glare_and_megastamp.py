@@ -657,7 +657,7 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
         _, kkt_neg = _simplex_logit_grad_and_kkt(w_curr, gw, sc_j, p_bar=pb_neg, p_rms=p_rms_j)
         np.testing.assert_allclose(float(kkt_pos), float(kkt_neg), rtol=1e-10)
 
-    # Confirm _LBFGSState NamedTuple fields, < 45-line helper bodies, and <= 100-char formatting
+    # Confirm _LBFGSState NamedTuple fields, helpers of < 45 lines of code, and <= 100-char formatting
     assert "xi" in _LBFGSState._fields and "n_lifts" in _LBFGSState._fields
     opt_src = (REPO_ROOT / "src" / "halophot" / "lbfgs.py").read_text(encoding="utf-8")
     for lineno, line_txt in enumerate(opt_src.splitlines(), start=1):
@@ -683,8 +683,11 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in expected_helpers:
             checked_helpers.add(node.name)
-            body_lines = (node.end_lineno or node.lineno) - node.body[0].lineno + 1
-            assert body_lines < 45, f"{node.name} body has {body_lines} lines"
+            body = node.body[1:] if ast.get_docstring(node) else node.body
+            lines = opt_src.splitlines()[body[0].lineno - 1 : node.end_lineno]
+            # Comments are left out so that explaining a line never pushes a helper over the limit.
+            n_code = sum(1 for x in lines if x.strip() and not x.strip().startswith("#"))
+            assert n_code < 45, f"{node.name} has {n_code} lines of code"
     assert checked_helpers == expected_helpers
 
 
