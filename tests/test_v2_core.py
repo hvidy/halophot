@@ -396,3 +396,14 @@ def test_all_builtin_objectives_and_orbit_block_jackknife() -> None:
         assert float(tv_o2(f_test)) >= 0.0
         assert float(tv_exp(f_test, times=jnp.asarray(t), dt_nom=dt, tau=2.0)) >= 0.0
     assert halophot.OBJECTIVES is OBJECTIVES
+
+
+@pytest.mark.parametrize("value", [None, 3])
+def test_misspelt_solver_options_are_refused(value: int | None) -> None:
+    pixels, weights = np.ones((2, 30)), np.full(2, 0.5)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'max_iter'"):
+        optimise_halo(pixels, max_iter=value)
+    # sigclip is an option of the fit, but the jackknife does not clip.
+    for name in ("max_iter", "sigclip"):
+        with pytest.raises(TypeError, match=f"unexpected keyword argument '{name}'"):
+            orbit_block_jackknife(pixels, None, weights, **{name: value})
