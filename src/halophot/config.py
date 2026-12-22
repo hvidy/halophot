@@ -27,7 +27,7 @@ DEFAULT_DILUTION_LIMIT: float = 0.02
 DEFAULT_GAIA_MAG_LIMIT: float = 16.0
 CONTAMINANT_RULES: tuple[str, ...] = ("per_star", "tolerance", "local_contrast")
 #: Accepted values of ``MaskConfig.superpixels``.
-SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained")
+SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained", "all")
 
 
 @dataclass(frozen=True)
@@ -91,8 +91,9 @@ class MaskConfig:
 
     **Saturated columns**
 
-    * ``superpixels``: ``"none"`` or ``"contained"`` (see :mod:`halophot.superpixels`).
-    * ``full_well_rate``: the full-well rate for that mode, in e-/s.
+    * ``superpixels``: ``"none"``, ``"contained"`` or ``"all"``, which also sums the columns
+      that lose charge at the edge (see :mod:`halophot.superpixels`).
+    * ``full_well_rate``: the full-well rate for the last two, in e-/s.
 
     ``halo_fraction=None, contaminant_rule="local_contrast", minflux=-100,
     exclude_quality=LEGACY_EXCLUDE_QUALITY`` gives the selection used before version 2.1.
@@ -150,7 +151,8 @@ class MaskConfig:
         mode = str(self.superpixels).strip().lower()
         if mode not in SUPERPIXEL_MODES:
             raise ValueError(
-                f"MaskConfig.superpixels must be 'none' or 'contained', got {self.superpixels!r}."
+                "MaskConfig.superpixels must be 'none', 'contained' or 'all', "
+                f"got {self.superpixels!r}."
             )
         object.__setattr__(self, "superpixels", mode)
         if self.full_well_rate is not None:

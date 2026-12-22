@@ -1,4 +1,4 @@
-"""What contained-column mode did, for ``lc.meta``, the FITS header and the FITS table.
+"""What summing saturated columns did, for ``lc.meta``, the FITS header and the FITS table.
 
 Every FITS name is written next to the attribute that it stores: to add a table column, add a
 :func:`_column` field to :class:`SuperpixelUnit`; to add a header card, add a :func:`_card`

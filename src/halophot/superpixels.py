@@ -1,4 +1,4 @@
-"""Use the light in saturated columns: ``superpixels="contained"``.
+"""Use the light in saturated columns: ``superpixels="contained"`` or ``"all"``.
 
 Charge from a saturated pixel spills along its column but is not lost, so the sum over the
 column still follows the star. If all the charge of a column stays on the stamp (the column is
@@ -6,7 +6,7 @@ column still follows the star. If all the charge of a column stays on the stamp 
 :func:`build_superpixel_units` finds these columns, and :func:`solve_in_contribution_space`
 finds the weights of the units and the halo pixels together.
 
-Used by ``extract_halo_lightcurve(..., superpixels="contained")`` (TESS 20-s and
+Used by ``extract_halo_lightcurve(..., superpixels="contained")`` or ``"all"`` (TESS 20-s and
 2-min data only). All rates are in e-/s per pixel; ``fw`` is the full-well rate
 (:func:`resolve_full_well_rate`, default :data:`DEFAULT_TESS_FULL_WELL_RATE_E_PER_S`).
 
@@ -35,6 +35,16 @@ Every candidate column is reported; it becomes an *offered unit* unless
 pixels), ``"too_few_finite_cadences"`` (``MIN_FINITE_CADENCE_FRACTION``),
 ``"invalid_cadence_fraction"`` (``MAX_INVALID_CADENCE_FRACTION``, see below) or
 ``"non_positive_flux"``.
+
+Columns that lose charge at the edge
+------------------------------------
+``superpixels="all"`` also offers the ``"EDGE"`` columns. Some of their charge may leave the
+stamp or the CCD, so their sum follows only part of a change in the light of the star:
+amplitudes measured with them are lower limits. For these columns ``"ccd_edge"``, ``"edge"``
+and ``"invalid_cadence_fraction"`` do not apply, and every cadence with a finite sum is used.
+A column that is full from top to bottom carries no signal, and is dropped as ``"pinned"``:
+either every row is saturated in most cadences, or the sum varies less from one cadence to the
+next than its photon noise. ``"CONTAINED"`` columns are treated as with ``"contained"``.
 
 Each offered unit is one fixed superpixel, the background-subtracted column sum::
 
@@ -155,7 +165,7 @@ def validate_superpixel_mode(
 ) -> str:
     """Return the cleaned superpixel mode, raising ``ValueError`` if it cannot run here.
 
-    ``"contained"`` needs TESS data (``mission`` of ``None`` or empty is accepted),
+    ``"contained"`` and ``"all"`` need TESS data (``mission`` of ``None`` or empty is accepted),
     a cadence ``dt_days`` of at most :data:`SUPERPIXEL_MAX_CADENCE_SEC` (20-s or
     2-min data), and the default L-BFGS solver (``solver="lp"`` is refused, with the
     wording shared with :func:`halophot.optimise.optimise_halo` and the command line).
@@ -169,17 +179,18 @@ def validate_superpixel_mode(
 
     if mission is not None and str(mission).strip().upper() not in ("", "TESS"):
         raise ValueError(
-            f"superpixels='contained' is only supported for TESS observations, got mission={mission!r}."
+            f"superpixels={cleaned!r} is only supported for TESS observations, "
+            f"got mission={mission!r}."
         )
     if solver == "lp":
         raise ValueError(lp_option_error(None, superpixels=cleaned))
     dt_sec = float(dt_days) * 86400.0
     if not np.isfinite(dt_sec) or dt_sec <= 0.0 or dt_sec > SUPERPIXEL_MAX_CADENCE_SEC:
         raise ValueError(
-            f"superpixels='contained' supports TESS 20-s and 2-min cadences "
+            f"superpixels={cleaned!r} supports TESS 20-s and 2-min cadences "
             f"(<= {SUPERPIXEL_MAX_CADENCE_SEC:.0f} s), got dt={dt_sec:.1f} s."
         )
-    return "contained"
+    return cleaned
 
 
 # --------------------------------------------------------------------- facts from the file
@@ -359,6 +370,16 @@ def _reaches_ccd_edge(envelope: _Envelope, first_row: int | None, ny: int) -> bo
     return below or above
 
 
+def _is_pinned(median_total: np.ndarray, levels: _Levels, scatter_over_photon: float) -> bool:
+    """Whether a column that loses charge is full from top to bottom, and so has no signal.
+
+    ``median_total`` is the median flux in every row of the column. An unknown photon noise
+    (``scatter_over_photon`` is NaN) does not count against the column.
+    """
+    full = bool(np.all(median_total >= levels.saturated))
+    return full or scatter_over_photon < 1.0
+
+
 # --------------------------------------------------------------------- the sum of a column
 
 
@@ -531,6 +552,7 @@ def build_superpixel_units(
     full_well_rate: float | None = None,
     pos_corr: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
     pixel_quality_2d: np.ndarray | None = None,
+    use_edge_columns: bool = False,
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
     """Look at every column that the target saturates, and decide which can be summed.
 
@@ -545,14 +567,17 @@ def build_superpixel_units(
         full_well_rate: Overrides the full-well rate of a pixel (e-/s).
         pos_corr: Pointing offsets along columns and rows.
         pixel_quality_2d: :class:`~halophot.PixelQuality` bits of every pixel.
+        use_edge_columns: Also sum the columns that lose charge at the edge
+            (``superpixels="all"``).
 
     Returns:
         The report; the halo pixels without the offered columns; and two masks of cadences to
         drop: those where charge may have left a sum, and those where a sum is not finite.
     """
+    mode = "all" if use_edge_columns else "contained"
     if not bkgsub and (tpf_obj is not None or background is not None):
         raise ValueError(
-            "superpixels='contained' requires a background-subtracted FLUX (BKGSUB=True): "
+            f"superpixels={mode!r} requires a background-subtracted FLUX (BKGSUB=True): "
             "the coherent background variance of a column sum is only propagated for "
             "background-subtracted input."
         )
@@ -596,19 +621,31 @@ def build_superpixel_units(
         contained = all(e is not None and e.contained for e in (envelope, *in_halves))
         halves = tuple(envelope if e is None else e for e in in_halves)
         ccd_edge = _reaches_ccd_edge(envelope, first_row, ny)
+        at_edge = ccd_edge or not contained
+        lossy = use_edge_columns and at_edge  # summed although some charge may be lost
 
         whole, other = _column_sums(pixels, good, col, envelope, halves, levels)
-        valid = whole.valid & other.valid
+        if lossy:  # charge is lost whatever the cadence, so every finite sum is used
+            whole, other = (x._replace(valid=x.finite) for x in (whole, other))
+        valid = whole.valid if lossy else whole.valid & other.valid
         valid_fraction = float(np.mean(valid))
         flux_mean = float(np.mean(whole.flux[whole.finite])) if np.any(whole.finite) else np.nan
+        norm = abs(flux_mean) if abs(flux_mean) > 1e-30 else 1.0
+        exposure = exposure_seconds(dt_days, 1.0)
+        errors = _predicted_errors(noise, good, envelope, col, norm, images.median_total, exposure)
+        series = whole.flux / norm
+        scatter, photon = _step_scatter(series, consecutive), errors["photon_err_rel"]
+        over_photon = scatter / photon if photon > 0.0 else float("nan")
         # The first rule that applies is the one reported.
         rules = {
-            "ccd_edge": ccd_edge,
-            "edge": not contained,
+            "ccd_edge": ccd_edge and not lossy,
+            "edge": not contained and not lossy,
+            "pinned": lossy and _is_pinned(images.median_total[:, col], levels, over_photon),
             "multiple_runs": envelope.n_runs > 1,
             "pixel_quality": bool(np.any(flagged[envelope.lo : envelope.hi + 1, col])),
             "too_few_finite_cadences": np.mean(whole.finite) < MIN_FINITE_CADENCE_FRACTION,
-            "invalid_cadence_fraction": 1.0 - valid_fraction > MAX_INVALID_CADENCE_FRACTION,
+            "invalid_cadence_fraction": not lossy
+            and 1.0 - valid_fraction > MAX_INVALID_CADENCE_FRACTION,
             "non_positive_flux": not flux_mean > 0.0,
         }
         reason = next((name for name, applies in rules.items() if applies), "")
@@ -617,11 +654,6 @@ def build_superpixel_units(
             not_finite |= ~whole.finite
             not_valid |= whole.finite & ~valid
 
-        norm = abs(flux_mean) if abs(flux_mean) > 1e-30 else 1.0
-        exposure = exposure_seconds(dt_days, 1.0)
-        errors = _predicted_errors(noise, good, envelope, col, norm, images.median_total, exposure)
-        series = whole.flux / norm
-        scatter, photon = _step_scatter(series, consecutive), errors["photon_err_rel"]
         raw, fast = zip(
             *(_pointing_correlations(series, p, dt_days) for p in pointing), strict=True
         )
@@ -636,7 +668,7 @@ def build_superpixel_units(
                 core_hi=envelope.core_hi,
                 n_rows=envelope.hi - envelope.lo + 1,
                 n_runs=envelope.n_runs,
-                classification="CONTAINED" if contained and not ccd_edge else "EDGE",
+                classification="EDGE" if at_edge else "CONTAINED",
                 reaches_ccd_edge=ccd_edge,
                 offered=not reason,
                 drop_reason=reason,
@@ -651,7 +683,7 @@ def build_superpixel_units(
                 oos_leak_fraction_median=oos_leak,
                 oos_leak_fraction_mad=oos_leak_mad,
                 sigma_hf_rel=scatter,
-                sigma_hf_over_photon=scatter / photon if photon > 0.0 else float("nan"),
+                sigma_hf_over_photon=over_photon,
                 pos_corr1_r_raw=raw[0],
                 pos_corr2_r_raw=raw[1],
                 pos_corr1_r_hp=fast[0],
@@ -664,15 +696,22 @@ def build_superpixel_units(
     if several:
         warn_user(f"Skipping saturated column(s) {several} with multiple saturated runs.")
 
+    offered = [unit for unit in units if unit.offered]
+    n_lossy = sum(unit.classification == "EDGE" for unit in offered)
+    if n_lossy:
+        warn_user(
+            f"{n_lossy} saturated column(s) lose charge at the edge of the stamp or CCD, "
+            "so amplitudes are lower limits."
+        )
+
     invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
     # A cadence is lost if a sum is not finite (glitch) or charge may have left it (invalid).
     glitch[good[not_finite]] = True
     invalid[good[not_valid & ~not_finite]] = True
-    offered = [unit for unit in units if unit.offered]
-    edge = [unit for unit in units if unit.classification == "EDGE"]
+    edge = [unit for unit in units if unit.classification == "EDGE" and not unit.offered]
     halo_flux = float(np.sum(_positive(np.where(halo, images.median_net, 0.0))))
     report = SuperpixelReport(
-        mode="contained",
+        mode=mode,
         full_well_rate_e_per_s=full_well,
         full_well_source=source,
         sat_rate_e_per_s=levels.saturated,
@@ -680,7 +719,7 @@ def build_superpixel_units(
         ccd_row0=first_row,
         units=tuple(units),
         n_saturated_cols=len(units),
-        n_contained_offered=len(offered),
+        n_contained_offered=len(offered) - n_lossy,
         n_contained_dropped=len(units) - len(offered) - len(edge),
         n_edge_cols=len(edge),
         n_ccd_edge_cols=sum(unit.reaches_ccd_edge for unit in units),

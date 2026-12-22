@@ -9,7 +9,8 @@ The steps, in the order they run:
 5. ``_light_curve`` adds up the flux, its error and the centroid, and collects what
    ``lc.meta`` reports.
 
-With ``superpixels="contained"`` step 3 also makes rows that are the sum of a saturated column,
+With ``superpixels="contained"`` or ``"all"`` step 3 also makes rows that are the sum of a
+saturated column,
 step 4 scales the rows before the fit, because the sums are much brighter than the pixels, and
 step 5 adds a report on the columns.
 
@@ -128,7 +129,7 @@ class _Inputs:
     """The time series that the light curve is a weighted sum of.
 
     Each row of ``series`` gets one weight. The first rows are summed saturated columns, which
-    ``sums`` describes (none, unless ``superpixels="contained"``). The others are single halo
+    ``sums`` describes (none with ``superpixels="none"``). The others are single halo
     pixels, at ``(rows, cols)``.
     """
 
@@ -145,7 +146,7 @@ class _Inputs:
     #: What the masking returned, and the halo pixels without the summed columns.
     choice: HaloMaskResult
     halo: np.ndarray
-    #: With ``superpixels="contained"``: the columns looked at, and two masks of the cadences
+    #: When columns are summed: the columns looked at, and two masks of the cadences
     #: dropped because charge may have left a sum, or because a sum was not finite.
     report: SuperpixelReport | None = None
     charge_lost: np.ndarray | None = None
@@ -260,10 +261,10 @@ def _noise_with_fallback(
     return dataclasses.replace(noise, shot_var=shot_var)
 
 
-def _contained_columns(
+def _saturated_columns(
     stamp: Stamp, choice: HaloMaskResult, config: MaskConfig
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
-    """Find the saturated columns whose charge stays on the stamp, so that it can be summed."""
+    """Find the saturated columns that can be summed."""
     wanted = choice.pixel_mask | np.any(choice.saturated_mask, axis=0)
     cadences = np.flatnonzero(choice.cadence_mask)
     return build_superpixel_units(
@@ -279,6 +280,7 @@ def _contained_columns(
         full_well_rate=config.full_well_rate,
         pos_corr=stamp.pointing,
         pixel_quality_2d=stamp.pixel_quality,
+        use_edge_columns=config.superpixels == "all",
     )
 
 
@@ -293,14 +295,14 @@ def _every_nth(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarray, 
 def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
     """Choose the pixels and cadences, read them, and mend cosmic-ray hits.
 
-    With ``superpixels="contained"`` the summed columns are put above the pixels, and their
+    Summed columns (``superpixels="contained"`` or ``"all"``) are put above the pixels, and their
     pixels are taken out of the halo.
     """
     choice = _choose_pixels(stamp, config)
     halo, use = choice.pixel_mask, choice.cadence_mask
     report, charge_lost, not_finite, sums = None, None, None, ()
-    if config.superpixels == "contained":
-        report, halo, charge_lost, not_finite = _contained_columns(stamp, choice, config)
+    if config.superpixels != "none":
+        report, halo, charge_lost, not_finite = _saturated_columns(stamp, choice, config)
         sums = tuple(unit for unit in report.units if unit.offered)
         if sums:
             use = use & ~charge_lost & ~not_finite
@@ -628,7 +630,8 @@ def extract_halo_lightcurve(
     * ``remove_contaminants=True``: leave out the pixels of other stars;
     * ``halo_fraction``: how far out pixels are used, as a fraction of the sky (default 0.1);
     * ``sky_level``: the sky in e-/s per pixel, for an array;
-    * ``superpixels="contained"``: also use saturated columns;
+    * ``superpixels="contained"``: also use saturated columns (``"all"``: even those that lose
+      charge at the edge);
     * ``solver="lp"``: the exact solver.
 
     The rest is advanced, and is described under "Other Parameters", :class:`MaskConfig` and
@@ -660,9 +663,11 @@ def extract_halo_lightcurve(
     compute_uncertainty : bool, optional
         Also estimate the uncertainties of the weights (``WEIGHTMAP_ERR``), by leaving out
         one block of time at a time (default ``False``; four blocks, split at long gaps).
-    superpixels : {"none", "contained"}, optional
-        ``"contained"`` also uses the summed charge of saturated columns, for *TESS* 20-s and
-        2-min data; it cannot be combined with ``solver="lp"``.
+    superpixels : {"none", "contained", "all"}, optional
+        ``"contained"`` also uses the summed charge of the saturated columns that keep all of it
+        on the stamp. ``"all"`` also uses those that lose charge at the edge of the stamp or CCD,
+        so amplitudes are lower limits. Both are for *TESS* 20-s and 2-min data, and cannot be
+        combined with ``solver="lp"``.
 
     Other Parameters
     ----------------
@@ -684,7 +689,7 @@ def extract_halo_lightcurve(
         Compare each cadence with the one ``lag`` later (default 1).
     w_init : ndarray, optional
         Weights to start from: a ``(ny, nx)`` map, or one weight per fitted pixel (after one
-        per summed column, with ``superpixels="contained"``).
+        per summed column, if columns are summed).
     legacy_tv : bool, optional
         Deprecated, has no effect.
 
@@ -692,8 +697,8 @@ def extract_halo_lightcurve(
     -------
     HaloLightCurve
         Columns ``time``, ``flux``, ``flux_err``, ``centroid_col``, ``centroid_row``,
-        ``inlier_mask`` and ``halo_quality`` (plus ``flux_err_empirical`` in
-        contained-column mode). ``lc.meta`` holds ``WEIGHTMAP`` and the solver
+        ``inlier_mask`` and ``halo_quality`` (plus ``flux_err_empirical`` if columns
+        are summed). ``lc.meta`` holds ``WEIGHTMAP`` and the solver
         outcome (``HALOCONV``, ``HALOEXIT``, ...); ``HALOCONV = False`` is common
         on long light curves and is not a measure of accuracy.
 
@@ -702,7 +707,7 @@ def extract_halo_lightcurve(
     ValueError
         For unsupported option combinations, among them ``solver="lp"`` with
         ``sigclip=True``, ``lag != 1``, a non-``"tv"`` objective,
-        ``compute_uncertainty=True`` or ``superpixels="contained"``, and for a
+        ``compute_uncertainty=True`` or summed columns, and for a
         missing sky level (see ``tpf``).
     """
     if legacy_tv is not None:

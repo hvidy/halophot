@@ -89,7 +89,7 @@ def _add_current_method_options(ap: ArgumentParser) -> None:
         choices=("lbfgs", "lp"),
         default="lbfgs",
         help="lbfgs (default), or lp for the exact smoothest light curve. lp needs --no-sigclip, "
-        "and cannot be combined with --uncertainty, --superpixels contained, or another "
+        "and cannot be combined with --uncertainty, --superpixels contained or all, or another "
         "--objective or --lag than the default",
     )
     group.add_argument(
@@ -103,7 +103,8 @@ def _add_current_method_options(ap: ArgumentParser) -> None:
         choices=SUPERPIXEL_MODES,
         default="none",
         help="contained: also use the summed charge of saturated columns that end inside the "
-        "stamp (TESS 20-s and 2-min data only; default: none)",
+        "stamp; all: also of those that lose charge at its edge, so amplitudes are lower limits "
+        "(TESS 20-s and 2-min data only; default: none)",
     )
     group.add_argument(
         "--halo-fraction",
@@ -798,7 +799,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if problem is not None:
             ap.error(problem)
     if args.superpixels != "none" and not args.hlsp_fits:
-        raise ValueError("--superpixels='contained' requires --hlsp-fits.")
+        raise ValueError(f"--superpixels='{args.superpixels}' requires --hlsp-fits.")
     fname = join(args.data_dir, args.fname) if args.data_dir else args.fname
     if "://" not in fname and not exists(fname):
         ap.error(f"there is no file {fname!r}.")

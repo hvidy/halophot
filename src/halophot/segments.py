@@ -86,7 +86,7 @@ def _saturation_level(stamp: Stamp, cadences: np.ndarray, config: MaskConfig) ->
 def _reference_image(stamp: Stamp, config: MaskConfig) -> np.ndarray:
     """Median image of the whole observation, without saturated samples.
 
-    Contained-column mode sums saturated pixels, so there they are kept.
+    Saturated pixels are kept if saturated columns are summed.
     """
     cadences = _steady_cadences(stamp)
     level = _saturation_level(stamp, cadences, config)
@@ -98,7 +98,7 @@ def _reference_image(stamp: Stamp, config: MaskConfig) -> np.ndarray:
     for row in range(ny):
         rows = np.full(nx, row)
         values = stamp.flux.read(cadences, rows, cols)
-        if config.superpixels != "contained" and np.isfinite(level):
+        if config.superpixels == "none" and np.isfinite(level):
             total = values
             if sky is not None:
                 sky_values = sky.read(cadences, rows, cols)
