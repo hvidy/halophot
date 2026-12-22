@@ -32,48 +32,70 @@ SUPERPIXEL_MODES: tuple[str, ...] = ("none", "contained")
 
 @dataclass(frozen=True)
 class MaskConfig:
-    """Structured spatial and cadence masking options for :func:`extract_halo_lightcurve`.
+    """How :func:`extract_halo_lightcurve` chooses pixels and cadences.
 
-    Pixel eligibility is physical. ``halo_fraction`` (``f_h``, default 0.1) offers
-    a pixel only where the target's fitted halo is above ``f_h`` times the sky
-    (``None`` turns the floor off); the sky comes from ``FLUX_BKG`` when present,
-    else ``sky_level`` (e-/s per pixel). ``contaminant_rule="per_star"`` (the default)
-    registers the catalogue to the image (``register_catalogue``), predicts each star's
-    flux in each pixel and keeps a pixel only if the summed contaminant-to-halo ratio is at
-    most ``dilution_limit`` (0.02) and the quadrature sum of each star's ratio times its
-    assumed variability is at most ``sqrt(0.2) * sigma_phot`` (see
-    :func:`halophot.contaminants.cut_contaminants`); the variability of a star comes from
-    Gaia (``gaia_table``, :mod:`halophot.variability`) and is ``variability_class`` for
-    every star without it. ``"tolerance"`` is the single-limit rule: drop a pixel when
-    contaminants exceed ``contaminant_tolerance`` of the predicted target halo.
-    ``"local_contrast"`` is the previous 5-magnitude rule, kept for comparison. ``prf_sigma_pix`` fixes the
-    Gaussian core width of a catalogue star (default: fit, starting at 0.9).
-    ``minflux`` (e-/s) is an optional extra floor, off by default. The previous
-    behaviour is ``halo_fraction=None, contaminant_rule="local_contrast",
-    minflux=-100, exclude_quality=LEGACY_EXCLUDE_QUALITY``.
+    By default a pixel is used if it is not saturated, not flagged as bad, and lies where the
+    star's halo is brighter than a tenth of the sky. Other stars are ignored unless you set
+    ``remove_contaminants=True``. Every field can also be passed to
+    :func:`extract_halo_lightcurve` as a keyword of the same name.
 
-    The remaining fields, grouped by purpose (every one can also be passed to
-    :func:`extract_halo_lightcurve` as a keyword argument of the same name):
+    **Region**
 
-    * **Region:** ``aperture_mask`` (``"all"``, a boolean ``(ny, nx)`` array, or, with a
-      target pixel file, a lightkurve aperture string), ``rr`` (``(rmin, rmax)`` pixel
-      annulus about the stamp centre), ``sub`` (use every ``sub``-th pixel of a
-      staggered grid).
-    * **Saturation:** ``thresh`` (negative, the default: saturation at the physical
-      full-well rate; ``0 <= thresh < 1``: a fraction of the brightest pixel, with the
-      saturated region dilated), ``auto_sat_level`` (e-/s override of the full-well
-      rate), ``bleed_dilation`` (rows, columns of dilation).
-    * **Pixels and cadences:** ``min_snr`` (signal-to-noise cut, off at 0),
-      ``exclude_quality`` (``PixelQuality`` bits that remove a pixel),
-      ``exclude_zero_mean_sky`` (drop pixels dominated by background-subtracted sky),
-      ``mask_cosmic_rays`` (mask cosmic-ray-dominated cadences).
-    * **Catalogue:** ``remove_contaminants`` (use the catalogue), ``catalog_table``,
-      ``catalog``, ``offline``, ``cache_dir``, ``strict_hpc``, ``target_mag``,
-      ``target_exclusion_arcsec``, ``mag_limit`` and ``star_radius_pix`` say where the
-      catalogue comes from and how stars near the target are treated.
-    * **Superpixels:** ``superpixels`` (``"none"``, the default, or ``"contained"``:
-      the opt-in contained-column mode for *TESS* 20-s and 2-min data; not supported
-      with ``solver="lp"``) and ``full_well_rate`` (e-/s override for that mode).
+    * ``aperture_mask``: ``"all"``, a boolean ``(ny, nx)`` array, or, with a target pixel file,
+      a ``lightkurve`` aperture name.
+    * ``rr``: ``(rmin, rmax)`` in pixels, a ring around the centre of the stamp.
+    * ``sub``: use one pixel in ``sub``, to save time on huge stamps.
+
+    **Saturation**
+
+    * ``thresh``: negative (the default) compares each pixel with the full well of the detector;
+      from 0 to 1 it is a fraction of the brightest pixel.
+    * ``auto_sat_level``: the full-well rate to use instead of the detector's, in e-/s.
+    * ``bleed_dilation``: how far to widen the saturated region, in rows and columns.
+
+    **Faint or bad pixels**
+
+    * ``halo_fraction``: the halo must be brighter than this fraction of the sky (default 0.1);
+      ``None`` turns the test off.
+    * ``sky_level``: the sky in e-/s per pixel, if the file has no ``FLUX_BKG``.
+    * ``minflux``, ``min_snr``: least flux (e-/s) and signal-to-noise ratio; both off by default.
+    * ``exclude_quality``: the ``PixelQuality`` flags that remove a pixel.
+    * ``exclude_zero_mean_sky``: drop pixels that contain only subtracted sky (default ``True``).
+
+    **Cadences**
+
+    * ``mask_cosmic_rays``: look for cosmic rays; drop or mend what they hit (default ``True``).
+
+    **Other stars** (used only with ``remove_contaminants=True`` or a ``catalog_table``)
+
+    * ``remove_contaminants``: look up the other stars and drop the pixels that they spoil.
+    * ``contaminant_rule``: ``"per_star"`` (the default) uses the next two limits;
+      ``"tolerance"`` uses only ``contaminant_tolerance``; ``"local_contrast"`` is the old rule,
+      kept for comparison.
+    * ``dilution_limit``: most light from other stars, relative to the halo (default 0.02).
+    * ``sigma_phot``: the noise of the light curve, relative to the flux. Variations of other
+      stars must stay below ``sqrt(0.2)`` of it. Estimated from the photons if not given.
+    * ``variability_class``, ``variability_floor``: how much a star is assumed to vary if it is
+      a known variable or unknown (5e-3), and if it is quiet (1e-3).
+    * ``gaia_table``, ``gaia_mag_limit``: *Gaia* data, which say which stars are quiet and add
+      stars down to this magnitude (default 16).
+    * ``oscillation_band_uhz``: ``(low, high)``; giants that oscillate outside it count as quiet.
+    * ``catalog_table``, ``catalog``, ``offline``, ``cache_dir``, ``strict_hpc``: where the
+      catalogue comes from. By default the *TESS* Input Catalog is queried.
+    * ``mag_limit``: ignore stars fainter than this. Setting it also selects the old rule.
+    * ``target_mag``, ``target_exclusion_arcsec``: the target's magnitude, and how close to it a
+      star counts as part of the target.
+    * ``register_catalogue``, ``prf_sigma_pix``, ``star_radius_pix``: whether to line up the
+      catalogue with the image (default ``True``), the width of a star's core, and the radius
+      of the disc drawn around a star by the old rule.
+
+    **Saturated columns**
+
+    * ``superpixels``: ``"none"`` or ``"contained"`` (see :mod:`halophot.superpixels`).
+    * ``full_well_rate``: the full-well rate for that mode, in e-/s.
+
+    ``halo_fraction=None, contaminant_rule="local_contrast", minflux=-100,
+    exclude_quality=LEGACY_EXCLUDE_QUALITY`` gives the selection used before version 2.1.
     """
 
     aperture_mask: str | np.ndarray = "all"

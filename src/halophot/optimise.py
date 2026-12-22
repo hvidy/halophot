@@ -4,6 +4,19 @@
 :mod:`halophot.lbfgs` once (twice with sigma clipping) or the exact linear programme of
 :mod:`halophot.lp`, and, if asked, estimates the uncertainty of the weights by leaving out one
 block of time at a time (:func:`orbit_block_jackknife`). :class:`OptimConfig` holds the options.
+
+Words used here and in :mod:`halophot.lbfgs`:
+
+* *logits* ``u``: what the solver really changes. The weights are ``softmax(u)``, so they are
+  always positive and add up to one.
+* *preconditioning* (``scale``): a step size for each pixel, so that bright and faint pixels are
+  adjusted at a similar pace.
+* *lift*: raising a weight that has shrunk to almost zero although the light curve would be
+  smoother with it. Such a weight changes too slowly to recover by itself.
+* *KKT gap*: how far the weights are from meeting the conditions for the best answer. It is zero
+  at the best answer.
+* ``eps_eff``: brightness steps smaller than this count as squares rather than absolute values,
+  which gives the solver a smooth function.
 """
 
 from __future__ import annotations
