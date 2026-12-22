@@ -348,7 +348,7 @@ def contaminant_fraction(
 def contaminant_tolerance(sigma_phot: float, a_eff: float) -> float:
     """Science-based contaminant fraction ``eps = sqrt(0.2) * sigma_phot / a_eff``.
 
-    A pixel whose catalogue-star flux is a fraction ``phi`` of the observed flux puts
+    A pixel whose catalogue-star flux is ``phi`` times the target's modelled halo there puts
     ``phi * a_eff`` of fractional variability into the weighted sum, where ``a_eff`` is the
     contaminant's fractional variability in the target's oscillation band *including*
     pointing-induced changes of a wing pixel. Requiring the power this adds to stay below 20%

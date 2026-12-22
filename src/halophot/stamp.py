@@ -27,6 +27,7 @@ from ._contract import (
     read_pixel_quality,
     read_smear_err,
 )
+from ._warn import warn_user
 from .config import MaskConfig
 from .noise import NoiseData, noise_data
 from .observation import DEFAULT_SPACING_DAYS, Cube, typical_step
@@ -40,6 +41,9 @@ from .tpf import (
     rate_unit,
     tpf_attribute,
 )
+
+# Names that lightkurve knows for ``aperture_mask``.
+_APERTURE_NAMES = ("all", "pipeline", "threshold", "default", "background", "empty")
 
 # TESS cadence QUALITY bits excluded before halo fitting (SPOC SDPDD names): attitude tweak (1),
 # safe mode (2), coarse point (4), Earth point (8), Argabrightening (16), reaction-wheel desat
@@ -180,6 +184,11 @@ class Stamp:
         if isinstance(aperture, str) and aperture == "all":
             aperture = np.ones((ny, nx), dtype=bool)
         elif self.tpf is not None:
+            if isinstance(aperture, str) and aperture.lower() not in _APERTURE_NAMES:
+                raise ValueError(
+                    f"There is no aperture_mask={aperture!r}; use 'all', 'pipeline', "
+                    "'threshold', or a boolean mask of shape (ny, nx)."
+                )
             aperture = self.tpf._parse_aperture_mask(aperture)
         elif isinstance(aperture, str):
             raise ValueError(
@@ -248,6 +257,10 @@ def _array_times(times: np.ndarray | Time | None, n_cadences: int) -> Time:
     if isinstance(times, Time):
         return times
     if times is None:
+        warn_user(
+            "No times= were given with the array, so a cadence of 30 minutes is assumed. Unless "
+            "that is right, the time axis and every frequency measured from it are wrong."
+        )
         times = np.arange(n_cadences, dtype=np.float64) * DEFAULT_SPACING_DAYS
         return Time(times, format="btjd", scale="tdb")
     times = np.asarray(times, dtype=np.float64)
@@ -279,9 +292,10 @@ def read_stamp(
     else:
         tpf, data, unit = None, bare_array(source), getattr(source, "unit", None)
         if data.ndim != 3:
+            got = f"an array of shape {data.shape}" if data.ndim else type(source).__name__
             raise TypeError(
                 "Expected a lightkurve.TargetPixelFile, FITS path, or 3D (N_cad, ny, nx) array; "
-                f"got {type(source).__name__} with ndim={data.ndim}."
+                f"got {got}."
             )
         time, file_unit = _array_times(times, data.shape[0]), unit
 

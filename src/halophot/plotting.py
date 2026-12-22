@@ -93,8 +93,8 @@ def plot_diagnostics(
 
     Displays the median flux stamp (when ``tpf`` is supplied), the native
     ``(ny, nx)`` halo ``WEIGHTMAP`` with colour bar, the extracted light curve
-    (highlighting ``sigclip`` outliers from ``lc['inlier_mask']``), and the
-    Lomb-Scargle amplitude power spectrum.
+    (highlighting ``sigclip`` outliers from ``lc['inlier_mask']``), and its
+    Lomb-Scargle power density in ppm^2 per muHz.
     """
     import matplotlib.pyplot as plt
 

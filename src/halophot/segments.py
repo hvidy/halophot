@@ -41,7 +41,8 @@ def split_cadences(
     first, last = float(np.nanmin(times)), float(np.nanmax(times))
     if splits[0] <= first or splits[-1] >= last:
         raise ValueError(
-            f"All split_times {splits.tolist()} must lie strictly inside ({first}, {last})."
+            f"All split_times {splits.tolist()} must lie strictly inside ({first}, {last}), the "
+            "first and last time of the data. Give them in the same time system (such as BTJD)."
         )
     starts = [int(np.flatnonzero(np.isfinite(times) & (times > split))[0]) for split in splits]
     if starts[0] <= 0 or starts[-1] >= times.size:

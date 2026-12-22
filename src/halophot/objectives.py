@@ -318,7 +318,7 @@ def resolve_objective(
             elif p.default is inspect.Parameter.empty:
                 raise TypeError(
                     f"Custom objective {name!r} has unsupported required positional parameter "
-                    f"{p.name!r}; supported names: {_CONTEXT_KEYS[:7]}."
+                    f"{p.name!r}; supported names: {_CONTEXT_KEYS}."
                 )
 
     for p in kw_only_params:
@@ -327,7 +327,7 @@ def resolve_objective(
         elif p.default is inspect.Parameter.empty:
             raise TypeError(
                 f"Custom objective {name!r} has unsupported required keyword parameter "
-                f"{p.name!r}; supported names: {_CONTEXT_KEYS[:7]}."
+                f"{p.name!r}; supported names: {_CONTEXT_KEYS}."
             )
 
     bound = set(pos_keys) | set(kw_keys)

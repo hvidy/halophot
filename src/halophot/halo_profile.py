@@ -180,8 +180,9 @@ def fit_or_warn(
         return fit_halo_profile(image, centre, usable, sky=sky, fraction=fraction)
     except ValueError as exc:
         warn_user(
-            f"Halo profile fit failed ({exc}); the halo-bearing floor and the target wing "
-            "in the contaminant prediction are not available."
+            f"Halo profile fit failed ({exc}); pixels are not limited to where the halo is "
+            "bright enough, and the light of other stars is judged without a model of the "
+            "target. Look at the weight map, and check that the sky was subtracted."
         )
         return None
 
@@ -224,7 +225,8 @@ def measure_halo(
     if profile and not ALPHA_BOUNDS[0] + 0.05 < profile.alpha < ALPHA_BOUNDS[1] - 0.05:
         warn_user(
             f"The fitted halo exponent alpha = {profile.alpha:.2f} is at the edge of its allowed "
-            f"range {ALPHA_BOUNDS}; the median image probably has a large-scale background "
-            f"residual, so r_halo = {profile.r_halo:.1f} px is uncertain."
+            f"range {ALPHA_BOUNDS}, so the radius r_halo = {profile.r_halo:.1f} px out to which "
+            "pixels are used is uncertain. The median image probably has a background gradient: "
+            "check the sky subtraction, and compare with another halo_fraction."
         )
     return TargetHalo(image, centre, usable, sky, profile)

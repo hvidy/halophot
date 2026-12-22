@@ -90,7 +90,7 @@ from .optimise import (
     OptimConfig,
     _compute_charbonnier_eps_eff,
     cadence_scaled_savgol_window,
-    optimise_halo,
+    fit_weights,
 )
 from .superpixel_report import SuperpixelReport, SuperpixelUnit
 from .tpf import header_numbers, tpf_attribute
@@ -754,7 +754,7 @@ def solve_in_contribution_space(
     w_init_phys: np.ndarray | None = None,
     config: OptimConfig | None = None,
 ) -> tuple[HaloFitResult, np.ndarray]:
-    """:func:`~halophot.optimise_halo` for rows of very different brightness.
+    """:func:`~halophot.optimise.fit_weights` for rows of very different brightness.
 
     A column sum can be 10^4 times brighter than a halo pixel. The rows of ``design_active``
     are therefore divided by their means before the fit, so that the solver works with shares
@@ -798,7 +798,7 @@ def solve_in_contribution_space(
     epsilon = float(config.epsilon)
     if wanted > 0.0 and per_epsilon > 0.0:
         epsilon = float(wanted / max(per_epsilon, 1e-30))
-    fit = optimise_halo(
+    fit = fit_weights(
         scaled,
         times,
         w_init=None if w_init_phys is None else _scaled_start(w_init_phys, scales),

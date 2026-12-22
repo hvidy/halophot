@@ -9,7 +9,7 @@ halo tess...-s_tp.fits --data-dir /path/to/data/ --name MyStar --hlsp-fits --sav
 There are two modes.
 
 - **`--hlsp-fits` (recommended).** Runs `extract_halo_lightcurve` and writes a `HALOCVER = 1` FITS file with the `WEIGHTMAP` extension, all the diagnostics described in [Outputs](outputs.md), and the physical pixel eligibility of [Pixel eligibility and masking](eligibility.md). All the newer options below work only in this mode.
-- **Legacy mode (without `--hlsp-fits`).** The v1 command-line behaviour (for *K2*, defaulting to `-c 4`), kept for compatibility. It does not support `--solver lp`, `--superpixels`, or the eligibility options.
+- **Legacy mode (without `--hlsp-fits`).** Plain `halo FILE` runs the version 1 method (for *K2*, defaulting to `-c 4`), kept so that old scripts give the same result. It does not support `--solver lp`, `--superpixels`, or the eligibility options.
 
 ## Input and output
 
@@ -17,9 +17,9 @@ There are two modes.
 |---|---|
 | `fname` | Target pixel file name (positional) |
 | `--data-dir DIR` | Directory containing it |
-| `--name NAME` | Target name, used in output names |
+| `--name NAME` | Name of the star, which starts the names of the output files (default `test`). Set it for every star: files of the same name are overwritten |
 | `-c`, `--campaign C` | *K2* campaign number (legacy mode) |
-| `--save-dir DIR` | Where to write the output |
+| `--save-dir DIR` | Existing directory for the output (default: the current one) |
 | `--do-plot` | Produce plots |
 | `--quiet` | Suppress messages |
 | `--hlsp-fits` | Write `HALOCVER = 1` FITS (see above) |
@@ -34,7 +34,8 @@ There are two modes.
 | `--solver {lbfgs,lp}` | `lbfgs` (default) or the exact solver `lp`. `lp` needs `--hlsp-fits` and `--no-sigclip`, the default `--objective tv` and `--lag 1`, and no `--uncertainty`; it ignores `-maxiter`, `--random-init` and `--analytic`. It cannot be combined with `--superpixels contained` |
 | `--sigclip` / `--no-sigclip` | Exclude local flux outliers during weight optimisation and record `inlier_mask`. **On by default on the command line**, whereas `sigclip` defaults to `False` in the Python API; `--solver lp` therefore needs `--no-sigclip` explicitly |
 | `--uncertainty` | Orbit block-jackknife weight uncertainties (`--hlsp-fits`) |
-| `--analytic`, `--random-init` | Analytic derivatives (already the default; the flag cannot switch them off) and a random starting point (legacy mode only: `--random-init` is ignored, with a warning, under `--hlsp-fits`) |
+| `--random-init` | Start from random weights (legacy mode only: ignored, with a warning, under `--hlsp-fits`) |
+| `--analytic` | Has no effect: analytic derivatives are always used |
 | `--splits T1,T2,...`, `--split-cadences I1,I2,...`, `--do-split` | Fit separate segments, split at the given times (matching the `TIME` column) or 0-based cadence indices; pass at most one of the two lists. `--do-split` requires split points (or `-c 4`) |
 
 See [Solvers and diagnostics](solvers.md) before using `--solver lp`.

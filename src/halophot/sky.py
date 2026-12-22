@@ -57,9 +57,9 @@ def _sky_level(
     if configured is not None and float(configured) > 0.0:
         return float(configured), 0, "sky_level argument"
     raise ValueError(
-        "The halo-bearing floor needs the sky level: supply the FLUX_BKG column (positive "
-        "median) or set sky_level (e-/s per pixel). Set halo_fraction=None to switch the "
-        "floor off."
+        "Choosing the pixels that hold enough halo light needs the sky level, which a target "
+        "pixel file gives in its FLUX_BKG column (with a positive median). Pass sky_level= in "
+        "e-/s per pixel, or halo_fraction=None to do without this choice."
     )
 
 

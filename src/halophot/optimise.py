@@ -21,6 +21,7 @@ Words used here and in :mod:`halophot.lbfgs`:
 
 from __future__ import annotations
 
+import difflib
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, NamedTuple
@@ -135,7 +136,7 @@ class OptimConfig:
 #:                    while the logit gradient was small: not converged.
 #: ``"line_search"``  the line search found no acceptable step at such a point: not converged.
 #: ``"maxiter"``      the iteration limit was reached first: not converged.
-#: ``"failed"``       a non-finite objective or gradient stopped the solver.
+#: ``"failed"``       a value was not finite, or the line search failed far from the minimum.
 #: ``"lp_optimal"``   HiGHS proved optimality of the exact LP (``solver="lp"``): converged.
 EXIT_REASONS: tuple[str, ...] = (
     "kkt",
@@ -510,17 +511,34 @@ def _solve_single_pass(
     )
 
 
-def _not_converged_message(diag: SolverDiagnostics, maxiter: int) -> str:
-    """Say in plain words why a pass stopped short of its KKT tolerance."""
-    why = {
-        "maxiter": f"it reached maxiter={maxiter}; consider increasing maxiter",
-        "line_search": "the line search found no further decrease",
-        "failed": "the objective or its gradient became non-finite",
-    }[diag.exit_reason]
-    return (
-        f"did not converge after {diag.n_steps} steps: {why} "
-        f"(KKT gap {diag.kkt_gap:.3g}, tolerance {diag.kkt_tol:.3g})"
-    )
+def warn_if_not_converged(fit: HaloFitResult, part: str = "") -> None:
+    """One warning per fit, in plain words, if the solver stopped before it was finished.
+
+    ``part`` says which part of a split observation the fit belongs to.
+    """
+    passes = (("L-BFGS sigclip pass 1", fit.pass1), ("L-BFGS solver", fit))
+    early = [(name, run) for name, run in passes if run and run.exit_reason in _WARN_EXITS]
+    if not early or fit.weights.size < 2:
+        return
+    text = f"{part}: " if part else ""
+    for name, run in early:
+        why = {
+            "maxiter": f"it reached the limit maxiter={run.n_steps}",
+            "line_search": "the line search found no further decrease",
+            "failed": "a value was not finite, or the line search failed far from the minimum",
+        }[run.exit_reason]
+        text += f"{name} did not converge after {run.n_steps} steps: {why}. "
+        if run is fit.pass1:
+            text += "The outlier mask was built from that first light curve. "
+    if any(run.exit_reason == "failed" for _, run in early):
+        text += "Check the input, and do not trust this light curve as it is. "
+    else:
+        text += (
+            "This is common with real data and does not by itself mean that the light curve is "
+            "poor. To see whether it matters, compare with a run at a larger maxiter. "
+        )
+    text += "See 'Solvers and diagnostics' in the documentation (docs/solvers.md)."
+    warn_user(text, RuntimeWarning)
 
 
 # --------------------------------------------------------------- uncertainty of the weights
@@ -644,7 +662,7 @@ def orbit_block_jackknife(
     the objective and the L-BFGS solver. Returns the standard deviation of every weight and the
     weights of every fit.
     """
-    _check_names("orbit_block_jackknife", options, _FIELDS - _NOT_IN_JACKKNIFE)
+    check_names("orbit_block_jackknife", options, _FIELDS - _NOT_IN_JACKKNIFE)
     cfg = OptimConfig(**options)
     problem = _checked_problem(pixels, times, cfg)
     if fixed_eps_eff is None:
@@ -686,11 +704,13 @@ _NOT_IN_JACKKNIFE = {
 }
 
 
-def _check_names(function: str, options: Iterable[str], allowed: Collection[str]) -> None:
-    """Refuse a misspelt option, with the message Python gives for a named argument."""
+def check_names(function: str, options: Iterable[str], allowed: Collection[str]) -> None:
+    """Refuse a misspelt option, with Python's own message and the closest name that exists."""
     for name in options:
         if name not in allowed:
-            raise TypeError(f"{function}() got an unexpected keyword argument {name!r}")
+            close = difflib.get_close_matches(name, allowed, n=1)
+            hint = f". Did you mean {close[0]!r}?" if close else ""
+            raise TypeError(f"{function}() got an unexpected keyword argument {name!r}{hint}")
 
 
 def _check_options(cfg: OptimConfig) -> None:
@@ -746,18 +766,10 @@ def _refit_without_outliers(
     )
     if np.all(inliers) or int(np.sum(inliers)) < min_cadences(problem.objective_name, cfg.lag):
         return None
-    # The outliers come from the first light curve, so a poor first fit must stay visible.
-    if first.weights.size > 1 and first.diagnostics.exit_reason in _WARN_EXITS:
-        warn_user(
-            f"L-BFGS sigclip pass 1 {_not_converged_message(first.diagnostics, cfg.maxiter)}; "
-            "the sigma-clip outlier mask was built from that unconverged light curve.",
-            RuntimeWarning,
-        )
     kept = problem.only(inliers)
     return kept, _solve_single_pass(kept, cfg, fixed_eps_eff=eps_eff, u_init=first.logits), inliers
 
 
-@in_float64
 def optimise_halo(
     pixels: np.ndarray | jax.Array,
     times: np.ndarray | jax.Array | None = None,
@@ -802,7 +814,22 @@ def optimise_halo(
             "physical simplex weights directly.",
             DeprecationWarning,
         )
-    _check_names("optimise_halo", options, _FIELDS)
+    check_names("optimise_halo", options, _FIELDS)
+    fit = fit_weights(pixels, times, w_init=w_init, config=config, **options)
+    warn_if_not_converged(fit)
+    return fit
+
+
+@in_float64
+def fit_weights(
+    pixels: np.ndarray | jax.Array,
+    times: np.ndarray | jax.Array | None = None,
+    *,
+    w_init: np.ndarray | jax.Array | None = None,
+    config: OptimConfig | None = None,
+    **options: Any,
+) -> HaloFitResult:
+    """:func:`optimise_halo`, but the caller must call :func:`warn_if_not_converged` itself."""
     given = {name: value for name, value in options.items() if value is not None}
     as_given = replace(config or OptimConfig(), **given)
     cfg = replace(as_given, **{name: _as_field_type(name, v) for name, v in given.items()})
@@ -823,8 +850,9 @@ def optimise_halo(
     n_steps = int(np.sum(steps))
     if m_pix > 1 and n_steps > 0 and m_pix >= 0.5 * n_steps:
         warn_user(
-            f"Active halo pixel count M={m_pix} approaches or exceeds valid cadence "
-            f"constraints N_valid={n_steps} (M >= 0.5 * N_valid)."
+            f"There are {m_pix} halo pixels to weight but only {n_steps} usable steps between "
+            "cadences, so the weights can fit the noise. Check how many cadences were removed "
+            "(halo_quality), or use fewer pixels (a narrower rr, or sub=2)."
         )
 
     eps_eff = _smoothing(problem, cfg)
@@ -839,11 +867,6 @@ def optimise_halo(
             fitted, fit, inliers = refit
 
     diagnostics = fit.diagnostics
-    if m_pix > 1 and diagnostics.exit_reason in _WARN_EXITS:
-        warn_user(
-            f"L-BFGS solver {_not_converged_message(diagnostics, cfg.maxiter)}.", RuntimeWarning
-        )
-
     raw_flux = fit.weights @ problem.pixels
     mean = float(np.mean(raw_flux[inliers]))
     weight_std = jackknife_weights = None

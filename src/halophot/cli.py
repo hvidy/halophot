@@ -8,7 +8,12 @@ the command does what version 1 did, with the code in :mod:`halophot.halo_tools`
 from __future__ import annotations
 
 import functools
-from argparse import ArgumentParser, BooleanOptionalAction, Namespace
+from argparse import (
+    ArgumentParser,
+    BooleanOptionalAction,
+    Namespace,
+    RawDescriptionHelpFormatter,
+)
 from collections.abc import Sequence
 from os.path import exists, join
 from time import time as clock
@@ -66,241 +71,292 @@ def _parse_int_array(text: str) -> list[int]:
     return [int(tok.strip()) for tok in stripped.split(",")]
 
 
-def _add_eligibility_options(ap: ArgumentParser) -> None:
-    """The options of ``--hlsp-fits`` that decide which pixels hold the halo of the target."""
-    ap.add_argument(
+_DESCRIPTION = """\
+Halo photometry of one bright star, from its target pixel file.
+
+  halo FILE --hlsp-fits    the current method, the same as halophot.extract_halo_lightcurve
+  halo FILE                the version 1 method, kept so that old scripts give the same result
+
+Use --hlsp-fits for new work.
+"""
+
+
+def _add_current_method_options(ap: ArgumentParser) -> None:
+    """The options that only work with ``--hlsp-fits``."""
+    group = ap.add_argument_group("options that need --hlsp-fits")
+    group.add_argument(
+        "--solver",
+        choices=("lbfgs", "lp"),
+        default="lbfgs",
+        help="lbfgs (default), or lp for the exact smoothest light curve. lp needs --no-sigclip, "
+        "and cannot be combined with --uncertainty, --superpixels contained, or another "
+        "--objective or --lag than the default",
+    )
+    group.add_argument(
+        "--uncertainty",
+        action="store_true",
+        default=False,
+        help="also estimate the uncertainties of the pixel weights",
+    )
+    group.add_argument(
+        "--superpixels",
+        choices=SUPERPIXEL_MODES,
+        default="none",
+        help="contained: also use the summed charge of saturated columns that end inside the "
+        "stamp (TESS 20-s and 2-min data only; default: none)",
+    )
+    group.add_argument(
+        "--full-well-rate",
+        type=float,
+        default=None,
+        help="with --superpixels contained: the full-well rate of the CCD, e-/s",
+    )
+    group.add_argument(
         "--halo-fraction",
         type=float,
         default=None,
-        help="--hlsp-fits mode: a pixel is eligible out to the radius where the fitted halo falls "
-        "to this fraction of the sky (default 0.1; 0 switches the halo-bearing floor off)",
+        help="use pixels out to the radius where the halo falls to this fraction of the sky "
+        "(default 0.1; 0 switches this limit off)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--sky-level",
         type=float,
         default=None,
-        help="--hlsp-fits mode: sky level in e-/s per pixel, used when the file has no FLUX_BKG column",
+        help="sky in e-/s per pixel, for a file without a FLUX_BKG column",
     )
-    ap.add_argument(
+
+
+def _add_contaminant_options(ap: ArgumentParser) -> None:
+    """The options about other stars in the stamp."""
+    group = ap.add_argument_group("other stars in the stamp")
+    group.add_argument(
+        "--deathstar",
+        action="store_true",
+        default=False,
+        help="leave out the pixels of catalogue stars; the options below refine this",
+    )
+    group.add_argument(
+        "--catalog-table",
+        default=None,
+        type=str,
+        help="a saved Gaia or TIC catalogue table, to use instead of a query",
+    )
+    group.add_argument(
+        "--offline",
+        action="store_true",
+        default=False,
+        help="never query a catalogue over the network (for compute nodes)",
+    )
+    group.add_argument(
+        "--cache-dir",
+        default=None,
+        type=str,
+        help="where to keep downloaded catalogues (default $SCRATCH/.cache/tess_bright)",
+    )
+    group.add_argument(
+        "--strict-hpc",
+        action=BooleanOptionalAction,
+        default=True,
+        help="refuse a cache directory under /fred/, where the number of files is limited "
+        "(default: on)",
+    )
+    group = ap.add_argument_group("other stars in the stamp: fine tuning, needs --hlsp-fits")
+    group.add_argument(
         "--contaminant-rule",
         choices=("per_star", "tolerance", "flux_fraction", "local_contrast"),
         default=None,
-        help="--hlsp-fits mode: how catalogue stars are masked. per_star (default): a pixel is kept if "
-        "the summed star-to-halo ratio is at most --dilution-limit and the variability-weighted "
-        "ratio is within the photon-noise budget; tolerance (alias flux_fraction): one limit, "
-        "--contaminant-tolerance; local_contrast is the pre-2.1 rule",
+        help="per_star (default): keep a pixel if the summed star-to-halo ratio is at most "
+        "--dilution-limit and the variability it brings is below the photon noise; tolerance "
+        "(also called flux_fraction): one limit, --contaminant-tolerance; local_contrast: the "
+        "rule before version 2.1",
     )
-    ap.add_argument(
+    group.add_argument(
         "--contaminant-tolerance",
         type=float,
         default=None,
-        help="--hlsp-fits mode, --contaminant-rule tolerance: largest allowed contaminant-to-target-halo "
-        "ratio (default 4e-3)",
+        help="tolerance rule: largest star-to-halo ratio (default 4e-3)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--dilution-limit",
         type=float,
         default=None,
-        help="--hlsp-fits mode, per_star rule: largest allowed summed star-to-halo ratio (default 0.02)",
+        help="per_star rule: largest summed star-to-halo ratio (default 0.02)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--sigma-phot",
         type=float,
         default=None,
-        help="--hlsp-fits mode, per_star rule: photon-limited fractional noise per cadence of the light "
-        "curve; the variability limit is sqrt(0.2) times this (default: estimated from the image)",
+        help="per_star rule: photon noise of the light curve per cadence, as a fraction; the "
+        "variability limit is sqrt(0.2) times this (default: estimated from the image)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--gaia-table",
         default=None,
         type=str,
-        help="--hlsp-fits mode, per_star rule: Gaia DR3 table (CSV, ECSV, FITS or Parquet; columns source_id, "
-        "ra, dec, pmra, pmdec, parallax, phot_g_mean_mag, bp_rp, phot_variable_flag, teff_gspphot, "
-        "logg_gspphot) giving each star's class. Without it every star is assumed variable at "
-        "--variability-class",
+        help="per_star rule: Gaia DR3 table (CSV, ECSV, FITS or Parquet; columns source_id, ra, "
+        "dec, pmra, pmdec, parallax, phot_g_mean_mag, bp_rp, phot_variable_flag, "
+        "teff_gspphot, logg_gspphot) giving each star's class. Without it every star is "
+        "assumed to vary by --variability-class",
     )
-    ap.add_argument(
+    group.add_argument(
         "--gaia-mag-limit",
         type=float,
         default=None,
-        help="--hlsp-fits mode: also use Gaia stars brighter than this G the catalogue lacks (default 16; "
-        "0 switches it off)",
+        help="also use Gaia stars brighter than this G that the catalogue lacks (default 16; 0 "
+        "switches it off)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--oscillation-band",
         type=float,
         nargs=2,
         metavar=("LOW_UHZ", "HIGH_UHZ"),
         default=None,
-        help="--hlsp-fits mode: the target's oscillation band in muHz; giants whose nu_max lies inside it "
-        "count as variable (default: every giant does)",
+        help="the target's oscillation band in muHz; giants whose nu_max lies inside it count as "
+        "variable (default: every giant does)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--variability-floor",
         type=float,
         default=None,
-        help="--hlsp-fits mode, per_star rule: fractional variability assumed for quiet stars (default 1e-3)",
+        help="per_star rule: fractional variability assumed for quiet stars (default 1e-3)",
     )
-    ap.add_argument(
+    group.add_argument(
         "--variability-class",
         type=float,
         default=None,
-        help="--hlsp-fits mode, per_star rule: fractional variability assumed for flagged, in-band-giant, "
+        help="per_star rule: fractional variability assumed for flagged, in-band-giant, "
         "instability-strip and unmatched stars (default 5e-3)",
     )
 
 
 def build_parser() -> ArgumentParser:
     """Construct the ``halo`` CLI argument parser."""
-    ap = ArgumentParser(description="halophot: K2 and TESS halo photometry with total variation.")
-    ap.add_argument("fname", type=str, help="Input target pixel file name.")
-    ap.add_argument("--data-dir", default="", type=str)
-    ap.add_argument("--name", default="test", type=str, help="Target name")
+    ap = ArgumentParser(
+        prog="halo", description=_DESCRIPTION, formatter_class=RawDescriptionHelpFormatter
+    )
+    ap.add_argument("fname", type=str, help="target pixel file")
     ap.add_argument(
+        "--hlsp-fits",
+        action="store_true",
+        default=False,
+        help="use the current method, and write its FITS format with the map of pixel weights "
+        "(recommended)",
+    )
+
+    group = ap.add_argument_group("input and output")
+    group.add_argument("--data-dir", default="", type=str, help="directory of the input file")
+    group.add_argument(
+        "--name",
+        default="test",
+        type=str,
+        help="name of the star, which starts the names of the output files (default: test). Set "
+        "it for every star: files of the same name are overwritten",
+    )
+    group.add_argument(
+        "--save-dir", default=".", help="existing directory for the output (default: this one)"
+    )
+    group.add_argument("--do-plot", action="store_true", default=False, help="also save a figure")
+    group.add_argument("--quiet", action="store_true", default=False, help="print nothing")
+
+    group = ap.add_argument_group("weights")
+    group.add_argument(
+        "--sigclip",
+        action=BooleanOptionalAction,
+        default=True,
+        help="leave local flux outliers out when choosing the weights (default: on)",
+    )
+    group.add_argument(
+        "--objective",
+        default="tv",
+        type=str,
+        help="what to minimise: tv (default), tv_o2, tv_exp, l2v, l3v or owl",
+    )
+    group.add_argument(
+        "--lag", type=int, default=1, help="compare each cadence with the one LAG later (default 1)"
+    )
+    group.add_argument(
+        "-maxiter", type=int, default=500, help="largest number of solver steps (default 500)"
+    )
+
+    group = ap.add_argument_group("pixels and cadences")
+    group.add_argument(
+        "--rr",
+        default=None,
+        type=_parse_float_array,
+        metavar="RMIN,RMAX",
+        help="use only pixels between these distances from the middle of the stamp, in pixels",
+    )
+    group.add_argument("-sub", type=int, default=1, help="use only every SUB-th pixel (default 1)")
+    group.add_argument(
+        "--minflux",
+        type=float,
+        default=None,
+        help="smallest flux of a pixel (default: 100 for the version 1 method; none with "
+        "--hlsp-fits, where --halo-fraction does this)",
+    )
+    group.add_argument(
+        "--thresh",
+        type=float,
+        default=None,
+        help="saturation limit as a fraction of the brightest pixel (default 0.8 for the version "
+        "1 method; -1 with --hlsp-fits, which means the full well of the CCD)",
+    )
+    group.add_argument(
+        "--bitmask",
+        default="default",
+        type=str,
+        help="quality flags that remove a cadence: default, hard or hardest",
+    )
+
+    group = ap.add_argument_group("splitting the observation")
+    group.add_argument(
+        "--splits",
+        default=None,
+        type=_parse_float_array,
+        metavar="T1,T2,...",
+        help="fit the parts between these times separately (same times as the TIME column)",
+    )
+    group.add_argument(
+        "--split-cadences",
+        default=None,
+        type=_parse_int_array,
+        metavar="I1,I2,...",
+        help="the same, with cadence numbers that start at 0",
+    )
+    group.add_argument(
+        "--do-split",
+        action="store_true",
+        default=False,
+        help="with the version 1 method, needed as well as --splits or --split-cadences; without "
+        "them it uses the known splits of K2 campaign 4",
+    )
+    group.add_argument(
         "-c",
         "--campaign",
         metavar="C",
         default=None,
         type=int,
-        help="Campaign number (defaults to 4 in legacy K2 mode)",
+        help="K2 campaign, for the known splits and bad data (default: from the file, else 4)",
     )
-    ap.add_argument(
-        "--objective",
-        default="tv",
-        type=str,
-        help="Objective function: can be tv, tv_o2, l2v, l3v, owl, or tv_exp",
-    )
-    ap.add_argument(
-        "--bitmask",
-        default="default",
-        type=str,
-        help="Quality bitmask: can be default, hard, or hardest",
-    )
-    ap.add_argument("-sub", type=int, default=1, help="Subsampling parameter")
-    ap.add_argument("--lag", type=int, default=1, help="Lag parameter")
-    ap.add_argument("-maxiter", type=int, default=500, help="Maximum # iterations")
-    ap.add_argument(
-        "--solver",
-        choices=("lbfgs", "lp"),
-        default="lbfgs",
-        help=(
-            "Exact lag-1 TV via an LP ('lp') or smoothed L-BFGS ('lbfgs', default); 'lp' "
-            "needs --hlsp-fits, --no-sigclip, --objective tv, --lag 1, --superpixels none and "
-            "no --uncertainty, and ignores -maxiter, --random-init, and --analytic"
-        ),
-    )
-    ap.add_argument(
-        "--splits",
-        default=None,
-        type=_parse_float_array,
-        help="Comma-separated time values (matching TPF TIME column) for kernel splits",
-    )
-    ap.add_argument(
-        "--split-cadences",
-        default=None,
-        type=_parse_int_array,
-        help="Comma-separated 0-based cadence indices for kernel splits",
-    )
-    ap.add_argument(
-        "--rr",
-        default=None,
-        type=_parse_float_array,
-        help="rmin, rmax (pix)",
-    )
-    ap.add_argument("--quiet", action="store_true", default=False, help="suppress messages")
-    ap.add_argument("--save-dir", default=".", help="The directory to save the output file in")
-    ap.add_argument("--do-plot", action="store_true", default=False, help="produce plots")
-    ap.add_argument(
-        "--do-split", action="store_true", default=False, help="split campaign segments"
-    )
-    ap.add_argument(
+
+    _add_current_method_options(ap)
+    _add_contaminant_options(ap)
+
+    group = ap.add_argument_group("kept for old scripts")
+    group.add_argument(
         "--random-init",
         action="store_true",
         default=False,
-        help="initialize search with random seed",
+        help="version 1 method only: start from random weights",
     )
-    ap.add_argument(
-        "--minflux",
-        type=float,
-        default=None,
-        help="Minimum flux to include (off by default in --hlsp-fits mode, where the halo-bearing floor applies; 100.0 in legacy mode)",
-    )
-    _add_eligibility_options(ap)
-    ap.add_argument(
-        "--thresh",
-        type=float,
-        default=None,
-        help="Saturation threshold fraction (defaults to -1.0 in --hlsp-fits mode, 0.8 in legacy mode)",
-    )
-    ap.add_argument(
+    group.add_argument(
         "--analytic",
         action="store_true",
         default=True,
-        help="use analytic derivatives; orders of magnitude faster",
+        help="has no effect: analytic derivatives are always used",
     )
-    ap.add_argument(
-        "--sigclip",
-        action=BooleanOptionalAction,
-        default=True,
-        help="Exclude local flux outliers during weight optimization and record inlier_mask",
-    )
-    ap.add_argument(
-        "--deathstar", action="store_true", default=False, help="remove background star pixels"
-    )
-    ap.add_argument(
-        "--catalog-table",
-        default=None,
-        type=str,
-        help="Path to pre-cached Gaia/TIC catalogue table for --deathstar / --offline",
-    )
-    ap.add_argument(
-        "--offline",
-        action="store_true",
-        default=False,
-        help="Disable live network catalogue queries (for HPC compute nodes)",
-    )
-    ap.add_argument(
-        "--strict-hpc",
-        action=BooleanOptionalAction,
-        default=True,
-        help="Reject cache paths under /fred/ to protect HPC inode quotas (default: True)",
-    )
-    ap.add_argument(
-        "--cache-dir",
-        default=None,
-        type=str,
-        help="Explicit cache directory (defaults to $SCRATCH/.cache/tess_bright)",
-    )
-    ap.add_argument(
-        "--legacy-tv",
-        action="store_true",
-        default=False,
-        help="Deprecated no-op (halophot now optimizes physical simplex weights directly)",
-    )
-    ap.add_argument(
-        "--hlsp-fits",
-        action="store_true",
-        default=False,
-        help="Run v2.0 extract_halo_lightcurve and write HALOCVER=1 HLSP FITS with WEIGHTMAP",
-    )
-    ap.add_argument(
-        "--uncertainty",
-        action="store_true",
-        default=False,
-        help="Compute orbit block-jackknife pixel weight uncertainties in --hlsp-fits mode",
-    )
-    ap.add_argument(
-        "--superpixels",
-        choices=SUPERPIXEL_MODES,
-        default="none",
-        help="--hlsp-fits mode (TESS 20-s/2-min only): sum saturated columns whose E1 bleed "
-        "envelope stays strictly inside the stamp into fixed column superpixels (default: none)",
-    )
-    ap.add_argument(
-        "--full-well-rate",
-        type=float,
-        default=None,
-        help="--hlsp-fits mode: override CCD full-well electron rate in e-/s for --superpixels contained",
+    group.add_argument(
+        "--legacy-tv", action="store_true", default=False, help="deprecated, has no effect"
     )
     return ap
 
@@ -672,8 +728,6 @@ def _remove_background_stars(
 
 def _run_legacy(args: Namespace, fname: str) -> None:
     """Without ``--hlsp-fits``: the version 1 extraction and its file format."""
-    if args.superpixels != "none":
-        raise ValueError("--superpixels='contained' requires --hlsp-fits.")
     if args.uncertainty:
         warn_user("--uncertainty requires --hlsp-fits and is ignored in legacy mode.")
     if args.legacy_tv:
@@ -780,12 +834,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         problem = lp_option_error(_optim_config(args), superpixels=args.superpixels, cli=True)
         if problem is not None:
             ap.error(problem)
+    if args.superpixels != "none" and not args.hlsp_fits:
+        raise ValueError("--superpixels='contained' requires --hlsp-fits.")
+    fname = join(args.data_dir, args.fname) if args.data_dir else args.fname
+    if "://" not in fname and not exists(fname):
+        ap.error(f"there is no file {fname!r}.")
     if not exists(args.save_dir):
-        raise FileNotFoundError(f"Save directory {args.save_dir!r} does not exist.")
+        ap.error(f"the output directory {args.save_dir!r} does not exist; create it first.")
     if args.deathstar and args.catalog_table is None and not args.offline:
         args.cache_dir = resolve_cache_dir(args.cache_dir, strict_hpc=args.strict_hpc, create=True)
 
-    fname = join(args.data_dir, args.fname) if args.data_dir else args.fname
     if args.hlsp_fits:
         _run_hlsp(args, fname)
     else:

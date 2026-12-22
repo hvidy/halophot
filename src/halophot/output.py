@@ -212,6 +212,9 @@ def write_lightcurve_fits(
 ) -> Path:
     """Write a ``HALOCVER = 1`` FITS file, then add the pixel-eligibility and superpixel cards.
 
+    For a light curve from :func:`~halophot.extract_halo_lightcurve` use ``lc.to_fits(path)``
+    instead: it calls this and also writes the ``HALO_QUALITY`` column and the solver cards.
+
     Calls :func:`halophot._contract.write_lightcurve_fits`, which owns the file layout,
     and appends the scalar summary of what the masks removed and where the weight went
     (``lc.meta["ELIGIBILITY"]``, see :mod:`halophot.eligibility`) to the primary header.

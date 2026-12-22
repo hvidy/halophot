@@ -4,13 +4,13 @@
 
 `pip install halophot` installs the **PyPI release, which is the old v1 package** (its last release is 0.7.6.1). It does not have the v2 API described in these docs: no `extract_halo_lightcurve`, no `MaskConfig`/`OptimConfig`, no contained-column mode, no exact solver. Install from GitHub instead.
 
-The `dev` branch has everything documented here: version 2.1.0, described in the [changelog](https://github.com/hvidy/halophot/blob/dev/CHANGELOG.md). The `stable` branch is the v2.0.1 release (tag `v2.0.1`) and does not have them.
+These pages describe version 2.1.0 (see the [changelog](https://github.com/hvidy/halophot/blob/v2.1.0/CHANGELOG.md)):
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@dev"
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-For development, clone the repository and install it editable (this also gives you the tests and the `docs` extras):
+For development, clone the repository and install the `dev` branch editable. It may be ahead of the release; this also gives you the tests and the `docs` extras:
 
 ```bash
 git clone https://github.com/hvidy/halophot.git
