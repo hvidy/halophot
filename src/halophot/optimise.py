@@ -547,9 +547,10 @@ def warn_if_not_converged(fit: HaloFitResult, part: str = "") -> None:
     else:
         text += (
             "This is common with real data and does not by itself mean that the light curve is "
-            "poor. To see whether it matters, compare with a run at a larger maxiter. "
+            "poor. To see whether it matters, run again with a larger maxiter (for example "
+            "maxiter=2000) and compare the two light curves. "
         )
-    text += "See 'Solvers and diagnostics' in the documentation (docs/solvers.md)."
+    text += "More help: https://github.com/hvidy/halophot/blob/dev/docs/solvers.md"
     warn_user(text, RuntimeWarning)
 
 
@@ -722,12 +723,22 @@ _NOT_IN_JACKKNIFE = {
 }
 
 
+# Options that belong to another step: what to say instead of a spelling hint.
+_ELSEWHERE = {
+    "quality_bitmask": (
+        ". Choose it when reading the file with lightkurve, e.g. "
+        "lk.read(path, quality_bitmask=...), and pass the result here."
+    ),
+}
+
+
 def check_names(function: str, options: Iterable[str], allowed: Collection[str]) -> None:
     """Refuse a misspelt option, with Python's own message and the closest name that exists."""
     for name in options:
         if name not in allowed:
             close = difflib.get_close_matches(name, allowed, n=1)
             hint = f". Did you mean {close[0]!r}?" if close else ""
+            hint = _ELSEWHERE.get(name, hint)
             raise TypeError(f"{function}() got an unexpected keyword argument {name!r}{hint}")
 
 

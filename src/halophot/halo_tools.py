@@ -1192,13 +1192,25 @@ def _halo_method(
     return weightmap, lc_out
 
 
+class _FromPath:
+    """``halo_tpf`` reads a file itself: say what to do with one that is already open."""
+
+    def __init__(self, path, *args, **kwargs):
+        if isinstance(path, lightkurve.targetpixelfile.TargetPixelFile):
+            raise TypeError(
+                f"{type(self).__name__} takes the path of a file. For a target pixel file that "
+                "is already open, use halophot.extract_halo_lightcurve(tpf)."
+            )
+        super().__init__(path, *args, **kwargs)
+
+
 @_deprecated(_HALO_TPF_DEPRECATION_MSG)
-class halo_tpf(lightkurve.KeplerTargetPixelFile):
+class halo_tpf(_FromPath, lightkurve.KeplerTargetPixelFile):
     halo = _deprecated(_HALO_TPF_DEPRECATION_MSG)(_halo_method)
 
 
 @_deprecated(_HALO_TPF_TESS_DEPRECATION_MSG)
-class halo_tpf_tess(lightkurve.TessTargetPixelFile):
+class halo_tpf_tess(_FromPath, lightkurve.TessTargetPixelFile):
     halo = _deprecated(_HALO_TPF_TESS_DEPRECATION_MSG)(_halo_method)
 
     @property

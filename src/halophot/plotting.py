@@ -10,6 +10,7 @@ import lightkurve as lk
 import numpy as np
 from astropy.timeseries import LombScargle
 
+from .observation import nan_reduce
 from .tpf import bare_array
 
 _DAY_TO_MUHZ: float = 1e6 / 86400.0
@@ -32,7 +33,7 @@ def _show_stamp(ax: Any, image: np.ndarray, cmap: str, label: str, **limits: Any
 def _plot_flux(ax: Any, tpf: Any) -> None:
     flux = bare_array(getattr(tpf, "flux", tpf))
     some = np.asarray(flux[:: max(1, flux.shape[0] // 256)], dtype=np.float64)
-    image = _log10_positive(np.nanmedian(some, axis=0))
+    image = _log10_positive(nan_reduce(np.nanmedian, some))  # some pixels have no data
     _show_stamp(ax, image, "inferno", r"$\log_{10}$ Median Flux (e$^-$/s)")
     ax.set(xlabel="Column (pix)", ylabel="Row (pix)", title="Median Stamp Flux")
 
