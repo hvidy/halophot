@@ -533,9 +533,9 @@ def test_hpc_sbatch_and_apptainer_nt_contracts(monkeypatch: pytest.MonkeyPatch) 
     assert "Bootstrap: docker" in def_text
     assert "From: python:3.12.7-bookworm" in def_text
     assert "apt-get" not in def_text
-    assert "mundey_ref=v2.0.2" in def_text
-    assert "tessbkgd_ref=v2.0.2" in def_text
-    assert "halophot_ref=v2.0.2" in def_text
+    assert "mundey_ref=v2.1.0" in def_text
+    assert "tessbkgd_ref=v2.1.0" in def_text
+    assert "halophot_ref=v2.1.0" in def_text
     assert "--build-arg mundey_ref=" in def_text
     assert "UV_SYSTEM_PYTHON=1" in def_text
     assert "mkdir -p /fred /aphid/scratch-3month" in def_text
@@ -547,9 +547,9 @@ def test_hpc_sbatch_and_apptainer_nt_contracts(monkeypatch: pytest.MonkeyPatch) 
     build_text = (hpc_dir / "build_halo_sif.sbatch").read_text(encoding="utf-8")
     assert "#SBATCH --time=00:45:00" in build_text
     assert "#SBATCH --mem=8G" in build_text
-    assert 'MUNDEY_REF="${MUNDEY_REF:-v2.0.2}"' in build_text
-    assert 'TESSBKGD_REF="${TESSBKGD_REF:-v2.0.2}"' in build_text
-    assert 'HALOPHOT_REF="${HALOPHOT_REF:-v2.0.2}"' in build_text
+    assert 'MUNDEY_REF="${MUNDEY_REF:-v2.1.0}"' in build_text
+    assert 'TESSBKGD_REF="${TESSBKGD_REF:-v2.1.0}"' in build_text
+    assert 'HALOPHOT_REF="${HALOPHOT_REF:-v2.1.0}"' in build_text
     assert "MUNDEY_REF=dev TESSBKGD_REF=dev HALOPHOT_REF=dev" in build_text
     assert "--fakeroot" in build_text
     assert "--ignore-fakeroot-command" in build_text
