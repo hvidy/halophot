@@ -180,11 +180,14 @@ def _add_column(lc: Any, column: str, hdul: fits.HDUList, name: str, fits_format
 
 def _add_superpixels(lc: Any, hdul: fits.HDUList) -> None:
     """Add what contained-column mode did: cards, empirical errors and the table of columns."""
-    _set_cards(hdul[0].header, lc.meta, SUPERPIXEL_CARDS)
+    report = lc.meta.get("SUPERPIXEL_REPORT")
+    segments = lc.meta.get("SUPERPIXEL_SEGMENT_REPORTS")
+    cards = {}
+    if isinstance(report, SuperpixelReport):
+        cards = {key: value for key, (value, _) in report.header_cards().items()}
+    # What stands in lc.meta wins: after split_times it describes all the parts together.
+    _set_cards(hdul[0].header, cards | dict(lc.meta), SUPERPIXEL_CARDS)
     _add_column(lc, "flux_err_empirical", hdul, "FLUX_ERR_EMP", "D")
-    report, segments = (
-        lc.meta.get(key) for key in ("SUPERPIXEL_REPORT", "SUPERPIXEL_SEGMENT_REPORTS")
-    )
     if isinstance(report, SuperpixelReport):
         hdul.append(superpixels_hdu([report]))
     elif segments:

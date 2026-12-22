@@ -21,8 +21,8 @@ Words used here and in :mod:`halophot.lbfgs`:
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -562,7 +562,6 @@ def _partition_orbit_blocks(
     return [blk for blk in np.array_split(np.arange(n_valid), k_eff) if blk.size > 0]
 
 
-
 def _jackknife(
     problem: _Problem, w_full: np.ndarray, cfg: OptimConfig, eps_eff: float, n_blocks: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -640,9 +639,11 @@ def orbit_block_jackknife(
 
     The blocks respect the long gaps between spacecraft orbits, each fit starts from ``w_hat``,
     and the scatter of the fits gives the uncertainty (the delete-``m_k`` jackknife of Busing,
-    Meijer & van der Leeden). ``options`` are fields of :class:`OptimConfig`. Returns the
-    standard deviation of every weight and the weights of every fit.
+    Meijer & van der Leeden). ``options`` are the fields of :class:`OptimConfig` that describe
+    the objective and the L-BFGS solver. Returns the standard deviation of every weight and the
+    weights of every fit.
     """
+    _check_names("orbit_block_jackknife", options, _FIELDS - _NOT_IN_JACKKNIFE)
     cfg = OptimConfig(**options)
     problem = _checked_problem(pixels, times, cfg)
     if fixed_eps_eff is None:
@@ -670,6 +671,25 @@ def _as_field_type(name: str, value: Any) -> Any:
     """Convert a keyword to the type of the :class:`OptimConfig` field it sets."""
     default = getattr(OptimConfig, name)
     return type(default)(value) if isinstance(default, (bool, int, float)) else value
+
+
+_FIELDS = frozenset(field.name for field in fields(OptimConfig))
+_NOT_IN_JACKKNIFE = {
+    "sigclip",
+    "window_days",
+    "sigma_lower",
+    "sigma_upper",
+    "compute_uncertainty",
+    "jackknife_blocks",
+    "solver",
+}
+
+
+def _check_names(function: str, options: Iterable[str], allowed: Collection[str]) -> None:
+    """Refuse a misspelt option, with the message Python gives for a named argument."""
+    for name in options:
+        if name not in allowed:
+            raise TypeError(f"{function}() got an unexpected keyword argument {name!r}")
 
 
 def _check_options(cfg: OptimConfig) -> None:
@@ -781,6 +801,7 @@ def optimise_halo(
             "physical simplex weights directly.",
             DeprecationWarning,
         )
+    _check_names("optimise_halo", options, _FIELDS)
     given = {name: value for name, value in options.items() if value is not None}
     as_given = replace(config or OptimConfig(), **given)
     cfg = replace(as_given, **{name: _as_field_type(name, v) for name, v in given.items()})

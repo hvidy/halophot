@@ -701,8 +701,11 @@ def unit_series(
     """The column sum of each unit in the given cadences."""
     for unit in units:
         rows = np.arange(unit.row_lo, unit.row_hi + 1)
-        blocks = flux.blocks(cadences, rows, np.full(rows.size, unit.col), _STREAM_CHUNK_CADENCES)
-        yield np.concatenate([np.sum(values, axis=1) for _, values in blocks])
+        cols = np.full(rows.size, unit.col)
+        total = np.empty(cadences.size)
+        for where, values in flux.blocks(cadences, rows, cols, _STREAM_CHUNK_CADENCES):
+            total[where] = np.sum(values, axis=1)
+        yield total
 
 
 # ----------------------------------------------------------------------------- the solver
