@@ -31,10 +31,7 @@ from halophot.lbfgs import (
     _simplex_logit_grad_and_kkt,
     _strong_wolfe_line_search,
 )
-from halophot.lightcurve import (
-    _load_tpf_auxiliary_views,
-    compute_coherent_flux_err,
-)
+from halophot.lightcurve import compute_coherent_flux_err
 from halophot.masking import (
     LEGACY_EXCLUDE_QUALITY,
     MaskConfig,
@@ -48,6 +45,7 @@ from halophot.optimise import (
     optimise_halo,
 )
 from halophot.simplex import initial_logits, logits_to_weights
+from halophot.stamp import read_stamp
 from halophot.tpf import tpf_wcs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -839,17 +837,7 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
     h1.header["BKGSUB"] = False
     ap0 = fits.ImageHDU(data=np.full((5, 5), 3, dtype=np.int32), name="APERTURE")
     tpf_zero = lk.TessTargetPixelFile(fits.HDUList([p0, h1, ap0]))
-    aux_zero = _load_tpf_auxiliary_views(
-        tpf_zero,
-        np.ones((10, 5, 5), dtype=np.float32),
-        flux_err=None,
-        flux_unit_raw=None,
-        convert_counts=False,
-        exp_sec=120.0,
-        flux_scale=1.0,
-        mask_cfg=MaskConfig(),
-    )
-    assert aux_zero["flux_bkg_view"] is None
+    assert read_stamp(tpf_zero).background is None
 
     cube_loc = rng.normal(5.0, 2.0, size=(200, 200, 11)).astype(np.float32)
     cube_loc[:, 12:19, 3:8] = 44_000.0

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from collections.abc import Iterator
 from typing import Any
 
 import astropy.units as u
@@ -16,6 +17,11 @@ from astropy.time import Time
 from astropy.wcs import WCS
 
 from .observation import Cube, detector_for, nan_reduce
+
+
+def bare_array(values: Any) -> np.ndarray:
+    """``values`` without their unit, and without copying them."""
+    return np.asarray(getattr(values, "value", values))
 
 
 def tpf_attribute(tpf: Any, name: str, default: Any = None) -> Any:
@@ -49,6 +55,19 @@ def rate_unit(unit: Any) -> u.UnitBase:
     return (u.electron if _is_electron_unit(unit) else u.count) / u.s
 
 
+def is_photon_rate(unit: Any) -> bool:
+    """Whether ``unit`` is electrons or counts per second. No unit at all is taken as a yes."""
+    if (
+        unit is None
+        or unit == u.dimensionless_unscaled
+        or unit in (u.electron / u.s, u.count / u.s)
+    ):
+        return True
+    counts = ("electron", "electrons", "e-", "count", "counts", "ct", "adu")
+    text = str(unit).strip().lower().replace(" ", "")
+    return text in {f"{c}/s" for c in counts} | {"electron*s**-1", "count*s**-1"}
+
+
 def column_unit(tpf: Any, name: str, unit: Any) -> Any:
     """``unit`` if it says something, else the ``TUNIT`` of table column ``name``."""
     if unit is not None and unit != u.dimensionless_unscaled:
@@ -76,7 +95,7 @@ def extension_unit(tpf: Any, name: str, default: Any) -> Any:
 # --------------------------------------------------------------------- time and exposure
 
 
-def _positive(value: Any) -> float | None:
+def positive_number(value: Any) -> float | None:
     """``value`` as a positive finite number, or ``None``."""
     if value is None or isinstance(value, bool):
         return None
@@ -94,19 +113,47 @@ def _headers(tpf: Any, *extensions: int) -> list[Any]:
     return [h for h in (*found, getattr(tpf, "meta", None)) if hasattr(h, "get")]
 
 
+def header_numbers(header: Any, *keys: str) -> Iterator[float]:
+    """The finite numbers stored in a header under ``keys``, in that order."""
+    for key in keys:
+        value = header.get(key)
+        if value is None or isinstance(value, bool | np.bool_):
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            number = float(value)
+            if math.isfinite(number):
+                yield number
+
+
+def header_value(tpf: Any, *keys: str) -> Any:
+    """The first value stored under any of ``keys`` in the table header, primary header or meta."""
+    for header in _headers(tpf, 1, 0):
+        for key in keys:
+            value = header.get(key)
+            if value is not None:
+                return value
+    return None
+
+
+def cosmic_rays_mitigated(tpf: Any) -> bool | None:
+    """The FITS keyword ``CRMITEN``: whether cosmic rays were removed on board."""
+    value = header_value(tpf, "CRMITEN")
+    return bool(value) if isinstance(value, bool | np.bool_) else None
+
+
 def integration_seconds(tpf: Any, dt_days: float) -> float:
     """Exposure time per cadence, for turning integrated counts into a rate.
 
     ``TIMEDEL * DEADC`` or ``INT_TIME * NREADOUT`` from the header, else the cadence spacing.
     """
     for header in _headers(tpf, 1, 0):
-        spacing = _positive(header.get("TIMEDEL"))
+        spacing = positive_number(header.get("TIMEDEL"))
         if spacing is not None:
-            live = _positive(header.get("DEADC", 1.0))
+            live = positive_number(header.get("DEADC", 1.0))
             return spacing * 86400.0 * (live if live is not None and live <= 1.0 else 1.0)
         n_readout = header.get("NREADOUT")
-        n_frames = _positive(n_readout if n_readout is not None else header.get("NUM_FRM"))
-        frame = _positive(header.get("INT_TIME"))
+        n_frames = positive_number(n_readout if n_readout is not None else header.get("NUM_FRM"))
+        frame = positive_number(header.get("INT_TIME"))
         if frame is not None and n_frames is not None:
             return frame * n_frames
     return max(float(dt_days) * 86400.0, 1.0)
@@ -150,12 +197,8 @@ def estimate_target_mag(
 ) -> float | None:
     """Target magnitude from the file's header, else from the summed flux of the median stamp."""
     for header in _headers(tpf, 0):
-        for key in ("TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG"):
-            value = header.get(key)
-            if value is not None and not isinstance(value, bool):
-                with contextlib.suppress(TypeError, ValueError):
-                    if math.isfinite(float(value)):
-                        return float(value)
+        for value in header_numbers(header, "TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG"):
+            return value
 
     if flux is None or np.ndim(flux) != 3 or np.size(flux) == 0:
         return None

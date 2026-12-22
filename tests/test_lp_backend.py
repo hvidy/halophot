@@ -283,7 +283,7 @@ def test_lp_header_cards(tmp_path: Path) -> None:
     assert meta["HALOLFIN"] == fit.loss_final
 
     hdul = fits.HDUList([fits.PrimaryHDU()])
-    halophot.lightcurve._add_halo_diagnostics(types.SimpleNamespace(meta=meta), hdul)
+    halophot.output._add_halo_diagnostics(types.SimpleNamespace(meta=meta), hdul)
     assert hdul[0].header["HALOCONV"] is True
     assert hdul[0].header["HALOEXIT"] == "lp_optimal"
 
