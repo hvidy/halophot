@@ -1,16 +1,25 @@
 # Source Code
 
-Package sources live under `src/halophot/`:
+Package sources live under `src/halophot/`.
 
-- `__init__.py`: package metadata and public exports.
-- `_precision.py`: locally scoped `@in_float64` JAX precision helpers.
-- `_contract.py`: versioned `HALOCVER = 1` FITS contract readers, writers (`WEIGHTMAP`, `WEIGHTMAP_ERR`, `SPLIT_TIMES`), and HPC cache path utilities.
-- `simplex.py`: singularity-free $\mathcal{O}(M)$ Helmert isometric log-ratio (ILR) transforms and Charnes–Cooper flux-share bijection.
-- `objectives.py`: gap-masked Charbonnier total variation (`tv`, `tv_o2`), $\mathcal{O}(N)$ `jax.lax.scan` `tv_exp`, `l2v`, `l3v`, `owl`, photon-noise regularization, and `legacy_tv=True` compatibility.
-- `optimise.py`: `optimistix.LBFGS` and `zodiax.optimisation` solvers, rank-guarded Gauss–Newton Fisher preconditioning, cadence-scaled Savitzky–Golay clipping, and orbit block-jackknife weight uncertainties.
+Extraction, in the order in which it happens:
+
+- `lightcurve.py`: `extract_halo_lightcurve`, the list of steps from a target pixel file to a light curve.
+- `stamp.py`: reads the file, in e-/s.
 - `masking.py`: `build_halo_masks`, the ordered list of steps that choose pixels and cadences.
-- `config.py`: `MaskConfig`, the options of those steps, and their defaults.
-- `observation.py`: the data of one stamp, read block by block in e-/s, and the images made from it.
+- `superpixels.py`: sums the bleed columns that stay inside the stamp (`superpixels="contained"`).
+- `optimise.py`: `optimise_halo`, which finds the weights.
+- `noise.py`: the error of the light curve, including errors that pixels share.
+- `segments.py`: fits each side of `split_times` and joins them.
+- `output.py`: `HaloLightCurve`, `HALO_QUALITY`, the header cards and the FITS file.
+- `plotting.py`: `plot_diagnostics`.
+- `cli.py`: the `halo` command.
+
+Choosing pixels:
+
+- `config.py`: `MaskConfig`, the options of the masking, and their defaults.
+- `observation.py`: the data of one stamp, read block by block, and the images made from it.
+- `tpf.py`: units, exposure, WCS and target magnitude read from a target pixel file.
 - `sky.py`: sky level, pixels with only sky, and scattered light.
 - `cosmic_rays.py`: cosmic-ray hits in fast cadences.
 - `halo_profile.py`: position of the target and the power law of its halo.
@@ -18,8 +27,26 @@ Package sources live under `src/halophot/`:
 - `variability.py`: assumed variability of a field star, from *Gaia*.
 - `contaminants.py`: light of the field stars in every pixel, and the limits on it.
 - `eligibility.py`: the report of what was removed and why.
-- `tpf.py`: units, exposure, WCS and target magnitude read from a target pixel file.
-- `lightcurve.py`: functional `lightkurve` API (`extract_halo_lightcurve`) and unified coherent `flux_err` propagation (`compute_coherent_flux_err`).
-- `halo_objectives.py`: legacy softmax total-variation objective functions in JAX.
-- `halo_tools.py`: legacy halo photometry extraction (`do_lc`, `halo_tpf`, `halo_tpf_tess`) and diagnostic plotting routines.
-- `cli.py`: `halo` command-line interface (classic and `--hlsp-fits` HLSP modes).
+- `superpixel_report.py`: the same for the summed columns.
+
+Finding weights:
+
+- `objectives.py`: the functions of the light curve that can be minimised, and `register_objective`.
+- `simplex.py`: weights that are positive and add up to one, as free parameters.
+- `lbfgs.py`: the default solver.
+- `lp.py`: the exact solver (`solver="lp"`).
+- `clipping.py`: outlying cadences (`sigclip=True`).
+- `shot_noise.py`: the least variance the detector allows.
+- `cbv.py`: removing trends that several stars share.
+
+Shared with the sibling packages, and not to be changed here:
+
+- `_contract.py`: the `HALOCVER = 1` FITS format and cache paths.
+- `_precision.py`: 64-bit arithmetic in JAX (`@in_float64`).
+
+Legacy, kept so that version 1 scripts give the same numbers:
+
+- `halo_tools.py`: `do_lc`, `halo_tpf`, `halo_tpf_tess` and their plots.
+- `halo_objectives.py`: version 1 names of the objectives.
+
+`_warn.py` makes warnings point at the user's own line. `__init__.py` lists the public names.
