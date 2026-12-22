@@ -71,6 +71,7 @@ def locate_target(
     """
     labels, n_blobs = ndimage.label(saturated)
     if n_blobs > 0:
+        # Each saturated pixel adds 1, so that a blob of NaN pixels still has some weight.
         weight = np.where(np.isfinite(image), np.maximum(image, 0.0), 0.0) + saturated
         sums = ndimage.sum(weight, labels, index=np.arange(1, n_blobs + 1))
         best = 1 + int(np.argmax(sums))
@@ -82,6 +83,7 @@ def locate_target(
         return float(rows.mean()), float(cols.mean())
     if wcs_position is not None and all(np.isfinite(wcs_position)):
         return float(wcs_position[0]), float(wcs_position[1])
+    # Mean of 3x3 pixels, so that a single hot pixel does not win.
     smooth = ndimage.uniform_filter(np.nan_to_num(image, nan=-np.inf, posinf=0.0), size=3)
     row, col = np.unravel_index(int(np.argmax(smooth)), smooth.shape)
     return float(row), float(col)
@@ -103,6 +105,8 @@ def _radial_bins(radius: np.ndarray, flux: np.ndarray) -> tuple[np.ndarray, np.n
         out_r.append(float(np.median(radius[sel])))
         out_f.append(med)
         statistical = robust_sigma(f_bin) / math.sqrt(sel.sum())
+        # Add a fixed fraction of the flux in quadrature, or the bright inner bins would rule the
+        # fit.
         out_s.append(math.hypot(statistical, _PROFILE_SYSTEMATIC_FRAC * med))
     return np.array(out_r), np.array(out_f), np.array(out_s)
 
@@ -137,12 +141,14 @@ def fit_halo_profile(
         raise ValueError(f"only {r_b.size} radial bins have {_MIN_PIXELS_PER_BIN}+ usable pixels")
 
     def residuals(p: np.ndarray) -> np.ndarray:
+        # p = (log10 of the amplitude, alpha, constant offset).
         model = 10.0 ** p[0] * r_b ** (-p[1]) + p[2]
         return (model - f_b) / s_b
 
     best = None
     lower = [-3.0, ALPHA_BOUNDS[0], -20.0 * sky]
     upper = [15.0, ALPHA_BOUNDS[1], 20.0 * sky]
+    # Start from several slopes and keep the best fit. "soft_l1" gives outlying bins less pull.
     for alpha0 in (1.5, 2.5, 3.5):
         log_a0 = math.log10(max(f_b[0], 1e-3)) + alpha0 * math.log10(r_b[0])
         sol = optimize.least_squares(

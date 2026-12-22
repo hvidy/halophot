@@ -169,6 +169,7 @@ class _Selection:
         """Compute the pixel statistics of the kept cadences."""
         cadences = self.cadences
         self.stats = pixel_stats(self.obs.flux, cadences, self.glitch_level)
+        # Later cuts must leave at least this many cadences: 60, or half of a very short series.
         self.min_cadences = min(60, (cadences.size - 1) // 2)
         self.removed["no_data"] = ~self.stats.has_data
         if not np.any(self.stats.has_data & ~self.removed["outside_aperture"]):
@@ -429,6 +430,7 @@ def _find_saturation(s: _Selection) -> None:
         )
         if s.drop_if_enough_remain("glare", glare):
             s.measure_pixels("glare-cleaned")
+        # The well fills with star and sky together. The 99th percentile passes over rare spikes.
         peak = percentile_image(obs.flux, s.cadences, 99.0, add_sky=obs.sky_to_restore)
         core = np.isfinite(peak) & (peak >= level)
     s.saturated_core = core
@@ -452,6 +454,7 @@ def _find_halo(s: _Selection) -> None:
     if obs.wcs is not None and obs.target_coord is not None:
         col, row = obs.wcs.celestial.world_to_pixel(obs.target_coord)
         position = float(row), float(col)
+    # Pixels whose flux is not simply the star's halo must not be used in the fit of the profile.
     not_measurable = (
         s.removed["outside_aperture"]
         | s.removed["no_data"]
@@ -493,6 +496,7 @@ def _remove_beyond_halo(s: _Selection) -> None:
 
 def _remove_below_minflux(s: _Selection) -> None:
     """Remove pixels that fall below ``minflux`` in any cadence (1% once the sky is subtracted)."""
+    # Once the sky is subtracted, noise alone can take a faint pixel below minflux now and then.
     allowed = s.stats.n_finite // 100 if s.obs.background_subtracted else 0
     s.removed["below_minflux"] = s.stats.has_data & (s.stats.n_low > allowed)
 
@@ -573,6 +577,7 @@ def _drop_glitches(s: _Selection) -> None:
             complete, clean = _complete_and_clean(s)
     if not np.any(complete):
         raise ValueError("No cadences with all-finite candidate halo pixels survived.")
+    # If too few cadences are free of glitches, ask only that every pixel is finite.
     keep = clean if np.sum(clean) >= max(2, s.min_cadences) else complete
     s.drop("glitch", s.cadences[~keep])
 
@@ -648,6 +653,7 @@ def _remove_noisy_pixels(s: _Selection, flux_err: np.ndarray | None, err_scale: 
             level = obs.sky_to_restore.read(cadences, rows, cols)
             level = nan_reduce(np.nanmedian, np.where(np.isfinite(level), level, np.nan))
             sky = np.maximum(np.nan_to_num(level, nan=0.0), 0.0)
+        # Photon noise of a rate (e-/s) measured for t seconds: sqrt(rate / t), here with t = 120 s.
         noise = np.sqrt((np.maximum(signal, 0.0) + sky) / 120.0)
         snr = np.where(noise > 0.0, signal / np.where(noise > 0.0, noise, 1.0), 0.0)
     noisy = np.zeros(s.shape, dtype=bool)

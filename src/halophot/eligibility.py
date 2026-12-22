@@ -333,6 +333,7 @@ def weight_diagnostics(
         out["ELWSTRAP"] = float(w[report.strap_mask[rows, cols]].sum())
     if report.median_image is not None and np.any(eligible):
         image = report.median_image
+        # Weight on the brightest 5% of the eligible pixels, such as diffraction spikes.
         cut = float(np.nanpercentile(image[eligible], 95.0))
         out["ELWSPIKE"] = float(w[image[rows, cols] >= cut].sum())
     if report.contaminant_fraction is not None:
@@ -340,6 +341,7 @@ def weight_diagnostics(
         flux = np.asarray(mean_flux, dtype=np.float64)
         denom = float(np.sum(w * flux))
         if denom > 0.0:
+            # Mean of phi over the light curve: each pixel counts by its share of the measured flux.
             out["ELCONT"] = float(np.sum(w * np.nan_to_num(phi) * flux) / denom)
     if report.contaminant_fraction is not None and report.target_halo is not None:
         # Realised dilution of the light curve: sum_i w_i C_i / sum_i w_i H_i, with

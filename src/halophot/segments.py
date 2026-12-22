@@ -117,6 +117,7 @@ def match_flux_scales(
     Returns the scaled light curves and the factors.
     """
     image = _reference_image(stamp, config)
+    # What the weights of each part give on one and the same image.
     levels = [float(np.sum(segment.meta["WEIGHTMAP"] * image)) for segment in segments]
     usable = [np.isfinite(level) and level > 1e-30 for level in levels]
     if not any(usable):
@@ -152,6 +153,7 @@ def _solver_cards(segments: list[HaloLightCurve]) -> dict[str, Any]:
         rank = _EXIT_SEVERITY.index(reason) if reason in _EXIT_SEVERITY else 0
         tolerance = float(meta.get("HALOKTOL", 0.0) or 0.0)
         gap = float(meta.get("HALOKKT", 0.0) or 0.0)
+        # max() then finds the worst exit reason and, among equals, the largest gap.
         return -rank, gap / tolerance if tolerance > 0.0 else 0.0
 
     metas = [segment.meta for segment in segments]

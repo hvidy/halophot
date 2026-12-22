@@ -122,17 +122,29 @@ __all__ = [
     "validate_superpixel_mode",
 ]
 
+#: Longest cadence that is accepted (s): 20-s and 2-min data.
 SUPERPIXEL_MAX_CADENCE_SEC: float = 180.0
+#: Full well of a pixel as a rate (e-/s), if neither the file nor the data give one.
 DEFAULT_TESS_FULL_WELL_RATE_E_PER_S: float = 1.0e5
+#: Saturated pixels needed to measure the full well from the data.
 MIN_PLATEAU_PIXELS: int = 10
+#: Percentile in time that shows how far the charge reaches.
 ENVELOPE_PERCENTILE: float = 99.0
+#: Saturated: above this fraction of the full well.
 SAT_WELL_FRACTION: float = 0.80
+#: No bled charge: below this fraction of the full well.
 TRAIL_LOW_WELL_FRACTION: float = 0.10
+#: The bleed ends where this many rows in a row have no bled charge ...
 E1_CONSECUTIVE_LOW_ROWS: int = 3
+#: ... and this many more rows are added, to be safe.
 E1_MARGIN_ROWS: int = 10
+#: Bled charge this close to the top or bottom of the stamp may have left it.
 EDGE_ZONE_ROWS: int = 10
+#: Rows at each end of the sum that must have no bled charge in a cadence.
 VALIDITY_END_ROWS: int = 5
+#: A column is dropped if more than this fraction of the cadences fail that test ...
 MAX_INVALID_CADENCE_FRACTION: float = 0.05
+#: ... or if fewer than this fraction are finite.
 MIN_FINITE_CADENCE_FRACTION: float = 0.85
 TESS_CCD_ROWS: int = 2048
 
@@ -450,6 +462,7 @@ def _pointing_correlations(
     pair = [series[use], pos_corr[use]]
     window = cadence_scaled_savgol_window(dt_days, window_days=0.5)
     if pair[0].size >= window:
+        # Without slow trends the correlation shows jitter, not drifts that happen to agree.
         fast = [x - savgol_filter(x, window_length=window, polyorder=2) for x in pair]
     else:
         fast = [np.diff(x) for x in pair]
@@ -471,6 +484,7 @@ def _predicted_errors(
     column[rows, col] = 1.0
 
     def error(default: float, **without: None) -> float:
+        """Median relative error with the parts of the noise in ``without`` left out."""
         part = dataclasses.replace(noise, **without)
         return _median_or(light_curve_error(part, column, norm=flux)[good], default)
 
@@ -489,6 +503,7 @@ def _predicted_errors(
         background = error(0.0, flux_err=None, smear_err=None)
     if noise.smear_err is not None:
         smear = error(0.0, flux_err=None, **no_background)
+    # With FLUX_ERR the full noise model is used, which also has the covariances between the parts.
     total = math.hypot(photon, background, smear)
     if noise.flux_err is not None:
         total = error(total)
@@ -651,6 +666,7 @@ def build_superpixel_units(
         warn_user(f"Skipping saturated column(s) {several} with multiple saturated runs.")
 
     invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
+    # A cadence is lost if a sum is not finite (glitch) or charge may have left it (invalid).
     glitch[good[not_finite]] = True
     invalid[good[not_valid & ~not_finite]] = True
     offered = [unit for unit in units if unit.offered]
@@ -741,6 +757,7 @@ def _scaled_start(w_init: np.ndarray, scales: np.ndarray) -> np.ndarray:
         raise ValueError("w_init_phys must be finite and non-negative.")
     if float(np.sum(w_init)) <= 0.0:
         raise ValueError("w_init_phys must have a positive sum.")
+    # A row divided by its mean needs a weight that is larger by the same factor.
     start = w_init * scales
     if float(np.sum(start)) <= 0.0:
         raise ValueError("Scaled initial weights must have a positive sum.")
@@ -794,6 +811,9 @@ def solve_in_contribution_space(
             gap_tol=float(config.gap_tol),
         )
 
+    # The smoothing is epsilon times the typical step of the starting light curve, and scaling the
+    # rows changes that light curve. So find the epsilon that gives the smoothing of the original
+    # rows.
     wanted, per_epsilon = smoothing(design, float(config.epsilon)), smoothing(scaled, 1.0)
     epsilon = float(config.epsilon)
     if wanted > 0.0 and per_epsilon > 0.0:

@@ -66,6 +66,7 @@ def _struck_pixels(
     A hit rises above the mean of its neighbours in time by 10 sigma, 120 e-/s and 25%, while
     fewer than 25% of the pixels rise by 4 sigma. So a flare or an eclipse is never a hit.
     """
+    # A steady trend cancels in this difference; a hit of one cadence does not.
     rise = now - 0.5 * (before + after)
     neighbours = np.maximum(np.abs(before), np.abs(after))
     with np.errstate(invalid="ignore"):
@@ -89,6 +90,7 @@ def _single_and_split(contiguous: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     n = contiguous.size + 1
     single, split = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
     single[1:-1] = contiguous[:-1] & contiguous[1:]
+    # A pair of cadences needs a neighbour on each side.
     split[1:-2] = contiguous[:-2] & contiguous[1:-1] & contiguous[2:]
     return single, split
 
@@ -144,8 +146,8 @@ def cosmic_ray_cadences(
 ) -> np.ndarray:
     """Which of ``cadences`` are dominated by a cosmic ray in the pixels ``(rows, cols)``.
 
-    Dropping every hit could lose up to 60% of the data, so only hits that add more than 1% of the median stamp flux
-    count, and at most the strongest 3% of the cadences.
+    Dropping every hit could lose up to 60% of the data, so only hits that add more than 1% of
+    the median stamp flux count, and at most the strongest 3% of the cadences.
     """
     hit, impulse, stamp_flux = _scan_for_hits(obs, cadences, rows, cols)
     dominated = np.zeros(cadences.size, dtype=bool)
@@ -253,6 +255,7 @@ def repair_cosmic_rays(pixels: np.ndarray, times: np.ndarray, dt_days: float) ->
             if t.size == 0:
                 continue
             before, after = pixels[:, t - 1], pixels[:, t + width]
+            # Both cadences of a split hit must stand out, so test the fainter one.
             now = np.minimum(pixels[:, t], pixels[:, t + width - 1])
             struck = _struck_pixels(before.T, now.T, after.T, noise)[0].T
             pixel, column = np.nonzero(struck)
@@ -265,6 +268,8 @@ def repair_cosmic_rays(pixels: np.ndarray, times: np.ndarray, dt_days: float) ->
                 else:
                     line = before + (k + 1.0) * ((after - before) / 3.0)
                 pixels[:, t + k] = np.where(struck, line, pixels[:, t + k])
+                # The same line, written as near * before + far * after: noise.py needs these
+                # factors.
                 near, far = (width - k) / (width + 1.0), (k + 1.0) / (width + 1.0)
                 found.append(
                     PixelRepairs(pixel, first + k, first - 1, first + width, near * one, far * one)

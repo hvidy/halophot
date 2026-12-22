@@ -130,6 +130,7 @@ def _centroid(
         x_scale=[1.0, 1.0, flux0, noise],
     )
     flux = float(fit.x[2])
+    # flux / (2 pi sigma^2) is the height of the fitted Gaussian; compare that with the noise.
     if not fit.success or flux < _MIN_SNR * noise * 2.0 * math.pi * sigma**2:
         return None
     return float(fit.x[0]) + r0, float(fit.x[1]) + c0, flux
@@ -205,6 +206,8 @@ def register_catalogue(
     # flux, relative to the other stars, is not a clean registration point.
     ratio = stars[:, 6]
     keep = np.abs(np.log(ratio / np.median(ratio))) < math.log(_MAX_FLUX_FACTOR)
+    # Along the long axis fit a shift, and on a long stamp also a change of scale. Along the short
+    # axis take the median shift.
     design = np.ones((len(stars), 1))
     if max(shape) >= _SCALE_MIN_LENGTH:
         design = np.column_stack([design, predicted[:, long] - 0.5 * (shape[long] - 1)])
@@ -318,6 +321,7 @@ def predict_contaminant_terms(
             flux = flux + ratio[sl, None, None] * profile.wing(np.sqrt(r2))
         total += np.sum(flux, axis=0)
         if variability is not None:
+            # Different stars vary independently, so their squares add.
             var_sq += np.einsum("j,jyx->yx", np.square(variability[sl]), np.square(flux))
     return total, var_sq
 
@@ -516,6 +520,8 @@ def cut_contaminants(
     stars, core = _place_stars(halo, stars, saturated, detector, config)
     rate = detector.count_rate(stars.mag)
     per_star = config.contaminant_rule == "per_star"
+    # The first halo fit still contains the light of other stars. Predict that light, subtract it
+    # and fit the halo again; do so twice, then predict once more.
     for step in range(3):
         flux, variable_flux_sq = predict_contaminant_terms(
             stars.col,
@@ -554,6 +560,7 @@ def cut_contaminants(
     if not per_star:
         limit = float(config.contaminant_tolerance)
         return ContaminantCut(contaminated=phi > limit, psi=None, dilution_limit=limit, **result)
+    # psi is like phi, but counts only the part of the light that is expected to vary.
     psi = contaminant_fraction(np.sqrt(variable_flux_sq), image, target_halo)
     sigma_phot, source = _photon_noise(halo, config, exposure_s)
     dilution_limit = float(config.dilution_limit)

@@ -24,6 +24,8 @@ def make_flux(weights, pixelvector):
     return normalized_flux(logits_to_weights(weights), pixelvector)
 
 
+# Version 1 added up the steps; halophot.objectives takes their mean. So multiply by the number of
+# steps. With eps = 1e-12 the smoothed |x| is |x| for all practical purposes.
 def _tv_w(w, lag, pixelvector):
     flux = normalized_flux(w, pixelvector)
     return float(max(flux.shape[0] - lag, 1)) * _tv_o1(flux, lag=lag, eps=1e-12)

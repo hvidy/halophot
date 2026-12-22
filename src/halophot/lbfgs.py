@@ -31,7 +31,11 @@ def _simplex_kkt_weights(
     p_bar: jax.Array | None,
     p_rms: jax.Array | None,
 ) -> jax.Array:
-    """Return continuous per-coordinate brightness scaling factors for simplex KKT violations."""
+    """Factor for each pixel that makes the optimality test equally strict for faint pixels.
+
+    The gradient of a faint pixel is small because its flux is small. The factor is the mean
+    flux of the light curve over that of the pixel (its rms, ``p_rms``), and never below 1.
+    """
     if p_bar is None:
         return jnp.ones_like(w)
     r_bar = jnp.dot(w, p_bar)
@@ -48,19 +52,16 @@ def _simplex_logit_grad_and_kkt(
     p_bar: jax.Array | None = None,
     p_rms: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute preconditioned softmax-logit gradient and brightness-invariant simplex KKT gap.
+    """Gradient with respect to the scaled logits, and how far the weights are from optimal.
 
-    For ``u = u_start + scale * xi`` and ``w = logits_to_weights(u)``, subtracting
-    ``mean(u)`` inside ``logits_to_weights`` is translation-invariant, so the
-    softmax chain rule gives ``g_xi = scale * w * (g_w - <w, g_w>)``. Weighting
-    coordinate violations ``<w, g_w> - g_{w,i}`` by ``max(1, R_bar(w) / P_rms_i)``
-    (falling back to ``P_bar_i`` when ``p_rms`` is omitted) makes ``gap_KKT(w)``
-    continuous across ``P_bar_i = 0`` and brightness-scale invariant on faint
-    complementary PSF-wing pixels while preserving the exact KKT zero set on
-    ``Delta^{M-1}``.
+    ``gw`` is the gradient with respect to the weights ``w``. The second number, the KKT gap,
+    is zero at the minimum.
     """
     w_dot_gw = jnp.dot(w, gw)
+    # Chain rule through the softmax: dF/du_i = w_i (gw_i - sum_j w_j gw_j).
     g_xi = scale * w * (gw - w_dot_gw)
+    # At the minimum gw_i is equal to <w, gw> in every pixel with weight, and not smaller in the
+    # others. A positive value here means that the pixel deserves more weight.
     viol = w_dot_gw - gw
     kkt_weight = _simplex_kkt_weights(w, p_bar, p_rms)
     kkt_gap = jnp.maximum(jnp.max(kkt_weight * viol), 0.0)
@@ -73,7 +74,7 @@ def _simplex_ref_kkt0(
     p_bar: jax.Array | None,
     p_rms: jax.Array | None,
 ) -> jax.Array:
-    """Compute initial brightness-invariant simplex KKT reference scale at ``w0``."""
+    """The KKT gap at the starting weights, from which the tolerance is set."""
     viol0 = jnp.dot(w0, gw0) - gw0
     ref_weight0 = _simplex_kkt_weights(w0, p_bar, p_rms)
     return jnp.maximum(jnp.max(ref_weight0 * viol0), 0.0)
@@ -87,7 +88,12 @@ def _lbfgs_two_loop_direction(
     head: jax.Array,
     count: jax.Array,
 ) -> jax.Array:
-    """Compute ``-H_k g`` via standard two-loop L-BFGS with unmodified ``(s^T y) / ||y||^2``."""
+    """The L-BFGS direction: minus the approximate inverse Hessian times the gradient ``g``.
+
+    This is the two-loop recursion of Nocedal & Wright (Numerical Optimization, algorithm
+    7.4). The last steps ``s``, gradient changes ``y`` and ``rho = 1 / (s . y)`` sit in ring
+    buffers: the newest pair is in slot ``head - 1``, and ``count`` slots are filled.
+    """
     m = s_buf.shape[0]
 
     def _first_loop(j: int, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
@@ -102,6 +108,7 @@ def _lbfgs_two_loop_direction(
     last = jnp.mod(head - 1, m)
     sy = jnp.dot(s_buf[last], y_buf[last])
     yy = jnp.dot(y_buf[last], y_buf[last])
+    # First guess of the inverse Hessian: a multiple of the identity from the newest pair.
     gamma = jnp.where((count > 0) & (sy > 0.0) & (yy > 0.0), sy / jnp.maximum(yy, 1e-300), 1.0)
 
     def _second_loop(t: int, r_curr: jax.Array) -> jax.Array:
@@ -115,32 +122,35 @@ def _lbfgs_two_loop_direction(
 
 
 class _LBFGSState(NamedTuple):
-    """Named carry state for the trust-capped simplex L-BFGS ``jax.lax.while_loop``."""
+    """Everything that one iteration passes on to the next."""
 
-    xi: jax.Array
-    w: jax.Array
-    v: jax.Array
-    gw: jax.Array
-    g: jax.Array
-    s_buf: jax.Array
-    y_buf: jax.Array
-    rho_buf: jax.Array
-    head: jax.Array
-    count: jax.Array
-    prev_du: jax.Array
-    n_lifts: jax.Array
-    best_xi: jax.Array
+    xi: jax.Array  # the variable of the solver: logits = u_base + scale * xi
+    w: jax.Array  # pixel weights
+    v: jax.Array  # value of the objective
+    gw: jax.Array  # its gradient with respect to the weights
+    g: jax.Array  # its gradient with respect to xi
+    s_buf: jax.Array  # the last steps in xi
+    y_buf: jax.Array  # the last changes of the gradient g
+    rho_buf: jax.Array  # 1 / (s . y) of each pair
+    head: jax.Array  # slot of these buffers to fill next
+    count: jax.Array  # number of slots filled
+    prev_du: jax.Array  # largest change of a logit in the last step
+    n_lifts: jax.Array  # number of lifts made so far
+    best_xi: jax.Array  # the best point so far, and its value
     best_v: jax.Array
-    consec: jax.Array
-    step: jax.Array
-    converged: jax.Array
+    consec: jax.Array  # number of steps in a row that gained almost nothing
+    step: jax.Array  # number of iterations
+    converged: jax.Array  # stopped by one of the three exits in _evaluate_simplex_convergence
     failed: jax.Array
-    exit_code: jax.Array = jnp.int32(0)
-    lift_streak: jax.Array = jnp.int32(0)
+    exit_code: jax.Array = jnp.int32(0)  # see optimise._EXIT_CODES
+    lift_streak: jax.Array = jnp.int32(0)  # iterations since the last lift
 
 
 class _StepProposal(NamedTuple):
-    """Candidate quasi-Newton and steepest-descent directions with trust-capped step bounds."""
+    """The direction to try first (``p_init``), and steepest descent (``_sd``) in case it fails.
+
+    Each has its slope, its first step length ``alpha0`` and its longest ``alpha_max``.
+    """
 
     p_init: jax.Array
     slope_init: jax.Array
@@ -154,7 +164,7 @@ class _StepProposal(NamedTuple):
 
 
 class _LineSearchOutcome(NamedTuple):
-    """Result of Strong-Wolfe zoom line search with steepest-descent fallback."""
+    """Where the line search ended; ``was_capped`` if it was stopped by the limit on the step."""
 
     xi: jax.Array
     v: jax.Array
@@ -173,7 +183,11 @@ def _suppressed_kkt_violations(
     kkt_tol: jax.Array,
     supp_thresh: float | jax.Array,
 ) -> jax.Array:
-    """Return boolean mask of suppressed coordinates violating ``kkt_tol``."""
+    """Pixels with almost no weight that, according to the gradient, should have some.
+
+    The gradient with respect to a logit is proportional to the weight, so the ordinary steps
+    hardly move these pixels.
+    """
     w_kkt = _simplex_kkt_weights(w, p_bar, p_rms)
     eff_viol = w_kkt * (jnp.dot(w, gw) - gw)
     return (w < supp_thresh) & (eff_viol > kkt_tol)
@@ -193,7 +207,12 @@ def _lift_suppressed_logits(
     c1: float = 1e-4,
     max_ls: int = 48,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Monotone Armijo Frank-Wolfe lift directly on ``violating`` logits without gauge jumps."""
+    """Give the ``violating`` pixels some weight, if that lowers the objective.
+
+    A fraction ``beta`` of all the weight moves to them, in proportion to their violation;
+    ``beta`` is halved until the objective falls enough. Returns the logits, the weights, the
+    objective, and whether it worked.
+    """
     w_kkt = _simplex_kkt_weights(w_curr, p_bar, p_rms)
     raw_res = w_kkt * (jnp.dot(w_curr, gw_curr) - gw_curr)
     eff_dir = jnp.where(violating, jnp.maximum(raw_res, 0.0), 0.0)
@@ -224,6 +243,8 @@ def _lift_suppressed_logits(
     b_fin, w_fin, v_fin, ok_fin, _ = jax.lax.while_loop(
         _cond, _step, (b0, w_try0, v_try0, ok0, jnp.int32(0))
     )
+    # Logits that give exactly the weights w_fin: the lifted pixels are set, and all others shift by
+    # log(1 - beta).
     log_z = jax.nn.logsumexp(u_curr)
     u_nonviol = u_curr + jnp.log1p(-jnp.clip(b_fin, 0.0, 1.0 - 1e-15))
     u_viol = log_z + jnp.log(jnp.maximum(w_fin, jnp.finfo(u_curr.dtype).tiny))
@@ -245,7 +266,11 @@ def _strong_wolfe_zoom(
     c2: float | jax.Array = 0.9,
     max_zoom: int = 52,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Nocedal & Wright Algorithm 3.6 zoom with safeguarded quadratic/bisection interpolation."""
+    """Narrow a bracket until the step is good (Nocedal & Wright, algorithm 3.6).
+
+    ``lo`` is the best end of the bracket so far and ``hi`` the other one. If no step meets
+    both conditions, the best one that lowers the objective enough is returned.
+    """
     z0 = jnp.asarray(0.0, dtype=v0.dtype)
     best_a0 = jnp.where(v_lo0 <= v0, a_lo0, z0)
     best_v0 = jnp.where(v_lo0 <= v0, v_lo0, v0)
@@ -263,12 +288,16 @@ def _strong_wolfe_zoom(
         alo, ahi, vlo, glo, vhi, ba, bv, h_ok, _, k = c
         da = ahi - alo
         denom = 2.0 * (vhi - vlo - glo * da)
+        # Minimum of the parabola through both ends. Use it if it lies in the middle 80% of the
+        # bracket, else take the midpoint.
         a_quad = alo - (glo * da * da) / jnp.where(jnp.abs(denom) > 1e-300, denom, 1.0)
         lo_b = jnp.minimum(alo, ahi) + 0.1 * jnp.abs(da)
         hi_b = jnp.maximum(alo, ahi) - 0.1 * jnp.abs(da)
         in_box = jnp.isfinite(a_quad) & (a_quad >= lo_b) & (a_quad <= hi_b)
         aj = jnp.where((jnp.abs(denom) > 1e-30) & in_box, a_quad, 0.5 * (alo + ahi))
         vj, gj = vg_dir(aj)
+        # arm: the objective falls enough (Armijo). sw: the slope is also flat enough (strong
+        # Wolfe).
         arm = jnp.isfinite(vj) & jnp.isfinite(gj) & (vj <= v0 + c1 * aj * g0_dir)
         higher = (~arm) | (vj >= vlo)
         sw = arm & (jnp.abs(gj) <= -c2 * g0_dir)
@@ -299,7 +328,11 @@ def _strong_wolfe_line_search(
     c2: float | jax.Array = 0.9,
     max_bracket: int = 12,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Nocedal & Wright Algorithm 3.5 Strong-Wolfe line search with trust cap ``alpha_max``."""
+    """Find a good step along ``p`` (Nocedal & Wright, algorithm 3.5), at most ``alpha_max``.
+
+    A good step lowers the objective enough (``c1``) and ends where the slope is much flatter
+    (``c2``).
+    """
 
     def _vg_dir(a: jax.Array) -> tuple[jax.Array, jax.Array]:
         vt, gt = vg_xi(xi + a * p)
@@ -307,6 +340,8 @@ def _strong_wolfe_line_search(
 
     z = jnp.asarray(0.0, dtype=xi.dtype)
     amax = jnp.maximum(alpha0, alpha_max)
+    # Last step (length, value, slope), next length, done, zoom needed, the bracket (lo, hi, value
+    # and slope at lo, value at hi), the answer (length, value, usable), counter.
     c0 = (
         z, v0, slope, alpha0, alpha0 <= 0.0, jnp.bool_(False),
         z, alpha0, v0, slope, v0, z, v0, jnp.bool_(False), jnp.int32(0),
@@ -319,6 +354,7 @@ def _strong_wolfe_line_search(
         ap, vp, gp, ac, _, _, _, _, _, _, _, _, _, _, k = c
         vc, gc = _vg_dir(ac)
         arm = jnp.isfinite(vc) & jnp.isfinite(gc) & (vc <= v0 + c1 * ac * slope)
+        # Lengthen the step until it is good, or until it is too long and the minimum is bracketed.
         bad = (~arm) | ((k > 0) & (vc >= vp))
         sw = (~bad) & (jnp.abs(gc) <= -c2 * slope)
         pos_g = (~bad) & (~sw) & (gc >= 0.0)
@@ -351,13 +387,15 @@ def _propose_search_step(
     du_max: float,
     supp_thresh: float,
 ) -> _StepProposal:
-    """Compute trust-capped two-loop L-BFGS and ``||g||_inf``-normalized steepest-descent steps."""
+    """The L-BFGS and the steepest-descent direction, and how far each may go."""
     p_qn = _lbfgs_two_loop_direction(
         state.g, state.s_buf, state.y_buf, state.rho_buf, state.head, state.count
     )
     slope_qn = jnp.dot(state.g, p_qn)
     use_qn = (state.count > 0) & jnp.all(jnp.isfinite(p_qn)) & (slope_qn < 0.0)
 
+    # Steepest descent. The first step may change a logit by du_max, later ones by about as much as
+    # the last step did.
     g_inf = jnp.max(jnp.abs(state.g))
     has_grad = g_inf > 0.0
     g_unit = jnp.where(has_grad, state.g / jnp.where(has_grad, g_inf, 1.0), 0.0)
@@ -375,6 +413,8 @@ def _propose_search_step(
     amax_sd = jnp.where(can_sd, du_max / jnp.maximum(du_sd, 1e-30), 0.0)
 
     du_vec = scale * p_qn
+    # A common shift of the logits does nothing, so measure the change from its weighted mean. A
+    # pixel with almost no weight that goes further down does not count.
     du_centered = du_vec - jnp.dot(state.w, du_vec)
     du_qn = jnp.max(
         jnp.where((state.w >= supp_thresh) | (du_centered > 0.0), jnp.abs(du_centered), 0.0)
@@ -399,7 +439,8 @@ def _line_search_with_sd_fallback(
     state: _LBFGSState,
     proposal: _StepProposal,
 ) -> _LineSearchOutcome:
-    """Run Strong-Wolfe zoom line search along ``p_init`` with steepest-descent fallback."""
+    """Search along the first direction and, if L-BFGS finds nothing there, along the gradient."""
+    # Customary values: an L-BFGS step is usually good as it is, a gradient step needs more care.
     c2_init = jnp.where(proposal.use_qn, 0.9, 0.1)
     xi_1, v_1, ok_1, cap_1 = _strong_wolfe_line_search(
         vg_xi, state.xi, state.v, proposal.p_init, proposal.slope_init,
@@ -444,18 +485,25 @@ def _maybe_lift_stalled_coords(
     memory_size: int,
     max_lifts: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Run a monotone Frank-Wolfe lift on suppressed coords without wiping secant history."""
+    """Lift the pixels with almost no weight, if it is time to try and if it helps.
+
+    Returns the point to go to, whether it is usable, the number of lifts so far, whether this
+    was a lift, and the iterations since the last one.
+    """
+    # Up to max_lifts lifts, and 3 more if the steps have become tiny while a pixel still waits.
     in_budget = state.n_lifts < max_lifts
     stalled_unfreeze = (
         (max_lifts > 0) & (state.n_lifts < max_lifts + 3) & ls_out.ok
         & (~ls_out.was_capped) & (state.consec >= 2) & jnp.any(strict_viol)
     )
+    # The first half of the lifts also takes pixels with up to a tenth of the average weight.
     use_wide = (state.n_lifts < max_lifts // 2) & (~stalled_unfreeze)
     eff_supp = jnp.where(use_wide, 1e-1 / m_float, supp_thresh)
     eff_viol = _suppressed_kkt_violations(
         state.w, state.gw, p_bar=p_bar, p_rms=p_rms, kkt_tol=kkt_tol, supp_thresh=eff_supp
     )
     v_ls = jnp.where(ls_out.ok, ls_out.v, state.v)
+    # Try when the line search has failed, or when L-BFGS has had 2 memory lengths to settle.
     ready = (~ls_out.ok) | ((~ls_out.was_capped) & (state.lift_streak >= 2 * memory_size))
     try_lift = ready & (in_budget | stalled_unfreeze) & jnp.any(eff_viol)
 
@@ -492,7 +540,7 @@ def _accept_candidate_step(
     p_bar: jax.Array | None,
     p_rms: jax.Array | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Evaluate candidate weights/gradients and guard against non-finite trials."""
+    """Evaluate the objective at the new point; stay at the old one if anything is not finite."""
     w_cand = logits_to_weights(u_base + scale * xi_cand)
     v_cand, gw_cand = vg_w(w_cand)
     g_cand, _ = _simplex_logit_grad_and_kkt(w_cand, gw_cand, scale, p_bar=p_bar, p_rms=p_rms)
@@ -519,8 +567,9 @@ def _update_secant_ring_buffer(
     memory_size: int,
     tiny_val: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Push ``(s_k, y_k)`` onto the L-BFGS ring buffer whenever positive curvature holds."""
+    """Remember the step ``s_k`` and the change of the gradient ``y_k``, if they are usable."""
     sy = jnp.dot(s_k, y_k)
+    # Only pairs with s . y > 0 keep the approximate Hessian positive definite.
     curv_ok = (
         finite_step
         & (sy > 1e-12 * jnp.linalg.norm(s_k) * jnp.linalg.norm(y_k))
@@ -554,7 +603,16 @@ def _evaluate_simplex_convergence(
     finite_step: jax.Array,
     was_capped: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Evaluate ``maxiter``-independent simplex KKT optimality and linear-``rtol`` stagnation."""
+    """Decide whether to stop.
+
+    1. ``kkt_ok``: the best point so far passes the optimality test. Only this is reported as
+       converged.
+    2. ``stag_ok``: after at least 25 iterations, six in a row gained almost nothing, the
+       gradient is small and no pixel waits to be lifted.
+    3. ``ls_min_ok``: the line search failed at the best point, where the gradient is small.
+
+    If the line search fails anywhere else the solver has failed.
+    """
     _, kkt_next = _simplex_logit_grad_and_kkt(
         w_next, gw_next, scale, p_bar=p_bar, p_rms=p_rms
     )
@@ -601,7 +659,10 @@ def _anchor_cold_kkt_scale(
     p_rms: jax.Array | None,
     u_ref: jax.Array | None,
 ) -> jax.Array:
-    """Anchor ``kkt_scale0`` strictly to ``u_ref`` cold start whenever ``u_ref`` is supplied."""
+    """The scale for the tolerance, from the standard start ``u_ref`` if that is given.
+
+    A fit that starts near the minimum would otherwise get a much stricter tolerance.
+    """
     if u_ref is not None:
         w_cold = logits_to_weights(u_ref - jnp.mean(u_ref))
         v_cold, gw_cold = vg_w(w_cold)
@@ -625,7 +686,7 @@ def _init_simplex_lbfgs_state(
     p_rms: jax.Array | None,
     u_ref: jax.Array | None,
 ) -> tuple[jax.Array, jax.Array, _LBFGSState]:
-    """Anchor ``w_init``-invariant KKT tolerance, lift vertex starts, and build state 0."""
+    """Set the tolerance, lift pixels that start with almost no weight, make the first state."""
     tiny_val = jnp.finfo(u_start.dtype).tiny
     u_init_c = u_start - jnp.mean(u_start)
     w_raw = logits_to_weights(u_init_c)
@@ -686,9 +747,15 @@ def _run_simplex_lbfgs_loop(
     u_ref: jax.Array | None = None,
     return_exit_code: bool = False,
 ) -> Any:
-    """Run trust-capped two-loop L-BFGS with Strong-Wolfe zoom line search and KKT stopping."""
+    """Minimise ``eval_weights`` over the pixel weights, starting from the logits ``u_start``.
+
+    ``scale`` is the preconditioner, ``p_bar`` and ``p_rms`` are the mean and rms flux of the
+    pixels, and ``u_ref`` the standard starting logits. Returns the logits, the weights, the
+    first and last value of the objective, whether it converged and the number of iterations.
+    """
     vg_w = jax.value_and_grad(eval_weights)
     m_float = float(max(u_start.shape[0], 1))
+    # "Almost no weight": below 1e-4 of the average weight.
     supp_thresh = 1e-4 / m_float
     tiny_val = jnp.finfo(u_start.dtype).tiny
     ftol = jnp.maximum(30.0 * rtol, 1e-14)
@@ -725,6 +792,7 @@ def _run_simplex_lbfgs_loop(
             state, vg_w, u_base, scale, xi_cand, step_ok, p_bar, p_rms
         )
         s_k = xi_n - state.xi
+        # How far the logits moved, measured as in _propose_search_step.
         du_sk = scale * s_k - jnp.dot(state.w, scale * s_k)
         step_du = jnp.max(jnp.where((state.w >= supp_thresh) | (du_sk > 0.0), jnp.abs(du_sk), 0.0))
         pdu_n = jnp.where(fin_step & (step_du > 0.0), jnp.minimum(du_max, step_du), state.prev_du)
@@ -752,6 +820,7 @@ def _run_simplex_lbfgs_loop(
         )
 
     final_state = jax.lax.while_loop(_cond, _body, state0)
+    # Return the best point visited, which need not be the last.
     use_best = jnp.isfinite(final_state.best_v) & (final_state.best_v <= v0)
     final_xi = jnp.where(use_best, final_state.best_xi, state0.xi)
     final_v = jnp.where(use_best, final_state.best_v, v0)

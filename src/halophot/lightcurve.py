@@ -367,6 +367,7 @@ def _centroids(
     """
     rows, cols = inputs.every_pixel()
     weights = weightmap[rows, cols]
+    # The first in_units pixels belong to summed columns, the rest are halo pixels.
     in_units = rows.size - inputs.rows.size
     x = float(tpf_attribute(stamp.tpf, "column", 0) or 0) + cols
     y = float(tpf_attribute(stamp.tpf, "row", 0) or 0) + rows
@@ -405,6 +406,7 @@ def _flux_error(stamp: Stamp, inputs: _Inputs, weightmap: np.ndarray, norm: floa
     if stamp.noise is None:
         return error
     rows, cols = inputs.every_pixel()
+    # The shot noise of a mended pixel belongs to its mended flux, without the cosmic ray.
     mean_rates = np.mean(inputs.pixels, axis=1) if inputs.any_repaired else None
     noise = _noise_with_fallback(stamp, inputs.cadences, rows, cols, mean_rates)
     repairs = None
@@ -546,6 +548,7 @@ def _light_curve(
     )
     if report is not None:
         excess = float(report.scatter_factor)
+        # The measured scatter may raise the error, never lower it.
         excess = max(excess, 1.0) if np.isfinite(excess) else 1.0
         lc["flux_err_empirical"] = with_unit(flux_err * excess)
     return lc

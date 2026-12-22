@@ -150,12 +150,16 @@ def classify_gaia(
     snr = np.where(np.isfinite(poe), poe, plx / np.where(plx_err > 0, plx_err, np.nan))
     has_plx = (plx > 0) & (snr >= 5.0) & np.isfinite(bp_rp)
     with np.errstate(invalid="ignore", divide="ignore"):
+        # Absolute magnitude from a parallax in mas: M = m + 5 log10(parallax) - 10, no extinction.
         abs_g = g_mag + 5.0 * np.log10(np.clip(plx, 1e-6, None)) - 10.0
     d_ms = abs_g - np.interp(np.where(np.isfinite(bp_rp), bp_rp, 0.0), _MS[:, 0], _MS[:, 1])
+    # Giants are red and lie at least 1 mag above the main sequence (1.5 mag for the reddest).
     giant = has_plx & (bp_rp >= 0.7) & (d_ms <= -1.0) & ~((bp_rp >= 1.8) & (d_ms > -1.5))
+    # Colours of delta Scuti and gamma Doradus stars, not far below the main sequence.
     strip = has_plx & ~giant & (bp_rp >= 0.2) & (bp_rp <= 0.75) & (d_ms <= 1.0)
     logg, teff = _numbers(gaia, "logg_gspphot"), _numbers(gaia, "teff_gspphot")
     with np.errstate(invalid="ignore"):
+        # Scaling relation: nu_max goes as g / sqrt(Teff).
         numax = _NUMAX_SUN_UHZ * 10.0 ** (logg - _LOGG_SUN) * (teff / _TEFF_SUN) ** -0.5
     if band_uhz is None:
         in_band = np.ones(n, dtype=bool)
@@ -185,6 +189,7 @@ def read_gaia_sources(
         years = float(epoch_jyear) - GAIA_EPOCH
         pm_ra = np.nan_to_num(_numbers(table, "pmra"))
         pm_dec = np.nan_to_num(_numbers(table, "pmdec"))
+        # The pmra of Gaia includes cos(dec). There are 3.6e6 mas in a degree.
         ra = ra + pm_ra / np.cos(np.deg2rad(dec)) * years / 3.6e6
         dec = dec + pm_dec * years / 3.6e6
     return GaiaSources(

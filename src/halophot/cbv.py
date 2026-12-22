@@ -53,6 +53,7 @@ def build_ensemble_cbvs(flux_matrix: np.ndarray, *, n_components: int = 4) -> np
     z = np.where(np.isfinite(z), z, cad_med[None, :])
     z -= np.mean(z, axis=1, keepdims=True)
 
+    # The rows of vt are the time series that the stars share, strongest first.
     _, s_vals, vt = np.linalg.svd(z, full_matrices=False)
     tol = s_vals[0] * max(z.shape) * np.finfo(np.float64).eps if s_vals.size else 0.0
     k_eff = min(int(n_components), int(np.sum(s_vals > tol)))
@@ -239,6 +240,7 @@ def cotrend_lightcurve(
     beta_cbv = beta[1:]
     basis_ok = np.all(np.isfinite(basis), axis=0)
     systematic = np.where(basis_ok[None, :], basis, 0.0).T @ beta_cbv
+    # Remove only the shape of the systematic, not the level of the flux.
     systematic -= np.median(systematic[valid])
     systematic[~basis_ok] = 0.0  # CBV gaps: leave the flux uncorrected rather than NaN
     lc_out = lc.copy()

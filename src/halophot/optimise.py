@@ -245,7 +245,11 @@ def _estimate_initial_scale(
     obj_name: str,
     lag: int,
 ) -> float:
-    """Compute characteristic scale ``b_hat = max(median(|df_init|), 1e-30)`` with no floor bias."""
+    """The typical size of what the objective adds up, in the starting light curve ``f0``.
+
+    That is the median ``|step|`` or ``|second difference|``, or for ``"owl"`` the standard
+    deviation.
+    """
     if obj_name == "owl":
         val = float(np.std(f0))
     elif obj_name == "tv_o2" and 2 * lag < f0.shape[0]:
@@ -268,7 +272,11 @@ def _compute_diag_scale(
     step_mask: np.ndarray,
     lag: int,
 ) -> np.ndarray:
-    """Compute O(M) diagonal pixel-scale preconditioning weights on simplex logits."""
+    """How far to move the logit of each pixel for a unit step of the solver (preconditioning).
+
+    A pixel whose own steps differ much from those of the light curve changes the objective
+    quickly, and gets a small value; a quiet or faint one gets a large value. The median is 1.
+    """
     m_pix = max(pixels.shape[0], 1)
     if w0 is not None:
         w_arr = np.asarray(w0, dtype=np.float64)
@@ -293,6 +301,7 @@ def _compute_diag_scale(
 
     if lag < pixels.shape[1] and np.any(step_mask):
         df0 = f0[lag:] - f0[:-lag]
+        # Change of the steps of the light curve when a little weight moves to this pixel.
         dp = (p_eff[:, lag:] - p_eff[:, :-lag]) - df0[None, :]
         dp_valid = dp[:, step_mask]
     else:
@@ -379,7 +388,9 @@ def _compute_charbonnier_eps_eff(
     epsilon: float,
     gap_tol: float,
 ) -> float:
-    """The smoothing of ``|step|`` in flux units: ``epsilon`` times the typical starting step.
+    """The smoothing of ``|step|``: ``epsilon`` times the typical step of the starting light curve.
+
+    Its unit is that of the unit-mean light curve.
 
     It is measured once, with the default starting weights on every cadence, so that all the
     passes of one fit minimise the same function.
@@ -494,6 +505,7 @@ def _solve_single_pass(
     u_final, w_opt, loss_init, loss_final, _, n_steps, code, kkt_tol = run(u_start, u_cold, scale)
     _, gradient = jax.value_and_grad(score)(w_opt)
     _, kkt_gap = _simplex_logit_grad_and_kkt(w_opt, gradient, scale, p_bar=p_bar, p_rms=p_rms)
+    # Frank-Wolfe gap: to first order, the most that moving all the weight to one pixel could gain.
     fw_gap = jnp.maximum(jnp.max(jnp.dot(w_opt, gradient) - gradient), 0.0)
     diagnostics = SolverDiagnostics(
         exit_reason=_EXIT_CODES[int(code)] if np.isfinite(float(loss_final)) else "failed",
@@ -550,8 +562,9 @@ def _partition_orbit_blocks(
     k_eff: int,
     min_req: int,
 ) -> list[np.ndarray]:
-    """Split active cadence indices into ``k_eff`` blocks respecting major orbit gaps."""
+    """Split the cadences into ``k_eff`` blocks that do not straddle the gaps between orbits."""
     n_valid = times_valid.shape[0]
+    # A gap of more than a quarter of a day, and 10 cadences, separates two orbits.
     gap_thresh = max(10.0 * dt_nom, 0.25)
     breaks = np.flatnonzero(np.diff(times_valid) > gap_thresh) + 1
     if breaks.size == 0:
@@ -563,6 +576,7 @@ def _partition_orbit_blocks(
         rem = k_eff - len(segs)
         if rem > 0:
             lengths = np.array([s.size for s in segs], dtype=np.float64)
+            # One block for each orbit; the others are shared out in proportion to the lengths.
             raw_extra = rem * (lengths / np.sum(lengths))
             extra = np.floor(raw_extra).astype(int)
             leftover = rem - int(np.sum(extra))
@@ -612,6 +626,7 @@ def _jackknife(
         if int(np.sum(keep)) < needed:
             continue
         kept = problem.only(keep)
+        # Start from the full fit and keep its smoothing, so that only the data differ.
         fold = _solve_single_pass(kept, cfg, fixed_eps_eff=eps_eff, w_init=w_full)
         if fold.diagnostics.exit_reason in _WARN_EXITS:
             unconverged.append(fold.diagnostics.exit_reason)
@@ -628,7 +643,10 @@ def _jackknife(
             RuntimeWarning,
         )
 
-    # Blocks of unequal length: Busing, Meijer & van der Leeden (1999).
+    # Jackknife variance: the mean over the fits k of (h_k - 1) (w_k - mean)^2, where 1 / h_k is
+    # the share of the data that fit k left out. For equal blocks this is the usual
+    # delete-one-block formula. For unequal blocks Busing, Meijer & van der Leeden (1999) measure
+    # w_k from a bias-corrected estimate; here it is from the weighted mean of the fits.
     w_jk = np.vstack(weights)
     n_used = float(w_jk.shape[0])
     dropped = np.asarray(steps_dropped, dtype=np.float64)
@@ -868,6 +886,7 @@ def fit_weights(
 
     diagnostics = fit.diagnostics
     raw_flux = fit.weights @ problem.pixels
+    # The outliers stay in the light curve, but do not set its mean.
     mean = float(np.mean(raw_flux[inliers]))
     weight_std = jackknife_weights = None
     if cfg.compute_uncertainty:

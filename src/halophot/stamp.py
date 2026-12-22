@@ -88,6 +88,7 @@ class Stamp:
         if values is None:
             return None
         unit = column_unit(self.tpf, name, getattr(values, "unit", self.file_unit))
+        # Some files store electrons per cadence, not e-/s: divide those by the exposure time.
         in_counts = self.exposure is not None and is_integrated_unit(unit)
         return Cube(bare_array(values), 1.0 / self.exposure if in_counts else 1.0)
 
@@ -138,12 +139,16 @@ class Stamp:
             if covariance is not None:
                 unit = extension_unit(self.tpf, "BKG_CHOL", self.file_unit)
                 if is_integrated_unit(column_unit(self.tpf, "BKG_CHOL", unit)):
+                    # BKG_CHOL is a square root (Cholesky factor) of the covariance, so it has the
+                    # unit of a flux and is divided once.
                     covariance = BkgCovariance(
                         chol=covariance.chol / self.exposure, basis=covariance.basis
                     )
         background_err = _if_any_positive(self._column("FLUX_BKG_ERR"))
         if all(x is None for x in (self.flux_err, smear_err, covariance, background_err)):
             return None
+        # Pixels that the background was fitted to: part of their noise is subtracted again with the
+        # background.
         fitted = (self.pixel_quality & np.uint16(PixelQuality.BKG_USED)) != 0
         return noise_data(
             flux_err=self.flux_err,

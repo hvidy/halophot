@@ -30,10 +30,13 @@ def _smear_fraction(tpf: Any | None, mission: str) -> float:
     if mission == "TESS":
         read_time = positive_number(header_value(tpf, "READTIME")) or 0.02
         integration = positive_number(header_value(tpf, "INT_TIME")) or 1.98
+        # There is no shutter: on its way to the store, the charge of a pixel also collects light
+        # in the other rows of its column, for read_time / 2058 in each.
         return read_time / (integration * 2058.0)
     if mission in ("KEPLER", "K2"):
         live = positive_number(header_value(tpf, "DEADC"))
         if live is not None and live < 1.0:
+            # DEADC is the fraction of the time spent integrating; the rest smears over 1024 rows.
             return (1.0 - live) / (1024.0 * live)
     return 0.0
 
@@ -47,6 +50,7 @@ def _cosmic_ray_factor(tpf: Any | None, frames: float) -> float:
     except (TypeError, ValueError):
         block = 10
     block = min(max(block, 3), max(int(round(frames)), 3))
+    # The mean of (block - 2) frames has block / (block - 2) times the variance of that of all.
     return float(block) / float(block - 2)
 
 
@@ -102,8 +106,10 @@ def shot_noise_variance(
     if frames_per_cadence is None or frames_per_cadence < 1.0:
         frames_per_cadence = max(round(exposure / 2.0), 1.0) if mission == "TESS" else 1.0
     read_noise = positive_number(header_value(tpf, "READNOIS", "READNOISE")) or 0.0
+    # Every frame adds the read noise (electrons) once. Dividing by the exposure^2 gives (e-/s)^2.
     read_variance = (frames_per_cadence * read_noise**2) / max(exposure**2, 1.0)
 
+    # Poisson: a rate measured for the time t has variance rate / t.
     image = np.zeros((ny, nx))
     image[rows, cols] = _cosmic_ray_factor(tpf, frames_per_cadence) * (
         rate / max(exposure, 1.0) + read_variance

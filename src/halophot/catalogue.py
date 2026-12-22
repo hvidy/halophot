@@ -100,6 +100,7 @@ def _psf_sigma_pix(pixel_scale: float) -> float:
 
 def _sky_mag_limit(pixel_scale: float) -> float:
     """Magnitude of a star as bright as the zodiacal sky in one pixel."""
+    # The star puts half (0.50) of its light in one pixel. The sky there covers pixel_scale^2.
     return _ZODIACAL_SKY_MAG_PER_ARCSEC2 - 2.5 * math.log10(max(pixel_scale**2, 1e-6) / 0.50)
 
 
@@ -234,6 +235,7 @@ def _query_mast(wcs: WCS, shape: tuple[int, int], config: MaskConfig, max_mag: f
     corners = wcs.celestial.pixel_to_world(
         np.array([-0.5, nx - 0.5, -0.5, nx - 0.5]), np.array([-0.5, -0.5, ny - 0.5, ny - 0.5])
     )
+    # Out to the farthest corner, with a margin of 15% and two pixels.
     radius_deg = float(np.max(centre.separation(corners).deg)) * 1.15
     radius_deg += 2.0 * pixel_scale_arcsec(wcs) / 3600.0
     try:

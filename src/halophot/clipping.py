@@ -18,13 +18,11 @@ def cadence_scaled_sigclip_mask(
     sigma_upper: float = 3.0,
     gap_factor: float = 3.0,
 ) -> np.ndarray:
-    """Return a boolean inlier mask using a gap-aware local leave-one-out median detector.
+    """``True`` for the cadences that agree with their neighbours.
 
-    Scales the local half-width to ``window_days`` via
-    ``half_width = clamp(round(0.5 * window_days / dt_days), 3, 15)`` so a
-    default ``window_days = 0.02`` (~29 min) yields ``half_width = 15`` at 20 s
-    (catching 5-cadence 100 s bursts cleanly) and ``half_width = 7`` at 2 min,
-    while preserving multi-hour eclipses and never bridging downlink gaps.
+    Each cadence is compared with the median of the others within ``window_days``, but at
+    least 3 and at most 15 on each side: 15 for 20-s data and 7 for 2-min data by default. So
+    an eclipse of some hours is not an outlier. The window never reaches across a gap.
     """
     y = np.asarray(flux, dtype=np.float64)
     n_cad = y.shape[0]
@@ -52,6 +50,7 @@ def cadence_scaled_sigclip_mask(
         raise ValueError(f"window_days must be finite and > 0, got {window_days!r}.")
 
     hw = max(3, min(15, int(round(0.5 * float(window_days) / dt_val))))
+    # The cadence itself is not among its neighbours, so an outlier cannot hide itself.
     nbr_offsets = np.concatenate(
         [np.arange(-hw, 0, dtype=np.intp), np.arange(1, hw + 1, dtype=np.intp)]
     )
@@ -85,7 +84,8 @@ def cadence_scaled_sigclip_mask(
         if centres.size > 0:
             b_seg[centres] = np.median(ys[centres[:, None] + offsets_seg[None, :]], axis=1)
 
-        # Robust local Theil-Sen linear prediction near segment boundaries.
+        # At the ends of a segment the neighbours lie on one side, where a median would lag
+        # behind a trend. Fit a line instead: its slope is the median over all pairs (Theil-Sen).
         ts = t_arr[seg] if t_arr is not None else np.arange(seg_len, dtype=np.float64)
         edge_win = min(seg_len, max(7, 2 * hw_seg + 1))
         edge_indices = list(range(hw_seg)) + list(range(seg_len - hw_seg, seg_len))
@@ -106,6 +106,7 @@ def cadence_scaled_sigclip_mask(
     inliers = np.zeros(n_cad, dtype=bool)
     fin_all = fin_mask & np.isfinite(baseline)
     if np.any(fin_all):
+        # Clip what is left after subtracting the baseline, with the scatter from the MAD.
         clipped = sigma_clip(
             y[fin_all] - baseline[fin_all],
             sigma_lower=sigma_lower,
