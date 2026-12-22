@@ -30,9 +30,10 @@ from ._contract import (
     read_smear_err,
 )
 from ._precision import in_float64
+from .lbfgs import _run_simplex_lbfgs_loop
 from .lightcurve import compute_coherent_flux_err
 from .masking import remove_stars as remove_stars
-from .optimise import _compute_diag_scale, _run_simplex_lbfgs_loop
+from .optimise import _compute_diag_scale
 from .simplex import initial_logits, logits_to_weights
 
 """-----------------------------------------------------------------

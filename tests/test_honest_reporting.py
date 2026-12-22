@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-import halophot.optimise as opt
+import halophot.lbfgs as lbfgs
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot.lightcurve import (
     HaloQuality,
@@ -70,13 +70,13 @@ def test_only_a_met_kkt_tolerance_reports_converged(
     The loop is made to stop after its first step on a chosen exit, so the test
     does not depend on which exit a given platform's arithmetic happens to take.
     """
-    real_test = opt._evaluate_simplex_convergence
+    real_test = lbfgs._evaluate_simplex_convergence
 
     def _forced_exit(*args: object, **kwargs: object):
         consec, _, _, _ = real_test(*args, **kwargs)  # type: ignore[arg-type]
         return consec, jnp.bool_(True), jnp.bool_(False), jnp.int32(exit_code)
 
-    monkeypatch.setattr(opt, "_evaluate_simplex_convergence", _forced_exit)
+    monkeypatch.setattr(lbfgs, "_evaluate_simplex_convergence", _forced_exit)
     pixels, t = _jittery_pixels(np.random.default_rng(11))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

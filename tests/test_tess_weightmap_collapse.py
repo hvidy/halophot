@@ -14,17 +14,15 @@ from scipy import ndimage
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
 from halophot._contract import PixelQuality
 from halophot.halo_tools import jax_func
-from halophot.lightcurve import plot_diagnostics
-from halophot.masking import LEGACY_EXCLUDE_QUALITY, TESS_SAT_RATE_E_PER_S
-from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
-from halophot.optimise import (
-    _compute_diag_scale,
-    _estimate_initial_scale,
+from halophot.lbfgs import (
     _lbfgs_two_loop_direction,
     _run_simplex_lbfgs_loop,
     _simplex_logit_grad_and_kkt,
-    optimise_halo,
 )
+from halophot.lightcurve import plot_diagnostics
+from halophot.masking import LEGACY_EXCLUDE_QUALITY, TESS_SAT_RATE_E_PER_S
+from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
+from halophot.optimise import _compute_diag_scale, _estimate_initial_scale, optimise_halo
 from halophot.simplex import logits_to_weights, weights_to_logits
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

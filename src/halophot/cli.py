@@ -31,7 +31,8 @@ from .halo_tools import (
     translate_greek,
 )
 from .lightcurve import extract_halo_lightcurve
-from .optimise import _lp_option_error, cadence_scaled_savgol_window
+from .lp import lp_option_error
+from .optimise import OptimConfig, cadence_scaled_savgol_window
 from .tpf import estimate_target_mag
 
 
@@ -495,11 +496,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         if not args.hlsp_fits:
             ap.error("--solver lp requires --hlsp-fits (legacy CLI mode is unsupported).")
         # Same rules and wording as the Python API (optimise_halo), spelled as flags.
-        lp_error = _lp_option_error(
-            objective=args.objective,
-            lag=args.lag,
-            sigclip=args.sigclip,
-            compute_uncertainty=args.uncertainty,
+        lp_error = lp_option_error(
+            OptimConfig(
+                objective=args.objective,
+                lag=args.lag,
+                sigclip=args.sigclip,
+                compute_uncertainty=args.uncertainty,
+            ),
             superpixels=args.superpixels,
             cli=True,
         )

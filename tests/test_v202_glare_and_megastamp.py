@@ -24,6 +24,13 @@ from halophot._contract import (
     write_lightcurve_fits,
 )
 from halophot.halo_tools import halo_tpf_tess, jax_func, tv_tpf
+from halophot.lbfgs import (
+    _LBFGSState,
+    _lift_suppressed_logits,
+    _run_simplex_lbfgs_loop,
+    _simplex_logit_grad_and_kkt,
+    _strong_wolfe_line_search,
+)
 from halophot.lightcurve import (
     _compute_bg_irls_weights,
     _load_tpf_auxiliary_views,
@@ -38,11 +45,6 @@ from halophot.optimise import (
     OptimConfig,
     _compute_charbonnier_eps_eff,
     _compute_diag_scale,
-    _LBFGSState,
-    _lift_suppressed_logits,
-    _run_simplex_lbfgs_loop,
-    _simplex_logit_grad_and_kkt,
-    _strong_wolfe_line_search,
     optimise_halo,
 )
 from halophot.simplex import initial_logits, logits_to_weights
@@ -653,9 +655,9 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
 
     # Confirm _LBFGSState NamedTuple fields, < 45-line helper bodies, and <= 100-char formatting
     assert "xi" in _LBFGSState._fields and "n_lifts" in _LBFGSState._fields
-    opt_src = (REPO_ROOT / "src" / "halophot" / "optimise.py").read_text(encoding="utf-8")
+    opt_src = (REPO_ROOT / "src" / "halophot" / "lbfgs.py").read_text(encoding="utf-8")
     for lineno, line_txt in enumerate(opt_src.splitlines(), start=1):
-        assert len(line_txt) <= 100, f"optimise.py:{lineno} exceeds 100 chars ({len(line_txt)})"
+        assert len(line_txt) <= 100, f"lbfgs.py:{lineno} exceeds 100 chars ({len(line_txt)})"
     tree = ast.parse(opt_src)
     checked_helpers: set[str] = set()
     expected_helpers = {

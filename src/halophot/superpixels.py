@@ -68,13 +68,13 @@ from scipy.signal import savgol_filter
 
 from ._contract import BkgCovariance
 from .config import SUPERPIXEL_MODES
+from .lp import lp_option_error
 from .objectives import resolve_objective
 from .observation import TESS_SAT_RATE_E_PER_S
 from .optimise import (
     HaloFitResult,
     OptimConfig,
     _compute_charbonnier_eps_eff,
-    _lp_option_error,
     cadence_scaled_savgol_window,
     optimise_halo,
 )
@@ -406,7 +406,7 @@ def validate_superpixel_mode(
             f"superpixels='contained' is only supported for TESS observations, got mission={mission!r}."
         )
     if solver == "lp":
-        raise ValueError(_lp_option_error(superpixels=cleaned))
+        raise ValueError(lp_option_error(None, superpixels=cleaned))
     dt_sec = float(dt_days) * 86400.0
     if not np.isfinite(dt_sec) or dt_sec <= 0.0 or dt_sec > SUPERPIXEL_MAX_CADENCE_SEC:
         raise ValueError(
