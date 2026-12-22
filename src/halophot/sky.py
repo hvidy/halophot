@@ -13,7 +13,14 @@ import numpy as np
 from scipy import ndimage
 
 from ._contract import PixelQuality
-from .observation import BLOCK_CADENCES, Cube, Observation, nan_reduce, noise_from_steps
+from .observation import (
+    BLOCK_CADENCES,
+    Cube,
+    Observation,
+    nan_reduce,
+    noise_from_steps,
+    robust_sigma,
+)
 
 # ------------------------------------------------------------------------------- level
 
@@ -43,6 +50,7 @@ def _sky_level(
         if series.size:
             centre = float(np.median(series))
             deviation = np.abs(series - centre)
+            # 1.4826 times the median deviation is one standard deviation of Gaussian noise.
             spread = max(1.4826 * float(np.median(deviation)), 1e-6 * abs(centre))
             quiet = series[deviation <= _LEVEL_QUIET_SIGMA * spread]
             if quiet.size and float(np.median(quiet)) > 0.0:
@@ -50,9 +58,9 @@ def _sky_level(
     if configured is not None and float(configured) > 0.0:
         return float(configured), 0, "sky_level argument"
     raise ValueError(
-        "The halo-bearing floor needs the sky level: supply the FLUX_BKG column (positive "
-        "median) or set sky_level (e-/s per pixel). Set halo_fraction=None to switch the "
-        "floor off."
+        "Choosing the pixels that hold enough halo light needs the sky level, which a target "
+        "pixel file gives in its FLUX_BKG column (with a positive median). Pass sky_level= in "
+        "e-/s per pixel, or halo_fraction=None to do without this choice."
     )
 
 
@@ -76,10 +84,14 @@ def _looks_like_sky(series: np.ndarray, steps: np.ndarray, exposure_s: float) ->
     to_2min = math.sqrt(exposure_s / 120.0)
     n_finite = np.sum(np.isfinite(series), axis=0)
     median = nan_reduce(np.nanmedian, series)
+    # The noise as it would be in a 2-minute exposure, so the rule is the same for every cadence.
     noise = noise_from_steps(steps) * to_2min
+    # Without neighbouring samples: median deviation / 0.6745, one sigma of Gaussian noise.
     scatter = nan_reduce(np.nanmedian, np.abs(series - median)) / 0.67448975
     noise = np.where(noise > 0.0, noise, scatter * to_2min)
+    # Standard error of the median of n samples: sqrt(pi / 2n) sigma.
     error = np.sqrt(np.pi / (2.0 * np.maximum(n_finite, 1))) * (noise / to_2min)
+    # The limit of 3.5 errors is never taken below that of a 30-hour observation.
     smallest_error = 3.5 * math.sqrt(math.pi / (2.0 * _SKY_MAX_2MIN_CADENCES)) * noise
     faint = np.where(noise > 0.0, median < np.maximum(3.5 * error, smallest_error), median <= 0.0)
     return (n_finite > 0) & np.isfinite(median) & faint
@@ -205,6 +217,7 @@ def _glare_from_floor(
     quiet_level = float(np.percentile(floor[finite], 5.0))
     if quiet_level >= 0.15 * saturation_rate:
         return np.zeros(floor.size, dtype=bool)
+    # These pixels hold starlight too, so only a flood of light counts: near half of full well.
     limit = max(0.45 * saturation_rate, quiet_level + 0.30 * saturation_rate)
     return finite & (floor >= limit)
 
@@ -268,9 +281,10 @@ def _quiet_baseline(values: np.ndarray) -> tuple[float, float]:
     finite = values[np.isfinite(values)]
     if finite.size == 0:
         return np.inf, 0.0
+    # Leave out the brightest quarter, so that glare does not raise its own threshold.
     low = finite[finite <= np.percentile(finite, 75.0)]
     median = float(np.median(low))
-    return median, float(1.4826 * np.median(np.abs(low - median)))
+    return median, robust_sigma(low)
 
 
 def _hysteretic_glare_mask(
@@ -299,13 +313,16 @@ def _hysteretic_glare_mask(
     def spread_above(n_sigma: float, saturation_fraction: float) -> np.ndarray:
         return spread >= spread_base + max(n_sigma * spread_noise, saturation_fraction * sat_val)
 
+    # Certain glare: a very bright sky, or a steep gradient across the stamp.
     seed = finite & (level >= max(0.20 * sat_val, p05_sky + 0.15 * sat_val))
     seed |= spread_above(15.0, 0.015)
     seed |= near_gap & (level_above(8.0, 0.012) | spread_above(8.0, 0.004))
+    # Slightly raised cadences, which count only if they join on to a seed.
     shoulder = finite & (level_above(5.0, 0.006) | spread_above(5.0, 0.0025))
     if not np.any(seed):
         return seed
     grown = ndimage.binary_propagation(seed, mask=shoulder | seed)
+    # Growth over so much of the data means that the baseline is wrong: keep the seeds alone.
     if np.mean(grown) > _GLARE_MAX_FRACTION and np.mean(seed) <= _GLARE_MAX_FRACTION:
         return seed
     return grown

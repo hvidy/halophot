@@ -4,12 +4,14 @@ The steps, in the order they run:
 
 1. :func:`~halophot.stamp.read_stamp` reads the file and converts it to e-/s.
 2. :func:`~halophot.masking.build_halo_masks` chooses the pixels and cadences.
-3. ``_prepare_inputs`` reads what will be added up: one row per halo pixel. With
-   ``superpixels="contained"`` there are also rows that are the sum of a saturated column.
-   From here on both are treated alike.
-4. ``_fit`` finds the weight of every row (:func:`~halophot.optimise_halo`).
+3. ``_prepare_inputs`` reads what will be added up: one row per halo pixel.
+4. ``_fit`` finds the weight of every row, as :func:`~halophot.optimise_halo` does.
 5. ``_light_curve`` adds up the flux, its error and the centroid, and collects what
    ``lc.meta`` reports.
+
+With ``superpixels="contained"`` step 3 also makes rows that are the sum of a saturated column,
+step 4 scales the rows before the fit, because the sums are much brighter than the pixels, and
+step 5 adds a report on the columns.
 
 With ``split_times`` this is done for each part of the observation, and
 :mod:`halophot.segments` joins the results.
@@ -18,6 +20,7 @@ With ``split_times`` this is done for each part of the observation, and
 from __future__ import annotations
 
 import dataclasses
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -29,7 +32,7 @@ from lightkurve.targetpixelfile import KeplerTargetPixelFile, TessTargetPixelFil
 
 from ._precision import in_float64
 from ._warn import warn_user
-from .cosmic_rays import FAST_CADENCE_DAYS, PixelRepairs, repair_cosmic_rays
+from .cosmic_rays import PixelRepairs, cosmic_rays_expected, repair_cosmic_rays
 from .eligibility import weight_diagnostics
 from .masking import HaloMaskResult, MaskConfig, build_halo_masks
 from .noise import (
@@ -40,7 +43,14 @@ from .noise import (
     compute_coherent_flux_err,
     light_curve_error,
 )
-from .optimise import HaloFitResult, OptimConfig, optimise_halo
+from .observation import mean_or_one
+from .optimise import (
+    HaloFitResult,
+    OptimConfig,
+    check_names,
+    fit_weights,
+    warn_if_not_converged,
+)
 from .output import (
     HaloKeplerLightCurve,
     HaloLightCurve,
@@ -104,12 +114,10 @@ def _resolve_configs(
     for config in configs:
         names = {f.name for f in dataclasses.fields(config)} & set(options)
         resolved.append(dataclasses.replace(config, **{name: options.pop(name) for name in names}))
-    for name in options:
-        raise TypeError(f"extract_halo_lightcurve() got an unexpected keyword argument {name!r}")
-    mask, optim = resolved
-    if isinstance(mask.sub, bool) or int(mask.sub) < 1:
-        raise ValueError(f"sub must be an integer >= 1, got {mask.sub!r}.")
-    return mask, optim
+    known = {f.name for config in configs for f in dataclasses.fields(config)}
+    known |= set(inspect.signature(extract_halo_lightcurve).parameters)
+    check_names("extract_halo_lightcurve", options, known)
+    return resolved[0], resolved[1]
 
 
 # ------------------------------------------------------------ the rows that are added up
@@ -256,12 +264,6 @@ def _contained_columns(
     stamp: Stamp, choice: HaloMaskResult, config: MaskConfig
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
     """Find the saturated columns whose charge stays on the stamp, so that it can be summed."""
-    if stamp.tpf is not None and not stamp.background_subtracted:
-        raise ValueError(
-            "superpixels='contained' requires a background-subtracted FLUX (BKGSUB=True): "
-            "the coherent background variance of a column sum is only propagated for "
-            "background-subtracted input."
-        )
     wanted = choice.pixel_mask | np.any(choice.saturated_mask, axis=0)
     cadences = np.flatnonzero(choice.cadence_mask)
     return build_superpixel_units(
@@ -291,8 +293,8 @@ def _every_nth(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarray, 
 def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
     """Choose the pixels and cadences, read them, and mend cosmic-ray hits.
 
-    This is where ``superpixels="contained"`` differs from the ordinary path: it puts summed
-    columns above the pixels, and takes their pixels out of the halo.
+    With ``superpixels="contained"`` the summed columns are put above the pixels, and their
+    pixels are taken out of the halo.
     """
     choice = _choose_pixels(stamp, config)
     halo, use = choice.pixel_mask, choice.cadence_mask
@@ -321,10 +323,9 @@ def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
     for where, values in stamp.flux.blocks(cadences, rows, cols, BLOCK):
         pixels[:, where] = values.T
     times, repairs = stamp.times[cadences], None
-    fast = 0.0 < stamp.dt_days <= FAST_CADENCE_DAYS
-    if config.mask_cosmic_rays and rows.size >= 5:
-        if fast or cosmic_rays_mitigated(stamp.tpf) is False:
-            repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
+    expected = cosmic_rays_expected(stamp.dt_days, cosmic_rays_mitigated(stamp.tpf))
+    if config.mask_cosmic_rays and expected and rows.size >= 5:
+        repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
     return _Inputs(
         sums=sums,
         rows=rows,
@@ -350,7 +351,7 @@ def _fit(
         return solve_in_contribution_space(
             inputs.series, inputs.times, w_init_phys=start, config=config
         )
-    fit = optimise_halo(inputs.series, inputs.times, w_init=start, config=config)
+    fit = fit_weights(inputs.series, inputs.times, w_init=start, config=config)
     return fit, flux_shares(inputs.series, fit.weights, default=fit.weights)
 
 
@@ -366,6 +367,7 @@ def _centroids(
     """
     rows, cols = inputs.every_pixel()
     weights = weightmap[rows, cols]
+    # The first in_units pixels belong to summed columns, the rest are halo pixels.
     in_units = rows.size - inputs.rows.size
     x = float(tpf_attribute(stamp.tpf, "column", 0) or 0) + cols
     y = float(tpf_attribute(stamp.tpf, "row", 0) or 0) + rows
@@ -386,8 +388,8 @@ def _centroids(
         measure(where, stamp.flux.read(where, rows, cols))
     if inputs.any_repaired:  # again for these cadences, from the mended pixels
         mended = np.flatnonzero(inputs.repaired)
-        for start in range(0, mended.size, BLOCK):
-            some = mended[start : start + BLOCK]
+        for where in blocks(mended.size):
+            some = mended[where]
             pixels = inputs.pixels[:, some].T
             if in_units:
                 flux = np.asfortranarray(stamp.flux.read(inputs.cadences[some], rows, cols))
@@ -404,6 +406,7 @@ def _flux_error(stamp: Stamp, inputs: _Inputs, weightmap: np.ndarray, norm: floa
     if stamp.noise is None:
         return error
     rows, cols = inputs.every_pixel()
+    # The shot noise of a mended pixel belongs to its mended flux, without the cosmic ray.
     mean_rates = np.mean(inputs.pixels, axis=1) if inputs.any_repaired else None
     noise = _noise_with_fallback(stamp, inputs.cadences, rows, cols, mean_rates)
     repairs = None
@@ -493,9 +496,7 @@ def _light_curve(
     inlier = np.zeros(n_cadences, dtype=bool)
     inlier[used[fit.inlier_mask]] = True
     in_mean = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
-    mean_flux = float(np.mean(fit.raw_flux[in_mean]))
-    if not np.isfinite(mean_flux) or abs(mean_flux) <= 1e-30:
-        mean_flux = 1.0
+    mean_flux = mean_or_one(fit.raw_flux[in_mean])
     norm = mean_flux if normalize else 1.0
 
     flux = np.full(n_cadences, np.nan)
@@ -547,6 +548,7 @@ def _light_curve(
     )
     if report is not None:
         excess = float(report.scatter_factor)
+        # The measured scatter may raise the error, never lower it.
         excess = max(excess, 1.0) if np.isfinite(excess) else 1.0
         lc["flux_err_empirical"] = with_unit(flux_err * excess)
     return lc
@@ -558,10 +560,12 @@ def _extract(
     optim_config: OptimConfig,
     normalize: bool,
     w_init: np.ndarray | None,
+    part: str = "",
 ) -> HaloLightCurve:
-    """Extract the light curve of one unsplit observation."""
+    """Extract the light curve of one unsplit observation, or of the named ``part`` of one."""
     inputs = _prepare_inputs(stamp, mask_config)
     fit, shares = _fit(inputs, w_init, optim_config)
+    warn_if_not_converged(fit, part)
     return _light_curve(stamp, inputs, fit, shares, optim_config, normalize)
 
 
@@ -578,8 +582,10 @@ def _extract_parts(
     if w_init is not None and np.ndim(w_init) == 1:
         raise ValueError("When split_times is provided, w_init must be None or 2D (ny, nx).")
     segments = []
-    for part in parts:
-        segments.append(_extract(stamp.part(part), mask_config, optim_config, normalize, w_init))
+    for number, cadences in enumerate(parts, start=1):
+        name = f"Part {number} of {len(parts)}"
+        segment = stamp.part(cadences)
+        segments.append(_extract(segment, mask_config, optim_config, normalize, w_init, name))
     scales = None
     if not normalize:
         segments, scales = match_flux_scales(stamp, segments, mask_config)
@@ -613,8 +619,20 @@ def extract_halo_lightcurve(
 
     The light curve is a weighted sum of the halo pixels. The weights are not negative, add
     up to one, and are chosen to minimise the total variation of the light curve.
-    ``halophot.extract_halo_lightcurve(tpf)`` is enough for most stars; the options below are
-    in the order in which you are likely to need them.
+    ``halophot.extract_halo_lightcurve(tpf)`` is enough for most stars. The options you may
+    want next, all given by name:
+
+    * ``aperture_mask``: which pixels may be used at all;
+    * ``sigclip=True``: leave outliers out when the weights are chosen;
+    * ``split_times``: fit parts of the observation separately;
+    * ``remove_contaminants=True``: leave out the pixels of other stars;
+    * ``halo_fraction``: how far out pixels are used, as a fraction of the sky (default 0.1);
+    * ``sky_level``: the sky in e-/s per pixel, for an array;
+    * ``superpixels="contained"``: also use saturated columns;
+    * ``solver="lp"``: the exact solver.
+
+    The rest is advanced, and is described under "Other Parameters", :class:`MaskConfig` and
+    :class:`OptimConfig`.
 
     Parameters
     ----------
@@ -651,7 +669,7 @@ def extract_halo_lightcurve(
     times : array-like or astropy ``Time``, optional
         For a raw array only: times of the cadences, in days (``btjd`` unless the
         median exceeds 2.4e6, then ``jd``). Without it, a spacing of
-        1/48 day (30 minutes) is assumed.
+        1/48 day (30 minutes) is assumed, with a warning.
     flux_err : ndarray, optional
         For a raw array only: flux uncertainties of every pixel, shape ``(N_cad, ny, nx)``.
     mask_config : MaskConfig, optional
@@ -676,8 +694,8 @@ def extract_halo_lightcurve(
         Columns ``time``, ``flux``, ``flux_err``, ``centroid_col``, ``centroid_row``,
         ``inlier_mask`` and ``halo_quality`` (plus ``flux_err_empirical`` in
         contained-column mode). ``lc.meta`` holds ``WEIGHTMAP`` and the solver
-        outcome (``HALOCONV``, ``HALOEXIT``, ...); ``HALOCONV = False`` is the
-        expected result on long light curves and is not a measure of accuracy.
+        outcome (``HALOCONV``, ``HALOEXIT``, ...); ``HALOCONV = False`` is common
+        on long light curves and is not a measure of accuracy.
 
     Raises
     ------

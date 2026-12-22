@@ -106,22 +106,8 @@ class LPSolution:
 def exact_tv_mean(weights: np.ndarray, pixels: np.ndarray, step_mask: np.ndarray) -> float:
     """Return mean ``|f[j+1] - f[j]|`` over ``step_mask`` for ``f = (w @ P) / mean(w @ P)``.
 
-    The mean normalisation divides by 1 instead when ``|mean(w @ P)| <= 1e-30``,
-    the same zero guard as :func:`halophot.objectives.normalized_flux`.
-
-    Parameters
-    ----------
-    weights : np.ndarray
-        Physical simplex weights of shape ``(M,)``.
-    pixels : np.ndarray
-        Pixel flux matrix of shape ``(M, N)``.
-    step_mask : np.ndarray
-        Boolean gap-safe step mask of shape ``(N - 1,)``.
-
-    Returns
-    -------
-    float
-        Exact unsmoothed mean absolute lag-1 step over ``step_mask``.
+    ``weights`` has shape ``(M,)``, ``pixels`` (``P``) ``(M, N)`` and ``step_mask`` ``(N - 1,)``.
+    There is no smoothing: this is the exact total variation per step.
     """
     w_arr = np.asarray(weights, dtype=np.float64)
     p_arr = np.asarray(pixels, dtype=np.float64)
@@ -218,6 +204,7 @@ def solve_tv_lp(
             message="Optimization terminated successfully.",
         )
 
+    # The starting weights of the L-BFGS solver, so that both report the same first loss.
     if float(np.mean(pb)) <= 0.0:
         pos = pb > 1e-30
         w_cold = np.where(pos, 1.0 / float(np.sum(pos)), 0.0)
@@ -263,6 +250,7 @@ def solve_tv_lp(
     tv_val = exact_tv_mean(weights, p_arr, ok)
     # Add +0.0 so IEEE-754 negative zero (when res.fun == 0.0) normalizes to +0.0.
     dual_val = float(-res.fun / float(s_steps)) + 0.0
+    # No weights can do better than the dual value, so the gap bounds the distance from the minimum.
     rel_gap = max(0.0, tv_val - dual_val) / max(dual_val, 1e-6)
     if not np.isfinite(rel_gap) or rel_gap > LP_REL_GAP_TOL:
         raise RuntimeError(

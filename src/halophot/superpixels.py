@@ -74,15 +74,23 @@ from ._contract import PixelQuality
 from ._warn import warn_user
 from .config import SUPERPIXEL_MODES
 from .lp import lp_option_error
-from .noise import NoiseData, light_curve_error
+from .noise import BLOCK, NoiseData, blocks, light_curve_error
 from .objectives import resolve_objective
-from .observation import TESS_SAT_RATE_E_PER_S, Cube, exposure_seconds, nan_reduce
+from .observation import (
+    GAUSS_MAD,
+    TESS_SAT_RATE_E_PER_S,
+    Cube,
+    exposure_seconds,
+    mean_or_one,
+    nan_reduce,
+    typical_step,
+)
 from .optimise import (
     HaloFitResult,
     OptimConfig,
     _compute_charbonnier_eps_eff,
     cadence_scaled_savgol_window,
-    optimise_halo,
+    fit_weights,
 )
 from .superpixel_report import SuperpixelReport, SuperpixelUnit
 from .tpf import header_numbers, tpf_attribute
@@ -105,7 +113,6 @@ __all__ = [
     "SuperpixelReport",
     "SuperpixelUnit",
     "build_superpixel_units",
-    "compare_binned_fast_vs_2min_units",
     "finalize_superpixel_report",
     "resolve_ccd_row_origin",
     "resolve_full_well_rate",
@@ -114,22 +121,32 @@ __all__ = [
     "validate_superpixel_mode",
 ]
 
+#: Longest cadence that is accepted (s): 20-s and 2-min data.
 SUPERPIXEL_MAX_CADENCE_SEC: float = 180.0
+#: Full well of a pixel as a rate (e-/s), if neither the file nor the data give one.
 DEFAULT_TESS_FULL_WELL_RATE_E_PER_S: float = 1.0e5
+#: Saturated pixels needed to measure the full well from the data.
 MIN_PLATEAU_PIXELS: int = 10
+#: Percentile in time that shows how far the charge reaches.
 ENVELOPE_PERCENTILE: float = 99.0
+#: Saturated: above this fraction of the full well.
 SAT_WELL_FRACTION: float = 0.80
+#: No bled charge: below this fraction of the full well.
 TRAIL_LOW_WELL_FRACTION: float = 0.10
+#: The bleed ends where this many rows in a row have no bled charge ...
 E1_CONSECUTIVE_LOW_ROWS: int = 3
+#: ... and this many more rows are added, to be safe.
 E1_MARGIN_ROWS: int = 10
+#: Bled charge this close to the top or bottom of the stamp may have left it.
 EDGE_ZONE_ROWS: int = 10
+#: Rows at each end of the sum that must have no bled charge in a cadence.
 VALIDITY_END_ROWS: int = 5
+#: A column is dropped if more than this fraction of the cadences fail that test ...
 MAX_INVALID_CADENCE_FRACTION: float = 0.05
+#: ... or if fewer than this fraction are finite.
 MIN_FINITE_CADENCE_FRACTION: float = 0.85
 TESS_CCD_ROWS: int = 2048
 
-_GAUSS_MAD_SCALE: float = 1.482602218505602
-_STREAM_CHUNK_CADENCES: int = 8192
 _BAD_PIXELS = PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK
 
 
@@ -383,8 +400,7 @@ def _column_sums(
     rows, cols = np.arange(ny), np.full(ny, col)
     sums: list[_Sum] = []
     out_of_sample: list[_Sum] = []
-    for start in range(0, good.size, _STREAM_CHUNK_CADENCES):
-        where = slice(start, start + _STREAM_CHUNK_CADENCES)
+    for where in blocks(good.size):
         total, net = pixels.read(good[where], rows, cols)
         sums.append(_sum_envelope(total, net, envelope, levels))
         in_first_half = np.arange(good.size)[where] < good.size // 2
@@ -392,8 +408,8 @@ def _column_sums(
         pairs = zip(second, first, strict=True)
         out_of_sample.append(_Sum(*(np.where(in_first_half, s, f) for s, f in pairs)))
     whole, other = (
-        _Sum(*(np.concatenate(parts) for parts in zip(*blocks, strict=True)))
-        for blocks in (sums, out_of_sample)
+        _Sum(*(np.concatenate(values) for values in zip(*parts, strict=True)))
+        for parts in (sums, out_of_sample)
     )
     return whole, other
 
@@ -412,15 +428,13 @@ def _median_and_mad(values: np.ndarray) -> tuple[float, float]:
     if values.size == 0:
         return float("nan"), float("nan")
     centre = float(np.median(values))
-    return centre, float(_GAUSS_MAD_SCALE * np.median(np.abs(values - centre)))
+    return centre, float(GAUSS_MAD * np.median(np.abs(values - centre)))
 
 
 def _consecutive(times: np.ndarray) -> np.ndarray:
     """``True`` at ``k`` if cadence ``k + 1`` follows ``k`` within 1.25 median steps."""
     step = np.diff(times)
-    if not np.any(step > 0.0):
-        return np.zeros(step.size, dtype=bool)
-    return (step > 0.0) & (step <= 1.25 * float(np.median(step[step > 0.0])))
+    return (step > 0.0) & (step <= 1.25 * typical_step(times))
 
 
 def _step_scatter(series: np.ndarray, consecutive: np.ndarray) -> float:
@@ -447,6 +461,7 @@ def _pointing_correlations(
     pair = [series[use], pos_corr[use]]
     window = cadence_scaled_savgol_window(dt_days, window_days=0.5)
     if pair[0].size >= window:
+        # Without slow trends the correlation shows jitter, not drifts that happen to agree.
         fast = [x - savgol_filter(x, window_length=window, polyorder=2) for x in pair]
     else:
         fast = [np.diff(x) for x in pair]
@@ -468,6 +483,7 @@ def _predicted_errors(
     column[rows, col] = 1.0
 
     def error(default: float, **without: None) -> float:
+        """Median relative error with the parts of the noise in ``without`` left out."""
         part = dataclasses.replace(noise, **without)
         return _median_or(light_curve_error(part, column, norm=flux)[good], default)
 
@@ -486,6 +502,7 @@ def _predicted_errors(
         background = error(0.0, flux_err=None, smear_err=None)
     if noise.smear_err is not None:
         smear = error(0.0, flux_err=None, **no_background)
+    # With FLUX_ERR the full noise model is used, which also has the covariances between the parts.
     total = math.hypot(photon, background, smear)
     if noise.flux_err is not None:
         total = error(total)
@@ -648,6 +665,7 @@ def build_superpixel_units(
         warn_user(f"Skipping saturated column(s) {several} with multiple saturated runs.")
 
     invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
+    # A cadence is lost if a sum is not finite (glitch) or charge may have left it (invalid).
     glitch[good[not_finite]] = True
     invalid[good[not_valid & ~not_finite]] = True
     offered = [unit for unit in units if unit.offered]
@@ -703,7 +721,7 @@ def unit_series(
         rows = np.arange(unit.row_lo, unit.row_hi + 1)
         cols = np.full(rows.size, unit.col)
         total = np.empty(cadences.size)
-        for where, values in flux.blocks(cadences, rows, cols, _STREAM_CHUNK_CADENCES):
+        for where, values in flux.blocks(cadences, rows, cols, BLOCK):
             total[where] = np.sum(values, axis=1)
         yield total
 
@@ -738,6 +756,7 @@ def _scaled_start(w_init: np.ndarray, scales: np.ndarray) -> np.ndarray:
         raise ValueError("w_init_phys must be finite and non-negative.")
     if float(np.sum(w_init)) <= 0.0:
         raise ValueError("w_init_phys must have a positive sum.")
+    # A row divided by its mean needs a weight that is larger by the same factor.
     start = w_init * scales
     if float(np.sum(start)) <= 0.0:
         raise ValueError("Scaled initial weights must have a positive sum.")
@@ -751,7 +770,7 @@ def solve_in_contribution_space(
     w_init_phys: np.ndarray | None = None,
     config: OptimConfig | None = None,
 ) -> tuple[HaloFitResult, np.ndarray]:
-    """:func:`~halophot.optimise_halo` for rows of very different brightness.
+    """:func:`~halophot.optimise.fit_weights` for rows of very different brightness.
 
     A column sum can be 10^4 times brighter than a halo pixel. The rows of ``design_active``
     are therefore divided by their means before the fit, so that the solver works with shares
@@ -778,26 +797,27 @@ def solve_in_contribution_space(
     scales = np.where(mean > 0.0, mean, np.maximum(rms, 1e-12))
     scaled = design / scales[:, None]
 
-    steps = np.diff(times)
-    steps = steps[steps > 0.0]
     name, _ = resolve_objective(config.objective)
 
     def smoothing(rows: np.ndarray, epsilon: float) -> float:
         return _compute_charbonnier_eps_eff(
             rows,
             times,
-            float(np.median(steps)) if steps.size > 0 else 1.0 / 48.0,
+            typical_step(times),
             obj_name=name,
             lag=int(config.lag),
             epsilon=epsilon,
             gap_tol=float(config.gap_tol),
         )
 
+    # The smoothing is epsilon times the typical step of the starting light curve, and scaling the
+    # rows changes that light curve. So find the epsilon that gives the smoothing of the original
+    # rows.
     wanted, per_epsilon = smoothing(design, float(config.epsilon)), smoothing(scaled, 1.0)
     epsilon = float(config.epsilon)
     if wanted > 0.0 and per_epsilon > 0.0:
         epsilon = float(wanted / max(per_epsilon, 1e-30))
-    fit = optimise_halo(
+    fit = fit_weights(
         scaled,
         times,
         w_init=None if w_init_phys is None else _scaled_start(w_init_phys, scales),
@@ -807,7 +827,6 @@ def solve_in_contribution_space(
     weights = _unscaled(fit.weights, scales)
     raw_flux = weights @ design
     use = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
-    level = float(np.mean(raw_flux[use]))
     weight_std, jackknife = fit.weight_std, None
     if fit.jackknife_weights is not None:
         jackknife = np.array([_unscaled(row, scales) for row in fit.jackknife_weights])
@@ -816,7 +835,7 @@ def solve_in_contribution_space(
         fit,
         weights=weights,
         raw_flux=raw_flux,
-        norm_flux=raw_flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0),
+        norm_flux=raw_flux / mean_or_one(raw_flux[use]),
         weight_std=weight_std,
         jackknife_weights=jackknife,
     )
@@ -847,8 +866,7 @@ def _out_of_sample_scatter(
     for fitted, tested in (halves, halves[::-1]):
         fit, _ = solve_in_contribution_space(design[:, fitted], times[fitted], config=config)
         flux = fit.weights @ design[:, tested]
-        level = float(np.mean(flux))
-        flux = flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0)
+        flux = flux / mean_or_one(flux)
         scatter.append(_step_scatter(flux, _consecutive(times[tested])))
     return scatter[0], scatter[1]
 
@@ -915,106 +933,3 @@ def finalize_superpixel_report(
         lc_pos_corr1_r_hp=fast1,
         lc_pos_corr2_r_hp=fast2,
     )
-
-
-# -------------------------------------------------------------------- check on real data
-
-
-def compare_binned_fast_vs_2min_units(
-    fast_times_btjd: np.ndarray,
-    fast_unit_flux_e_per_s: np.ndarray,
-    slow_times_btjd: np.ndarray,
-    slow_unit_flux_e_per_s: np.ndarray,
-    *,
-    fast_dt_sec: float = 20.0,
-    slow_dt_sec: float = 120.0,
-    sub_exposures_per_slow: int = 6,
-    match_tol_sec: float = 2.0,
-) -> dict[str, np.ndarray]:
-    """Compare 20-s unit fluxes averaged onto 2-min cadences against native 2-min unit fluxes."""
-    t_fast = np.asarray(fast_times_btjd, dtype=np.float64)
-    f_fast = np.asarray(fast_unit_flux_e_per_s, dtype=np.float64)
-    t_slow = np.asarray(slow_times_btjd, dtype=np.float64)
-    f_slow = np.asarray(slow_unit_flux_e_per_s, dtype=np.float64)
-
-    if t_fast.ndim != 1 or t_slow.ndim != 1:
-        raise ValueError("fast_times_btjd and slow_times_btjd must be 1D arrays.")
-    if f_fast.ndim != 2 or f_slow.ndim != 2:
-        raise ValueError("fast_unit_flux_e_per_s and slow_unit_flux_e_per_s must be 2D (K, N).")
-    if f_fast.shape[1] != t_fast.shape[0] or f_slow.shape[1] != t_slow.shape[0]:
-        raise ValueError("Unit flux time axis length must match its timestamps.")
-    if f_fast.shape[0] != f_slow.shape[0]:
-        raise ValueError(
-            f"Unit count mismatch: fast has {f_fast.shape[0]}, slow has {f_slow.shape[0]}."
-        )
-    if float(fast_dt_sec) <= 0.0 or float(slow_dt_sec) <= 0.0 or int(sub_exposures_per_slow) < 1:
-        raise ValueError("Cadence durations and sub_exposures_per_slow must be positive.")
-
-    k_units = f_fast.shape[0]
-    fast_ok = np.isfinite(t_fast) & np.all(np.isfinite(f_fast), axis=0)
-    tf = t_fast[fast_ok]
-    ff = f_fast[:, fast_ok]
-    order_f = np.argsort(tf)
-    tf = tf[order_f]
-    ff = ff[:, order_f]
-
-    slow_ok = np.isfinite(t_slow) & np.all(np.isfinite(f_slow), axis=0)
-    ts_all = t_slow[slow_ok]
-    fs_all = f_slow[:, slow_ok]
-    order_s = np.argsort(ts_all)
-    ts_all = ts_all[order_s]
-    fs_all = fs_all[:, order_s]
-
-    half_win_days = (0.5 * float(slow_dt_sec) + float(match_tol_sec)) / 86400.0
-    n_sub = int(sub_exposures_per_slow)
-    lo_idx = np.searchsorted(tf, ts_all - half_win_days, side="left")
-    hi_idx = np.searchsorted(tf, ts_all + half_win_days, side="right")
-    matched = np.flatnonzero((hi_idx - lo_idx) == n_sub)
-    n_matched = int(matched.size)
-
-    if n_matched == 0:
-        nan_k = np.full(k_units, np.nan, dtype=np.float64)
-        return {
-            "n_matched": np.asarray(0, dtype=np.int64),
-            "mean_flux_e_per_s": nan_k.copy(),
-            "mean_diff_over_mean": nan_k.copy(),
-            "rms_diff_over_mean": nan_k.copy(),
-            "photon_noise_rel": nan_k.copy(),
-            "rms_diff_over_photon_noise": nan_k.copy(),
-            "sigma_hf_2min_rel": nan_k.copy(),
-            "rms_diff_over_sigma_hf": nan_k.copy(),
-        }
-
-    binned_20s = np.empty((k_units, n_matched), dtype=np.float64)
-    slow_matched = fs_all[:, matched]
-    t_matched = ts_all[matched]
-    for j, m_idx in enumerate(matched):
-        binned_20s[:, j] = np.mean(ff[:, lo_idx[m_idx] : hi_idx[m_idx]], axis=1)
-
-    mean_flux = np.mean(slow_matched, axis=1)
-    denom = np.where(np.abs(mean_flux) > 1e-30, mean_flux, np.nan)
-    diff = slow_matched - binned_20s
-    mean_diff_over_mean = np.mean(diff, axis=1) / denom
-    rms_diff_over_mean = np.std(diff, axis=1) / denom
-    photon_noise_rel = 1.0 / np.sqrt(np.maximum(mean_flux, 1.0) * float(slow_dt_sec))
-    rms_diff_over_photon_noise = rms_diff_over_mean / photon_noise_rel
-
-    step_ok = _consecutive(t_matched)
-    sigma_hf = np.array(
-        [_step_scatter(slow_matched[k] / denom[k], step_ok) for k in range(k_units)],
-        dtype=np.float64,
-    )
-    rms_diff_over_sigma_hf = rms_diff_over_mean / np.where(
-        np.isfinite(sigma_hf) & (sigma_hf > 0.0), sigma_hf, np.nan
-    )
-
-    return {
-        "n_matched": np.asarray(n_matched, dtype=np.int64),
-        "mean_flux_e_per_s": mean_flux,
-        "mean_diff_over_mean": mean_diff_over_mean,
-        "rms_diff_over_mean": rms_diff_over_mean,
-        "photon_noise_rel": photon_noise_rel,
-        "rms_diff_over_photon_noise": rms_diff_over_photon_noise,
-        "sigma_hf_2min_rel": sigma_hf,
-        "rms_diff_over_sigma_hf": rms_diff_over_sigma_hf,
-    }

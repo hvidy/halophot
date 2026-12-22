@@ -27,9 +27,10 @@ from ._contract import (
     read_pixel_quality,
     read_smear_err,
 )
+from ._warn import warn_user
 from .config import MaskConfig
 from .noise import NoiseData, noise_data
-from .observation import Cube
+from .observation import DEFAULT_SPACING_DAYS, Cube, typical_step
 from .tpf import (
     bare_array,
     column_unit,
@@ -41,8 +42,8 @@ from .tpf import (
     tpf_attribute,
 )
 
-#: Cadence spacing (days) of an array that came without times.
-DEFAULT_SPACING_DAYS: float = 1.0 / 48.0
+# Names that lightkurve knows for ``aperture_mask``.
+_APERTURE_NAMES = ("all", "pipeline", "threshold", "default", "background", "empty")
 
 # TESS cadence QUALITY bits excluded before halo fitting (SPOC SDPDD names): attitude tweak (1),
 # safe mode (2), coarse point (4), Earth point (8), Argabrightening (16), reaction-wheel desat
@@ -87,6 +88,7 @@ class Stamp:
         if values is None:
             return None
         unit = column_unit(self.tpf, name, getattr(values, "unit", self.file_unit))
+        # Some files store electrons per cadence, not e-/s: divide those by the exposure time.
         in_counts = self.exposure is not None and is_integrated_unit(unit)
         return Cube(bare_array(values), 1.0 / self.exposure if in_counts else 1.0)
 
@@ -137,12 +139,16 @@ class Stamp:
             if covariance is not None:
                 unit = extension_unit(self.tpf, "BKG_CHOL", self.file_unit)
                 if is_integrated_unit(column_unit(self.tpf, "BKG_CHOL", unit)):
+                    # BKG_CHOL is a square root (Cholesky factor) of the covariance, so it has the
+                    # unit of a flux and is divided once.
                     covariance = BkgCovariance(
                         chol=covariance.chol / self.exposure, basis=covariance.basis
                     )
         background_err = _if_any_positive(self._column("FLUX_BKG_ERR"))
         if all(x is None for x in (self.flux_err, smear_err, covariance, background_err)):
             return None
+        # Pixels that the background was fitted to: part of their noise is subtracted again with the
+        # background.
         fitted = (self.pixel_quality & np.uint16(PixelQuality.BKG_USED)) != 0
         return noise_data(
             flux_err=self.flux_err,
@@ -180,15 +186,20 @@ class Stamp:
         """The pixels allowed by the options ``aperture_mask`` and ``rr``."""
         _, ny, nx = self.flux.shape
         aperture = config.aperture_mask
-        if self.tpf is not None:
+        if isinstance(aperture, str) and aperture == "all":
+            aperture = np.ones((ny, nx), dtype=bool)
+        elif self.tpf is not None:
+            if isinstance(aperture, str) and aperture.lower() not in _APERTURE_NAMES:
+                raise ValueError(
+                    f"There is no aperture_mask={aperture!r}; use 'all', 'pipeline', "
+                    "'threshold', or a boolean mask of shape (ny, nx)."
+                )
             aperture = self.tpf._parse_aperture_mask(aperture)
         elif isinstance(aperture, str):
-            if aperture != "all":
-                raise ValueError(
-                    f"String aperture_mask={aperture!r} requires a TargetPixelFile; "
-                    "pass 'all' or a 2D boolean mask for raw 3D arrays."
-                )
-            aperture = np.ones((ny, nx), dtype=bool)
+            raise ValueError(
+                f"String aperture_mask={aperture!r} requires a TargetPixelFile; "
+                "pass 'all' or a 2D boolean mask for raw 3D arrays."
+            )
         aperture = np.asarray(aperture, dtype=bool)
         if config.rr is not None:
             y, x = np.arange(ny) - ny / 2.0, np.arange(nx) - nx / 2.0
@@ -251,6 +262,10 @@ def _array_times(times: np.ndarray | Time | None, n_cadences: int) -> Time:
     if isinstance(times, Time):
         return times
     if times is None:
+        warn_user(
+            "No times= were given with the array, so a cadence of 30 minutes is assumed. Unless "
+            "that is right, the time axis and every frequency measured from it are wrong."
+        )
         times = np.arange(n_cadences, dtype=np.float64) * DEFAULT_SPACING_DAYS
         return Time(times, format="btjd", scale="tdb")
     times = np.asarray(times, dtype=np.float64)
@@ -276,14 +291,16 @@ def read_stamp(
             )
     if isinstance(tpf, TargetPixelFile):
         time = Time(tpf.time.value, format=tpf.time.format, scale=tpf.time.scale)
-        data, unit = bare_array(tpf.flux), getattr(tpf.flux, "unit", None)
+        flux = tpf.flux  # lightkurve copies the whole cube every time that it is asked for
+        data, unit = bare_array(flux), getattr(flux, "unit", None)
         file_unit = column_unit(tpf, "FLUX", unit)
     else:
         tpf, data, unit = None, bare_array(source), getattr(source, "unit", None)
         if data.ndim != 3:
+            got = f"an array of shape {data.shape}" if data.ndim else type(source).__name__
             raise TypeError(
                 "Expected a lightkurve.TargetPixelFile, FITS path, or 3D (N_cad, ny, nx) array; "
-                f"got {type(source).__name__} with ndim={data.ndim}."
+                f"got {got}."
             )
         time, file_unit = _array_times(times, data.shape[0]), unit
 
@@ -293,9 +310,7 @@ def read_stamp(
     finite = finite[np.isfinite(finite)]
     if finite.size < 2:
         raise ValueError("Input contains fewer than 2 finite timestamps.")
-    steps = np.diff(finite)
-    steps = steps[steps > 0.0]
-    dt_days = float(np.median(steps)) if steps.size > 0 else DEFAULT_SPACING_DAYS
+    dt_days = typical_step(finite)
 
     exposure = None
     if is_integrated_unit(file_unit):

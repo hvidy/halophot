@@ -13,7 +13,22 @@ import halophot
 lc = halophot.extract_halo_lightcurve(tpf)
 ```
 
-This uses only unsaturated halo pixels, picked by physical criteria (see [Pixel eligibility](eligibility.md)), the default L-BFGS solver on the smoothed total-variation objective, and no sigma clipping. For very bright *TESS* stars, prepare the target pixel file with the companion packages `mundey` and `tessbkgd` first (see [Installation](install.md#companion-packages)).
+These are the options you are most likely to need, all given to `extract_halo_lightcurve` by name:
+
+| Option | What it is for |
+|---|---|
+| `aperture_mask` | Which pixels may be used at all (default: the whole stamp) |
+| `sigclip=True` | Leave outliers out when the weights are chosen |
+| `split_times` | Fit parts of the observation separately, for example on each side of a gap |
+| `remove_contaminants=True` | Leave out the pixels of other stars, using a catalogue (see [Pixel eligibility](eligibility.md)) |
+| `halo_fraction` | How far out pixels are used: to where the halo falls to this fraction of the sky (default 0.1) |
+| `sky_level` | The sky in e⁻/s per pixel, for an array or a file without `FLUX_BKG` |
+| `superpixels="contained"` | Also use saturated columns ([below](#contained-column-mode)) |
+| `solver="lp"` | The exact solver ([below](#the-exact-solver)) |
+
+Everything else is for special cases and is described under `MaskConfig` and `OptimConfig` in the [API reference](api.md).
+
+The default uses only unsaturated halo pixels, picked by physical criteria (see [Pixel eligibility](eligibility.md)), the default L-BFGS solver on the smoothed total-variation objective, and no sigma clipping. For very bright *TESS* stars, prepare the target pixel file with the companion packages `mundey` and `tessbkgd` first (see [Installation](install.md#companion-packages)).
 
 Two settings often worth a look, neither of them a "better" setting in general:
 
@@ -50,7 +65,7 @@ print(f"default vs exact: {rms_ppm:.0f} ppm rms on this synthetic example")
 
 ## What to check before you trust a light curve
 
-1. **Read the solver outcome, but do not over-read it.** `lc.meta["HALOEXIT"]` and `HALOCONV`. `converged=False` is expected on real data and is not a measure of accuracy; `"failed"` or a `RuntimeWarning` about a non-finite objective means something is wrong with the input. See [Solvers and diagnostics](solvers.md).
+1. **Read the solver outcome, but do not over-read it.** `lc.meta["HALOEXIT"]` and `HALOCONV`. `converged=False` is common and is not a measure of accuracy; `"failed"` means that something is wrong. [Solvers and diagnostics](solvers.md#the-default-solver-and-its-convergence-flag) says what to do.
 2. **Look at the weight map** (`halophot.plot_diagnostics(lc, tpf)`, or `lc.meta["WEIGHTMAP"]`). Weight concentrated on a handful of pixels, on strap columns (`ELWSTRAP`), or on the diffraction spikes (`ELWSPIKE`) deserves a second look.
 3. **Check how many pixels were eligible** (`ELNELIG`) and why the others were removed (`ELR…` cards). A very small `ELNELIG` means the light curve rests on few pixels.
 4. **Check the sky and the halo model:** `HALOSKY`, `ELSKYN` (how many cadences the sky came from; 0 means your `sky_level` argument), `HALORH` (the eligibility radius) and `HALOFRAC`. A wrong `sky_level` moves the eligibility radius.

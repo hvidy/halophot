@@ -21,14 +21,18 @@ The L-BFGS solver reports why it stopped in `exit_reason` (one of `halophot.opti
 |---|---|---|
 | `"kkt"` | The simplex KKT gap fell below the tolerance | `True` |
 | `"stagnation"` | The objective stopped decreasing (six consecutive tiny steps) while the gradient was small | `False` |
-| `"line_search"` | The line search found no acceptable step | `False` |
+| `"line_search"` | The line search found no acceptable step, close to a minimum | `False` |
 | `"maxiter"` | The iteration limit was reached first | `False` |
-| `"failed"` | A non-finite objective or gradient stopped the solver | `False` |
+| `"failed"` | A value was not finite, or the line search found no acceptable step while the gradient was still large | `False` |
 | `"lp_optimal"` | HiGHS proved optimality of the exact problem (`solver="lp"` only) | `True` |
 
-A `RuntimeWarning` is raised for `"maxiter"`, `"line_search"` and `"failed"`. `"stagnation"` is the usual stop on real data and is silent.
+A `RuntimeWarning` is raised for `"maxiter"`, `"line_search"` and `"failed"`. `"stagnation"` is a usual stop on real data and is silent. There is one warning for each fit; with `split_times` it names the part, and with `sigclip=True` it also covers the first of the two passes, which decides what is an outlier. After `"failed"`, check the input and do not trust the light curve as it is.
 
-**`converged=False` does not tell you how wrong the light curve is.** It says the solver did not reach its tight KKT tolerance, which on long, noisy light curves it normally does not. The flag is expected on full-length *TESS* sectors and is not a measure of accuracy. Raising `maxiter` does not fix it. The size of the effect that matters is the distance from the exact optimum, and that is documented only for the cases below.
+**`converged=False` does not tell you how wrong the light curve is.** It says the solver did not reach its tight KKT tolerance, which on long, noisy light curves it normally does not. The flag is expected on full-length *TESS* sectors and is not a measure of accuracy. 
+
+**What to do after `"maxiter"`.** Run it again with a larger limit, for example `maxiter=2000`, and compare the two light curves and their power spectra in the frequency range you care about. If they agree, the step limit did not matter. If they do not, the difference tells you how uncertain the result is; use the longer run. This matters most in [contained-column mode](superpixels.md), where the exact solver is not available as a check. A larger `maxiter` will often not turn the flag to `True`, because the tolerance is very tight, so compare light curves and not flags.
+
+What matters in the end is the distance from the exact optimum, and that has been measured only for the cases below.
 
 ### Measured accuracy
 

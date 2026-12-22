@@ -2,6 +2,8 @@ site_name: halophot
 nav:
     - Home: index.md
     - Installation: install.md
+    - 'Tutorial: Aldebaran': notebooks/aldebaran.ipynb
+    - 'A very bright TESS star': bright-tess-star.md
     - 'Which options should I use?': choosing-options.md
     - 'Solvers and diagnostics': solvers.md
     - 'Contained-column superpixels': superpixels.md
@@ -11,9 +13,8 @@ nav:
     - 'Custom objectives': objectives.md
     - HPC: hpc.md
     - 'Migrating from v1': migrating.md
+    - 'How halophot works inside': how-it-works.md
     - 'API reference': api.md
-    - 'Examples':
-        - aldebaran: notebooks/aldebaran.ipynb
 
 theme:
   name: material
@@ -21,7 +22,8 @@ theme:
 repo_url: https://github.com/hvidy/halophot
 plugins:
   - search
-  - mkdocs-jupyter
+  - mkdocs-jupyter:
+      markdown_cell_processor: mkdocs
   - mkdocstrings:
       default_handler: python
       handlers:

@@ -22,12 +22,11 @@ import numpy as np
 
 from ._contract import BkgCovariance
 from .cosmic_rays import PixelRepairs
-from .observation import Cube
+from .observation import GAUSS_MAD, Cube
 
 #: Cadences handled at once. Changing it can change results in the last digit.
 BLOCK: int = 8192
 _FLOAT32_EPS = float(np.finfo(np.float32).eps)
-_GAUSS_MAD = 1.482602218505602
 
 
 def blocks(n: int) -> Iterator[slice]:
@@ -150,6 +149,8 @@ def _random_variance(
     ``FLUX_ERR`` is stored in ``float32``, so where the shared parts make up almost all of
     it the difference is rounding error. There the detector's shot noise is used instead.
     """
+    # FLUX_ERR^2 = own noise^2 + background^2 + smear^2. Below the rounding error of FLUX_ERR^2 the
+    # difference means nothing.
     rest = np.maximum(total_sq - background_sq, 0.0) - smear_sq
     subtracted = (smear_sq > 0.0) | (np.isfinite(background_sq) & (background_sq > 0.0))
     rounding = np.where(
@@ -165,6 +166,7 @@ def _random_variance(
 
 def _background_variance(chol: np.ndarray, basis: np.ndarray) -> np.ndarray:
     """``(cadence, pixel)`` variance of the background model at the pixels of ``basis``."""
+    # The coefficients have covariance L L^T (L = chol), so the variance at a pixel is |L^T phi|^2.
     return np.sum(np.square(np.einsum("tqp,qm->tpm", chol, basis)), axis=1)
 
 
@@ -217,6 +219,7 @@ def _pixel_term(
 
     if repairs is not None:
         struck, before, after = variances
+        # Var(a x + b y) = a^2 Var(x) + b^2 Var(y): two cadences have independent noise.
         repaired = np.square(repairs.coef_a) * before + np.square(repairs.coef_b) * after
         usable = np.isfinite(repaired) & np.isfinite(struck)
         change = np.where(usable, (repaired - struck) * weights_sq[repairs.pixel], 0.0)
@@ -264,14 +267,17 @@ def _compute_bg_irls_weights(
         return weight * ones, ones, weight * ones, ones
 
     usable = valid & np.isfinite(flux_bg)
+    # Residuals in units of their error. If they scatter more than 1, the errors were too small and
+    # the limit for outliers grows with the scatter.
     z = np.where(usable, flux_bg / np.sqrt(variance), np.nan)
     scatter = np.ones((fe_bg.shape[0], 1), dtype=np.float64)
     has_z = np.any(np.isfinite(z), axis=1)
     if np.any(has_z):
         centre = np.nanmedian(z[has_z], axis=1, keepdims=True)
-        mad = _GAUSS_MAD * np.nanmedian(np.abs(z[has_z] - centre), axis=1, keepdims=True)
+        mad = GAUSS_MAD * np.nanmedian(np.abs(z[has_z] - centre), axis=1, keepdims=True)
         scatter[has_z] = np.maximum(1.0, mad)
     distance = np.where(usable, np.abs(z) / (4.685 * scatter), 0.0)
+    # Tukey's biweight psi = (1 - q)^2, and rho'' = d(r psi)/dr = (1 - q)(1 - 5 q).
     q, inside = np.square(distance), distance < 1.0
     otherwise = np.where(~np.isfinite(flux_bg), 0.0, 1.0)
     psi = np.where(usable, np.where(inside, np.square(1.0 - q), 0.0), otherwise)
@@ -326,6 +332,7 @@ class _BackgroundFit:
         values, vectors = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
         largest = np.max(values, axis=-1, keepdims=True)
         keep = values > np.maximum(1e-12 * largest, 0.0)
+        # Pseudo-inverse: leave out the directions that the pixels do not constrain.
         inverse = np.where((largest > 0.0) & keep, 1.0 / np.where(keep, values, 1.0), 0.0)
         full_rank = (largest[:, 0] > 0.0) & np.all(keep, axis=-1)
         response = np.einsum("tpi,ti,tqi,q->tp", vectors, inverse, vectors, self.phi_w)
@@ -443,6 +450,8 @@ def _smear_term(
         else:
             at = fit.block(where)
             missing = at.missing
+            # An error in one column reaches the light curve through the weight in that column, less
+            # what the background fit absorbs.
             data = np.einsum("pm,tm,mc->tpc", fit.basis, at.weights, in_column)
             sensitivity = weight[None, :] - np.einsum("tp,tpc->tc", at.response, data)
             sensitivity = np.where(at.solved[:, None], sensitivity, unabsorbed[None, :])
@@ -478,6 +487,7 @@ def _overlap_term(
     rows, cols = rows[in_both], cols[in_both]
     unweighted = None if fit.unweighted is None else fit.unweighted @ basis
 
+    # Cov = sum_m w_m sigma_m^2 W_m (phi_m . G^-1 phi_w), over the pixels m that are in both.
     term = np.zeros(noise.n_cadences)
     for where in blocks(noise.n_cadences):
         at = fit.block(where)
@@ -530,6 +540,7 @@ def light_curve_error(
         if fitted is not None and np.count_nonzero(fitted) >= cov.basis.shape[0]:
             fit = _BackgroundFit(noise, phi_w)
 
+    # Var(light curve) = pixels + smear + background - 2 cov(pixels, background).
     variance = pixel_noise = np.zeros(noise.n_cadences)
     if noise.flux_err is not None:
         if repairs is not None:
@@ -539,6 +550,8 @@ def light_curve_error(
     if noise.smear_err is not None:
         variance = variance + _smear_term(noise, weightmap, fit)
     if cov is not None:
+        # The error of a coefficient has the same sign in all pixels, so add the pixels (phi_w)
+        # before squaring.
         background = np.sum(np.square(np.einsum("tqp,q->tp", cov.chol, phi_w)), axis=1)
         background[_no_fit(cov.chol)] = np.nan
         variance = variance + background
@@ -576,9 +589,8 @@ def compute_coherent_flux_err(
 ) -> np.ndarray:
     """1-sigma error of the light curve ``sum(weightmap_2d * flux) / norm_factor``.
 
-    For use on plain arrays. ``extract_halo_lightcurve`` does not call it: both call
-    :func:`light_curve_error`, which is where to change the noise model. Errors that pixels share (smear and background) are added coherently; see the
-    description at the top of this module.
+    For use on plain arrays. The noise model itself is in :func:`light_curve_error`, which
+    ``extract_halo_lightcurve`` also uses, and is described at the top of this module.
 
     Args:
         weightmap_2d: ``(n_rows, n_columns)`` weights.

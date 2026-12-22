@@ -12,38 +12,38 @@ Tim White, Benjamin Pope, Jonatan Rudrasingam
 
 ## Installation
 
-**`pip install halophot` installs the old v1 package from PyPI** (last release 0.7.6.1), which does not have the API documented here. Install from GitHub; the `dev` branch has everything described in these docs (the `stable` branch is the v2.0.1 release):
+**`pip install halophot` installs the old v1 package from PyPI** (last release 0.7.6.1), which does not have the functions described here. Install this version from GitHub:
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@dev"
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-or clone this repository, check out `dev`, and run
+Use **Python 3.12 or newer**. For Python 3.11, a development install, and the companion packages [`mundey`](https://github.com/hvidy/mundey) and [`tessbkgd`](https://github.com/hvidy/tessbkgd) that prepare *TESS* files of very bright stars, see [docs/install.md](docs/install.md).
 
-```bash
-pip install -e ".[dev]"
-```
+## What it does
 
-Use **Python 3.12 or newer**. Python 3.11 is declared supported, but JAX 0.11 and later need 3.12; on 3.11 pip installs JAX 0.10.x, where a thread pool of 2 or 3 workers running halophot in one process can deadlock in JAX's CPU runtime. Run one extraction per process instead.
+A very bright star saturates the detector: its central pixels overflow and cannot be used. The faint halo of light around them can. `halophot` adds up the halo pixels, giving each one a weight. The weights are never negative and add up to one, and they are chosen to make the light curve as smooth as possible from one image to the next. This works because the star's own changes appear in every pixel and cannot be weighted away, while the effects of the telescope moving and of scattered light differ from pixel to pixel and can.
 
-For very bright *TESS* stars, prepare the target pixel files with the companion packages [`mundey`](https://github.com/hvidy/mundey) (smear and bleed recalibration) and [`tessbkgd`](https://github.com/hvidy/tessbkgd) (background subtraction), installed from their `dev` branches:
-
-```bash
-pip install "git+https://github.com/hvidy/mundey.git@dev"
-pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
-```
-
-`sippy` is a separate package, kept in a private repository; it is not needed for anything described here. Details: [docs/install.md](docs/install.md).
-
-## K2 and TESS Halo Photometry
-
-This package implements Total Variation (TV) halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars in JAX.
-
-We minimize an objective (by default 1st-order smooth Charbonnier total variation) of a normalized light curve formed as a non-negative weighted sum of unsaturated halo pixels, $w \in \Delta^{M-1}$ ($w_i \ge 0$, $\sum_i w_i = 1$), parameterized directly via symmetric zero-mean softmax logits. This removes pointing-jitter and scattered-light systematics cleanly for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
+It is meant for *Kepler* and *K2* stars brighter than about $K_p = 6$, and *TESS* stars brighter than about $T = 4$. The mathematics is in [Solvers and diagnostics](docs/solvers.md).
 
 ## Quickstart
 
-`halophot.extract_halo_lightcurve` accepts a `lightkurve.TargetPixelFile`, a FITS path, or a raw 3D `(N_cad, ny, nx)` array, and returns a `HaloLightCurve` (a `lightkurve.LightCurve` subclass) whose `.to_fits()` writes a `HALOCVER = 1` file with the weight map and solver diagnostics. The example below uses a small synthetic stamp, so it runs without any data:
+Load a target pixel file, extract the light curve, look at the result and save it:
+
+<!-- notest -->
+```python
+import lightkurve as lk
+import halophot
+
+tpf = lk.read("tess...-s_tp.fits")
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
+fig = halophot.plot_diagnostics(lc, tpf)
+lc.to_fits("target_halo_lc.fits", overwrite=True)
+```
+
+`lc` is a `lightkurve` light curve, so everything in `lightkurve` works on it. The [tutorial](docs/notebooks/aldebaran.ipynb) does this for Aldebaran, with public *K2* data.
+
+Without any data at hand, try a small made-up star. An array has no times and no sky level of its own, so you give both:
 
 ```python
 import numpy as np
@@ -60,38 +60,17 @@ cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
 
 lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
 print(len(lc), lc.colnames)
-print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
 ```
 
-A raw array needs `times=` and either `sky_level=` (e⁻/s per pixel) or `halo_fraction=None`; a target pixel file supplies the sky itself. The `RuntimeWarning` you will see on this example (the default solver reached its iteration limit) is explained in [Solvers and diagnostics](docs/solvers.md): `converged=False` is common and is not a measure of how accurate the light curve is.
+You will see a warning that the solver "did not converge". That is common and is not an error: [Solvers and diagnostics](docs/solvers.md#the-default-solver-and-its-convergence-flag) says what it means and what to do.
 
-With real data:
-
-<!-- notest -->
-```python
-import lightkurve as lk
-import halophot
-
-tpf = lk.read("tess...-s_tp.fits")
-lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
-fig = halophot.plot_diagnostics(lc, tpf)
-lc.to_fits("target_halo_lc.fits", overwrite=True)
-```
-
-For array-only workflows, call `halophot.optimise_halo(pixels, times)` directly on a 2D `(M, N)` pixel array.
-
-## Which options should I use?
-
-Start with the defaults. Then:
-
-- **Contained-column superpixel mode** (`superpixels="contained"`, *TESS* 20-s and 2-min only) sums saturated bleed columns that stay inside the stamp into extra pixels the optimiser can weight. It is opt-in. Consider it for very bright stars whose halo alone is faint; compare it with the default rather than assuming it is better. It cannot be combined with the exact solver.
-- **Exact solver** (`solver="lp"`, CLI `--solver lp`) solves the lag-1 total-variation problem exactly instead of by L-BFGS. It is opt-in, and refuses `sigclip=True`, `lag != 1`, non-`"tv"` objectives, `compute_uncertainty=True` and contained-column mode. Use it as a check on the default.
-- **Convergence flag.** With the default solver, `HALOCONV = False` is expected on real, full-length light curves and is not informative. At full-sector length (about 15,000 cadences) the default solver in contained-column mode is 48 to 103 ppm rms from the exact optimum (measured on two real full-sector *TESS* light curves), the same order as solar-like oscillation signals: inspect the power spectrum, and compare options, before drawing conclusions.
-- **Before trusting a light curve** check the weight map, the number of eligible pixels and why the others were removed, the sky and halo-model cards, the contamination cards, the dropped cadences and the pointing correlations. The full checklist is in [docs/choosing-options.md](docs/choosing-options.md).
+Start with the default options. [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
 
 ## Documentation
 
 - [Installation](docs/install.md)
+- [Tutorial](docs/notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data
+- [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`
 - [Which options should I use?](docs/choosing-options.md)
 - [Solvers and diagnostics](docs/solvers.md): default and exact solvers, exit reasons, measured accuracy
 - [Contained-column superpixel mode](docs/superpixels.md)
@@ -101,6 +80,7 @@ Start with the defaults. Then:
 - [Custom JAX objective functions](docs/objectives.md)
 - [HPC (Swinburne NT / OzSTAR)](docs/hpc.md)
 - [Migrating from v1](docs/migrating.md)
+- [How halophot works inside](docs/how-it-works.md)
 - [API reference](docs/api.md)
 
 ## Licence

@@ -38,7 +38,7 @@ On the command line it is available only in `--hlsp-fits` mode:
 halo tess...-s_tp.fits --hlsp-fits --superpixels contained
 ```
 
-`full_well_rate` (CLI `--full-well-rate`, in e⁻/s) overrides the CCD full-well electron rate used in the saturation logic.
+`MaskConfig(full_well_rate=...)` (in e⁻/s; Python only) overrides the CCD full-well electron rate used in the saturation logic.
 
 ## Constraints
 
@@ -49,7 +49,7 @@ halo tess...-s_tp.fits --hlsp-fits --superpixels contained
 
 ## Solver accuracy in this mode
 
-At full-sector length (about 15,000 cadences) the default solver in this mode, with the default 500 steps, is 48 to 103 ppm rms away in light-curve space from the exact optimum of the same problem (measured on two real full-sector *TESS* light curves against an exact solution). The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and is not informative; raising `maxiter` does not fix it. See [Solvers and diagnostics](solvers.md#measured-accuracy).
+At full-sector length (about 15,000 cadences) the default solver in this mode, with the default 500 steps, is 48 to 103 ppm rms away in light-curve space from the exact optimum of the same problem (measured on two real full-sector *TESS* light curves against an exact solution). The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and does not tell you how far away you are. The step limit can matter in this mode, so compare with a run at a larger `maxiter`: see [what to do](solvers.md#the-default-solver-and-its-convergence-flag) and the [measured accuracy](solvers.md#measured-accuracy).
 
 ## What is added to the output
 

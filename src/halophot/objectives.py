@@ -34,6 +34,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .observation import typical_step
+
 __all__ = [
     "OBJECTIVES",
     "charbonnier_abs",
@@ -72,9 +74,9 @@ def register_objective(
 
     Use as a decorator. The function takes the unit-mean light curve ``flux`` and may
     also request any of the keyword arguments ``step_mask``, ``weights``, ``pixels``,
-    ``times``, ``dt_nom`` and ``lag``; it returns a scalar to minimise. Once registered,
-    ``objective="name"`` works in :func:`~halophot.optimise_halo` and
-    :func:`~halophot.extract_halo_lightcurve`.
+    ``times``, ``dt_nom``, ``lag``, ``eps``, ``tau`` and ``gap_tol``; it returns a
+    scalar to minimise. Once registered, ``objective="name"`` works in
+    :func:`~halophot.optimise_halo` and :func:`~halophot.extract_halo_lightcurve`.
     """
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"Objective name must be a non-empty string, got {name!r}.")
@@ -92,6 +94,7 @@ def normalized_flux(weights: jax.Array, pixels: jax.Array) -> jax.Array:
     """Compute the unit-mean weighted light curve ``(w @ pixels) / mean(w @ pixels)``."""
     raw_flux = jnp.dot(weights, pixels)
     mean_f = jnp.mean(raw_flux)
+    # Without this division the smoothest light curve would simply be the faintest.
     safe_mean = jnp.where(jnp.abs(mean_f) > 1e-30, mean_f, 1.0)
     return raw_flux / safe_mean
 
@@ -106,6 +109,7 @@ def charbonnier_abs(x: jax.Array, eps: float | jax.Array) -> jax.Array:
     x_arr = jnp.asarray(x)
     eps_safe = jnp.maximum(jnp.asarray(eps, dtype=x_arr.dtype), jnp.finfo(x_arr.dtype).tiny)
     x2 = jnp.square(x_arr)
+    # About |x| when |x| is much larger than eps, and x^2 / (2 eps) when it is much smaller.
     return x2 / (jnp.sqrt(x2 + eps_safe * eps_safe) + eps_safe)
 
 
@@ -123,12 +127,11 @@ def compute_step_mask(
     if math.isinf(float(gap_tol)):
         return np.ones(n_cad - lag, dtype=bool)
     if dt_nom is None:
-        diffs = np.diff(t_arr)
-        pos = diffs[diffs > 0.0]
-        dt_val = float(np.median(pos)) if pos.size > 0 else (1.0 / 48.0)
+        dt_val = typical_step(t_arr)
     else:
         dt_val = float(dt_nom)
     dt_pair = t_arr[lag:] - t_arr[:-lag]
+    # Keep only pairs that really are lag cadences apart, never a step across a gap.
     return np.abs(dt_pair - float(lag) * dt_val) <= float(gap_tol) * dt_val
 
 
@@ -166,6 +169,7 @@ def tv_o2(
     """2nd-order gap-safe Charbonnier total variation."""
     if 2 * lag >= flux.shape[0]:
         return jnp.zeros((), dtype=flux.dtype)
+    # Zero for a straight line. Both steps must be free of gaps.
     diffs2 = 2.0 * flux[lag:-lag] - flux[2 * lag :] - flux[: -2 * lag]
     mask2 = None if step_mask is None else (step_mask[:-lag] & step_mask[lag:])
     return _masked_mean(charbonnier_abs(diffs2, eps), mask2)
@@ -187,6 +191,7 @@ def tv_exp(
     if tau_val <= 0.0:
         raise ValueError(f"tau must be > 0, got {tau_val!r}.")
     n_cad = flux.shape[0]
+    # Lags beyond 4 tau have a weight exp(-lag / tau) below 2%.
     scan_len = min(max(int(math.ceil(4.0 * tau_val)), 1), n_cad - 1)
     if scan_len < 1:
         return jnp.zeros((), dtype=flux.dtype)
@@ -195,9 +200,12 @@ def tv_exp(
     tau_arr = jnp.asarray(tau_val, dtype=flux.dtype)
     check_gaps = times is not None and dt_nom is not None and not math.isinf(float(gap_tol))
 
+    # Compute each lag again for the gradient instead of storing it, which would need far more
+    # memory.
     @jax.checkpoint
     def _scan_step(carry: tuple[jax.Array, jax.Array], ell: jax.Array):
         num_acc, den_acc = carry
+        # jnp.roll wraps the end of the series round to its start: leave those pairs out.
         in_bounds = idx < (n_cad - ell)
         if check_gaps:
             assert times is not None and dt_nom is not None
@@ -217,6 +225,7 @@ def tv_exp(
     (num_sum, den_sum), _ = jax.lax.scan(
         _scan_step, (zero, zero), jnp.arange(1, scan_len + 1, dtype=jnp.int32)
     )
+    # The weighted mean, over the lags, of the total variation at each lag.
     return jnp.where(den_sum > 0.0, num_sum / jnp.maximum(den_sum, 1e-30), 0.0)
 
 
@@ -318,7 +327,7 @@ def resolve_objective(
             elif p.default is inspect.Parameter.empty:
                 raise TypeError(
                     f"Custom objective {name!r} has unsupported required positional parameter "
-                    f"{p.name!r}; supported names: {_CONTEXT_KEYS[:7]}."
+                    f"{p.name!r}; supported names: {_CONTEXT_KEYS}."
                 )
 
     for p in kw_only_params:
@@ -327,7 +336,7 @@ def resolve_objective(
         elif p.default is inspect.Parameter.empty:
             raise TypeError(
                 f"Custom objective {name!r} has unsupported required keyword parameter "
-                f"{p.name!r}; supported names: {_CONTEXT_KEYS[:7]}."
+                f"{p.name!r}; supported names: {_CONTEXT_KEYS}."
             )
 
     bound = set(pos_keys) | set(kw_keys)

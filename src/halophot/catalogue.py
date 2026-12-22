@@ -34,7 +34,7 @@ from scipy.special import erfinv
 
 from ._contract import PixelQuality, read_bkgsub_state, resolve_cache_dir
 from .config import MaskConfig
-from .observation import Cube, detector_for, median_image
+from .observation import Cube, detector_for, median_image, typical_step
 from .tpf import (
     column_unit,
     estimate_target_mag,
@@ -100,6 +100,7 @@ def _psf_sigma_pix(pixel_scale: float) -> float:
 
 def _sky_mag_limit(pixel_scale: float) -> float:
     """Magnitude of a star as bright as the zodiacal sky in one pixel."""
+    # The star puts half (0.50) of its light in one pixel. The sky there covers pixel_scale^2.
     return _ZODIACAL_SKY_MAG_PER_ARCSEC2 - 2.5 * math.log10(max(pixel_scale**2, 1e-6) / 0.50)
 
 
@@ -234,6 +235,7 @@ def _query_mast(wcs: WCS, shape: tuple[int, int], config: MaskConfig, max_mag: f
     corners = wcs.celestial.pixel_to_world(
         np.array([-0.5, nx - 0.5, -0.5, nx - 0.5]), np.array([-0.5, -0.5, ny - 0.5, ny - 0.5])
     )
+    # Out to the farthest corner, with a margin of 15% and two pixels.
     radius_deg = float(np.max(centre.separation(corners).deg)) * 1.15
     radius_deg += 2.0 * pixel_scale_arcsec(wcs) / 3600.0
     try:
@@ -728,11 +730,8 @@ def _tpf_rates(tpf: Any) -> tuple[Cube, Cube | None]:
     scale = 1.0
     if is_integrated_unit(column_unit(tpf, "FLUX", getattr(tpf.flux, "unit", None))):
         time = getattr(tpf, "time", None)
-        steps = np.zeros(0) if time is None else np.asarray(time.value, dtype=np.float64)
-        steps = np.diff(steps[np.isfinite(steps)])
-        steps = steps[steps > 0.0]
-        dt_days = float(np.median(steps)) if steps.size else 1.0 / 48.0
-        scale = 1.0 / integration_seconds(tpf, dt_days)
+        times = np.zeros(0) if time is None else np.asarray(time.value, dtype=np.float64)
+        scale = 1.0 / integration_seconds(tpf, typical_step(times[np.isfinite(times)]))
     flux = Cube(np.asarray(getattr(tpf.flux, "value", tpf.flux)), scale)
 
     background = tpf_attribute(tpf, "flux_bkg")

@@ -4,13 +4,13 @@
 
 `pip install halophot` installs the **PyPI release, which is the old v1 package** (its last release is 0.7.6.1). It does not have the v2 API described in these docs: no `extract_halo_lightcurve`, no `MaskConfig`/`OptimConfig`, no contained-column mode, no exact solver. Install from GitHub instead.
 
-The `dev` branch has everything documented here, including the features listed under *Unreleased* in the [changelog](https://github.com/hvidy/halophot/blob/dev/CHANGELOG.md). The `stable` branch is the v2.0.1 release (tag `v2.0.1`) and does not have them.
+These pages describe version 2.1.0 (see the [changelog](https://github.com/hvidy/halophot/blob/v2.1.0/CHANGELOG.md)):
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@dev"
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-For development, clone the repository and install it editable (this also gives you the tests and the `docs` extras):
+For development, clone the repository and install the `dev` branch editable. It may be ahead of the release; this also gives you the tests and the `docs` extras:
 
 ```bash
 git clone https://github.com/hvidy/halophot.git
@@ -37,17 +37,15 @@ Use **Python 3.12 or newer**.
 You can use `halophot` on its own with any `lightkurve` target pixel file, a FITS path, or a plain array; the companions improve the input for very bright *TESS* stars. As with `halophot`, the PyPI releases of these packages can lag behind, so install the `dev` branches:
 
 ```bash
-pip install "git+https://github.com/hvidy/mundey.git@dev"
+pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
 pip install "git+https://github.com/hvidy/tessbkgd.git@dev"
 ```
 
-`mundey` has an optional `hpc` extra (`fsspec`, `s3fs`) for streaming calibration files from the anonymous MAST S3 bucket; to add it:
-
-```bash
-pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@dev"
-```
+Keep the `[hpc]`, on a laptop too: it adds `fsspec` and `s3fs`, which `mundey` needs to download its calibration files.
 
 Both packages require Python 3.11 or newer; see their own READMEs for their options.
+
+[A very bright TESS star](bright-tess-star.md) shows the three used together.
 
 ## `sippy`
 

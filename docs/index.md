@@ -11,12 +11,15 @@ A saturated star spills charge along the CCD columns, so its core pixels are unu
 ## Where to go next
 
 - [Installation](install.md): read this first. `pip install halophot` gives the old v1 package.
+- [Tutorial](notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data, in five steps.
+- [A very bright TESS star](bright-tess-star.md): which steps to run in `mundey`, `tessbkgd` and `halophot`.
 - [Which options should I use?](choosing-options.md): the default path, and when to consider contained-column mode or the exact solver.
 - [Solvers and diagnostics](solvers.md): the two solvers, what the convergence flag means and does not mean, and the measured accuracy.
 - [Contained-column superpixel mode](superpixels.md)
 - [Pixel eligibility and masking](eligibility.md)
 - [Outputs](outputs.md): light-curve columns, quality flags and FITS header cards.
 - [Command line](cli.md), [custom objectives](objectives.md), [HPC](hpc.md), [migrating from v1](migrating.md), [API reference](api.md).
+- [How halophot works inside](how-it-works.md): where to look to change something.
 
 ## Quickstart
 
@@ -41,7 +44,7 @@ print(len(lc), lc.colnames)
 
 A raw 3D array needs `times=` (days) and either `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`; without one of them the call raises a `ValueError`, because the halo-bearing pixel floor is defined relative to the sky (see [Pixel eligibility](eligibility.md)). With a `lightkurve` target pixel file the sky is read from its `FLUX_BKG` column and neither is needed.
 
-On this example you will see a `RuntimeWarning` that the L-BFGS solver "did not converge" after 500 steps. That is the default solver reporting that it stopped on its iteration limit; it is not an error and not, by itself, a measure of how inaccurate the light curve is. [Solvers and diagnostics](solvers.md) explains how to interpret it.
+On this example you will see a warning that the solver "did not converge" after 500 steps. That is common and is not an error: [Solvers and diagnostics](solvers.md#the-default-solver-and-its-convergence-flag) says what it means and what to do.
 
 ```python
 print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")

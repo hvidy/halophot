@@ -136,12 +136,11 @@ class MaskConfig:
     full_well_rate: float | None = None
 
     def __post_init__(self) -> None:
-        rule = self.contaminant_rule
-        if rule == "flux_fraction":  # the name this rule had before "per_star" existed
-            rule = "tolerance"
-        if rule not in CONTAMINANT_RULES:
-            raise ValueError(f"contaminant_rule must be one of {CONTAMINANT_RULES}, got {rule!r}.")
-        object.__setattr__(self, "contaminant_rule", rule)
+        if self.contaminant_rule not in CONTAMINANT_RULES:
+            raise ValueError(
+                f"contaminant_rule must be one of {CONTAMINANT_RULES}, "
+                f"got {self.contaminant_rule!r}."
+            )
         if not float(self.dilution_limit) > 0.0:
             raise ValueError(f"dilution_limit must be positive, got {self.dilution_limit!r}.")
         if self.halo_fraction is not None and not 0.0 < float(self.halo_fraction) < 1.0:
@@ -161,3 +160,5 @@ class MaskConfig:
                     f"MaskConfig.full_well_rate must be finite and > 0, got {self.full_well_rate!r}."
                 )
             object.__setattr__(self, "full_well_rate", fw)
+        if isinstance(self.sub, bool) or int(self.sub) < 1:
+            raise ValueError(f"sub must be an integer >= 1, got {self.sub!r}.")

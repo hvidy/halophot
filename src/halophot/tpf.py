@@ -13,10 +13,14 @@ from typing import Any
 
 import astropy.units as u
 import numpy as np
+from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
 
 from .observation import Cube, detector_for, nan_reduce
+
+#: Header entries that may hold the magnitude of the target, best first.
+TARGET_MAG_KEYS: tuple[str, ...] = ("TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG")
 
 
 def bare_array(values: Any) -> np.ndarray:
@@ -173,13 +177,16 @@ def median_time(tpf: Any) -> Time | None:
 
 
 def tpf_wcs(tpf: Any) -> WCS | None:
-    """The celestial WCS, from the file object, the ``APERTURE`` extension or extension 2."""
+    """The celestial WCS, as lightkurve gives it or from the extensions of the file."""
     wcs = tpf_attribute(tpf, "wcs")
     if wcs is not None and wcs.has_celestial:
         return wcs
     hdus = getattr(tpf, "hdu", None)
-    if hdus is None:
-        return None
+    return None if hdus is None else celestial_wcs(hdus)
+
+
+def celestial_wcs(hdus: fits.HDUList) -> WCS | None:
+    """The celestial WCS in the ``APERTURE`` extension, else in extension 2."""
     for name, present in (("APERTURE", "APERTURE" in hdus), (2, len(hdus) > 2)):
         if present:
             wcs = WCS(hdus[name].header)
@@ -197,7 +204,7 @@ def estimate_target_mag(
 ) -> float | None:
     """Target magnitude from the file's header, else from the summed flux of the median stamp."""
     for header in _headers(tpf, 0):
-        for value in header_numbers(header, "TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG"):
+        for value in header_numbers(header, *TARGET_MAG_KEYS):
             return value
 
     if flux is None or np.ndim(flux) != 3 or np.size(flux) == 0:

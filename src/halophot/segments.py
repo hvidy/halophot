@@ -15,7 +15,7 @@ import numpy as np
 from ._contract import read_bkgsub_state
 from .config import MaskConfig
 from .noise import BLOCK
-from .observation import Cube, detector_for, nan_reduce
+from .observation import MAX_POINTING_OFFSET_PIX, Cube, detector_for, nan_reduce
 from .output import SOLVER_CARDS, HaloLightCurve
 from .stamp import Stamp
 from .superpixel_report import SUPERPIXEL_CARDS
@@ -41,7 +41,8 @@ def split_cadences(
     first, last = float(np.nanmin(times)), float(np.nanmax(times))
     if splits[0] <= first or splits[-1] >= last:
         raise ValueError(
-            f"All split_times {splits.tolist()} must lie strictly inside ({first}, {last})."
+            f"All split_times {splits.tolist()} must lie strictly inside ({first}, {last}), the "
+            "first and last time of the data. Give them in the same time system (such as BTJD)."
         )
     starts = [int(np.flatnonzero(np.isfinite(times) & (times > split))[0]) for split in splits]
     if starts[0] <= 0 or starts[-1] >= times.size:
@@ -63,7 +64,7 @@ def _steady_cadences(stamp: Stamp) -> np.ndarray:
         known = timed & np.isfinite(x) & np.isfinite(y)
         if np.sum(known) >= 0.8 * np.sum(timed):
             offset = np.hypot(x - np.nanmedian(x[timed]), y - np.nanmedian(y[timed]))
-            steady = known & (offset < 5.0)
+            steady = known & (offset < MAX_POINTING_OFFSET_PIX)
             if np.any(steady):
                 return np.flatnonzero(steady)
     return np.flatnonzero(timed)
@@ -116,6 +117,7 @@ def match_flux_scales(
     Returns the scaled light curves and the factors.
     """
     image = _reference_image(stamp, config)
+    # What the weights of each part give on one and the same image.
     levels = [float(np.sum(segment.meta["WEIGHTMAP"] * image)) for segment in segments]
     usable = [np.isfinite(level) and level > 1e-30 for level in levels]
     if not any(usable):
@@ -151,6 +153,7 @@ def _solver_cards(segments: list[HaloLightCurve]) -> dict[str, Any]:
         rank = _EXIT_SEVERITY.index(reason) if reason in _EXIT_SEVERITY else 0
         tolerance = float(meta.get("HALOKTOL", 0.0) or 0.0)
         gap = float(meta.get("HALOKKT", 0.0) or 0.0)
+        # max() then finds the worst exit reason and, among equals, the largest gap.
         return -rank, gap / tolerance if tolerance > 0.0 else 0.0
 
     metas = [segment.meta for segment in segments]
