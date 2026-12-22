@@ -1,6 +1,6 @@
 """The sky background: its level, the pixels that hold nothing else, and scattered light.
 
-* :func:`sky_level` gives the sky brightness that sets how far out the halo is usable.
+* :func:`_sky_level` gives the sky brightness that sets how far out the halo is usable.
 * :func:`sky_only_pixels` finds background-subtracted pixels with no measurable starlight.
 * :func:`glare_cadences` finds the cadences spoiled by scattered Earthlight.
 """
