@@ -28,6 +28,12 @@ _DROP_IMPULSE_FRACTION = 0.01  # drop a cadence only if the hit adds over 1% of 
 _DROP_MAX_FRACTION = 0.03  # and never more than 3% of the cadences
 
 
+def cosmic_rays_expected(dt_days: float | None, mitigated: bool | None) -> bool:
+    """Whether hits are still in the data: a fast cadence, or ``CRMITEN`` is ``False``."""
+    fast = dt_days is not None and 0.0 < dt_days <= FAST_CADENCE_DAYS
+    return fast or mitigated is False
+
+
 def contiguous_steps(
     cadences: np.ndarray, times: np.ndarray | None, dt_days: float | None
 ) -> np.ndarray:

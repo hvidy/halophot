@@ -18,15 +18,9 @@ from typing import Any
 import numpy as np
 from astropy.io import fits
 
+from .observation import robust_sigma, typical_step
+
 __all__ = ["build_ensemble_cbvs", "cotrend_lightcurve", "load_tess_spoc_cbvs"]
-
-
-def _robust_sigma(x: np.ndarray) -> float:
-    """``1.4826 * MAD`` of the finite entries of ``x`` (``NaN`` if there are none)."""
-    fin = x[np.isfinite(x)]
-    if fin.size == 0:
-        return np.nan
-    return float(1.4826 * np.median(np.abs(fin - np.median(fin))))
 
 
 def build_ensemble_cbvs(flux_matrix: np.ndarray, *, n_components: int = 4) -> np.ndarray:
@@ -46,7 +40,7 @@ def build_ensemble_cbvs(flux_matrix: np.ndarray, *, n_components: int = 4) -> np
     for star in flux:
         med = np.nanmedian(star) if np.any(np.isfinite(star)) else np.nan
         rel = star / med - 1.0 if (np.isfinite(med) and med != 0.0) else np.full_like(star, np.nan)
-        scale = _robust_sigma(rel)
+        scale = robust_sigma(rel)
         if np.isfinite(scale) and scale > 0.0:
             rows.append((rel - np.nanmedian(rel)) / scale)
     if not rows:
@@ -105,10 +99,9 @@ def _interp_columns(native: np.ndarray, src_time: np.ndarray, dst_time: np.ndarr
     """Linearly interpolate each finite CBV row onto ``dst_time`` across steps <= 1.5 cadences."""
     out = np.full((native.shape[0], dst_time.size), np.nan, dtype=np.float64)
     t_fin = np.sort(src_time[np.isfinite(src_time)])
-    steps = np.diff(t_fin)
-    if not np.any(steps > 0.0):
+    max_step = 1.5 * typical_step(t_fin, default=0.0)
+    if max_step == 0.0:
         return out
-    max_step = 1.5 * float(np.median(steps[steps > 0.0]))
     for k, row in enumerate(native):
         ok = np.isfinite(src_time) & np.isfinite(row)
         if np.sum(ok) < 2:
@@ -165,8 +158,8 @@ def load_tess_spoc_cbvs(
             return _align_columns(native, keys["CADENCENO"], cad, tol=0.0)
         return _interp_columns(native, keys["TIME"], np.asarray(time_btjd, dtype=np.float64))
     if time_btjd is not None:
-        steps = np.diff(np.sort(keys["TIME"][np.isfinite(keys["TIME"])]))
-        half = 0.5 * float(np.median(steps[steps > 0.0])) if np.any(steps > 0.0) else 0.0
+        known = np.sort(keys["TIME"][np.isfinite(keys["TIME"])])
+        half = 0.5 * typical_step(known, default=0.0)
         return _align_columns(native, keys["TIME"], np.asarray(time_btjd, dtype=np.float64), tol=half)
     return native
 
@@ -236,7 +229,7 @@ def cotrend_lightcurve(
     beta = _ridge_wls(design[mask], y[mask], w[mask], l2_reg)
     for _ in range(int(n_iter)):
         resid = y - design @ beta
-        scale, centre = _robust_sigma(resid[mask]), np.median(resid[mask])
+        scale, centre = robust_sigma(resid[mask]), np.median(resid[mask])
         new_mask = base_mask & (np.abs(resid - centre) <= sigma_clip * scale)
         if not np.isfinite(scale) or scale <= 0.0 or np.sum(new_mask) <= k_eff + 1:
             break

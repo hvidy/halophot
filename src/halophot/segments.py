@@ -15,7 +15,7 @@ import numpy as np
 from ._contract import read_bkgsub_state
 from .config import MaskConfig
 from .noise import BLOCK
-from .observation import Cube, detector_for, nan_reduce
+from .observation import MAX_POINTING_OFFSET_PIX, Cube, detector_for, nan_reduce
 from .output import SOLVER_CARDS, HaloLightCurve
 from .stamp import Stamp
 from .superpixel_report import SUPERPIXEL_CARDS
@@ -63,7 +63,7 @@ def _steady_cadences(stamp: Stamp) -> np.ndarray:
         known = timed & np.isfinite(x) & np.isfinite(y)
         if np.sum(known) >= 0.8 * np.sum(timed):
             offset = np.hypot(x - np.nanmedian(x[timed]), y - np.nanmedian(y[timed]))
-            steady = known & (offset < 5.0)
+            steady = known & (offset < MAX_POINTING_OFFSET_PIX)
             if np.any(steady):
                 return np.flatnonzero(steady)
     return np.flatnonzero(timed)

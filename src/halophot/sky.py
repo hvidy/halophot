@@ -13,7 +13,14 @@ import numpy as np
 from scipy import ndimage
 
 from ._contract import PixelQuality
-from .observation import BLOCK_CADENCES, Cube, Observation, nan_reduce, noise_from_steps
+from .observation import (
+    BLOCK_CADENCES,
+    Cube,
+    Observation,
+    nan_reduce,
+    noise_from_steps,
+    robust_sigma,
+)
 
 # ------------------------------------------------------------------------------- level
 
@@ -270,7 +277,7 @@ def _quiet_baseline(values: np.ndarray) -> tuple[float, float]:
         return np.inf, 0.0
     low = finite[finite <= np.percentile(finite, 75.0)]
     median = float(np.median(low))
-    return median, float(1.4826 * np.median(np.abs(low - median)))
+    return median, robust_sigma(low)
 
 
 def _hysteretic_glare_mask(

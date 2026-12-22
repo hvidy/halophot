@@ -161,3 +161,5 @@ class MaskConfig:
                     f"MaskConfig.full_well_rate must be finite and > 0, got {self.full_well_rate!r}."
                 )
             object.__setattr__(self, "full_well_rate", fw)
+        if isinstance(self.sub, bool) or int(self.sub) < 1:
+            raise ValueError(f"sub must be an integer >= 1, got {self.sub!r}.")

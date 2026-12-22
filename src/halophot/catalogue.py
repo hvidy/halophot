@@ -34,7 +34,7 @@ from scipy.special import erfinv
 
 from ._contract import PixelQuality, read_bkgsub_state, resolve_cache_dir
 from .config import MaskConfig
-from .observation import Cube, detector_for, median_image
+from .observation import Cube, detector_for, median_image, typical_step
 from .tpf import (
     column_unit,
     estimate_target_mag,
@@ -728,11 +728,8 @@ def _tpf_rates(tpf: Any) -> tuple[Cube, Cube | None]:
     scale = 1.0
     if is_integrated_unit(column_unit(tpf, "FLUX", getattr(tpf.flux, "unit", None))):
         time = getattr(tpf, "time", None)
-        steps = np.zeros(0) if time is None else np.asarray(time.value, dtype=np.float64)
-        steps = np.diff(steps[np.isfinite(steps)])
-        steps = steps[steps > 0.0]
-        dt_days = float(np.median(steps)) if steps.size else 1.0 / 48.0
-        scale = 1.0 / integration_seconds(tpf, dt_days)
+        times = np.zeros(0) if time is None else np.asarray(time.value, dtype=np.float64)
+        scale = 1.0 / integration_seconds(tpf, typical_step(times[np.isfinite(times)]))
     flux = Cube(np.asarray(getattr(tpf.flux, "value", tpf.flux)), scale)
 
     background = tpf_attribute(tpf, "flux_bkg")

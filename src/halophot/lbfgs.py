@@ -30,8 +30,6 @@ def _simplex_kkt_weights(
     w: jax.Array,
     p_bar: jax.Array | None,
     p_rms: jax.Array | None,
-    *,
-    clamp_min_one: bool,
 ) -> jax.Array:
     """Return continuous per-coordinate brightness scaling factors for simplex KKT violations."""
     if p_bar is None:
@@ -39,8 +37,7 @@ def _simplex_kkt_weights(
     r_bar = jnp.dot(w, p_bar)
     p_denom = jnp.maximum(p_rms if p_rms is not None else p_bar, 1e-30)
     ratio = r_bar / p_denom
-    scaled = jnp.maximum(1.0, ratio) if clamp_min_one else ratio
-    return jnp.where(r_bar > 0.0, scaled, 1.0)
+    return jnp.where(r_bar > 0.0, jnp.maximum(1.0, ratio), 1.0)
 
 
 def _simplex_logit_grad_and_kkt(
@@ -65,7 +62,7 @@ def _simplex_logit_grad_and_kkt(
     w_dot_gw = jnp.dot(w, gw)
     g_xi = scale * w * (gw - w_dot_gw)
     viol = w_dot_gw - gw
-    kkt_weight = _simplex_kkt_weights(w, p_bar, p_rms, clamp_min_one=True)
+    kkt_weight = _simplex_kkt_weights(w, p_bar, p_rms)
     kkt_gap = jnp.maximum(jnp.max(kkt_weight * viol), 0.0)
     return g_xi, kkt_gap
 
@@ -78,7 +75,7 @@ def _simplex_ref_kkt0(
 ) -> jax.Array:
     """Compute initial brightness-invariant simplex KKT reference scale at ``w0``."""
     viol0 = jnp.dot(w0, gw0) - gw0
-    ref_weight0 = _simplex_kkt_weights(w0, p_bar, p_rms, clamp_min_one=True)
+    ref_weight0 = _simplex_kkt_weights(w0, p_bar, p_rms)
     return jnp.maximum(jnp.max(ref_weight0 * viol0), 0.0)
 
 
@@ -177,7 +174,7 @@ def _suppressed_kkt_violations(
     supp_thresh: float | jax.Array,
 ) -> jax.Array:
     """Return boolean mask of suppressed coordinates violating ``kkt_tol``."""
-    w_kkt = _simplex_kkt_weights(w, p_bar, p_rms, clamp_min_one=True)
+    w_kkt = _simplex_kkt_weights(w, p_bar, p_rms)
     eff_viol = w_kkt * (jnp.dot(w, gw) - gw)
     return (w < supp_thresh) & (eff_viol > kkt_tol)
 
@@ -197,7 +194,7 @@ def _lift_suppressed_logits(
     max_ls: int = 48,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Monotone Armijo Frank-Wolfe lift directly on ``violating`` logits without gauge jumps."""
-    w_kkt = _simplex_kkt_weights(w_curr, p_bar, p_rms, clamp_min_one=True)
+    w_kkt = _simplex_kkt_weights(w_curr, p_bar, p_rms)
     raw_res = w_kkt * (jnp.dot(w_curr, gw_curr) - gw_curr)
     eff_dir = jnp.where(violating, jnp.maximum(raw_res, 0.0), 0.0)
     dir_sum = jnp.sum(eff_dir)

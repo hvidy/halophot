@@ -29,7 +29,7 @@ from lightkurve.targetpixelfile import KeplerTargetPixelFile, TessTargetPixelFil
 
 from ._precision import in_float64
 from ._warn import warn_user
-from .cosmic_rays import FAST_CADENCE_DAYS, PixelRepairs, repair_cosmic_rays
+from .cosmic_rays import PixelRepairs, cosmic_rays_expected, repair_cosmic_rays
 from .eligibility import weight_diagnostics
 from .masking import HaloMaskResult, MaskConfig, build_halo_masks
 from .noise import (
@@ -40,6 +40,7 @@ from .noise import (
     compute_coherent_flux_err,
     light_curve_error,
 )
+from .observation import mean_or_one
 from .optimise import HaloFitResult, OptimConfig, optimise_halo
 from .output import (
     HaloKeplerLightCurve,
@@ -106,10 +107,7 @@ def _resolve_configs(
         resolved.append(dataclasses.replace(config, **{name: options.pop(name) for name in names}))
     for name in options:
         raise TypeError(f"extract_halo_lightcurve() got an unexpected keyword argument {name!r}")
-    mask, optim = resolved
-    if isinstance(mask.sub, bool) or int(mask.sub) < 1:
-        raise ValueError(f"sub must be an integer >= 1, got {mask.sub!r}.")
-    return mask, optim
+    return resolved[0], resolved[1]
 
 
 # ------------------------------------------------------------ the rows that are added up
@@ -256,12 +254,6 @@ def _contained_columns(
     stamp: Stamp, choice: HaloMaskResult, config: MaskConfig
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
     """Find the saturated columns whose charge stays on the stamp, so that it can be summed."""
-    if stamp.tpf is not None and not stamp.background_subtracted:
-        raise ValueError(
-            "superpixels='contained' requires a background-subtracted FLUX (BKGSUB=True): "
-            "the coherent background variance of a column sum is only propagated for "
-            "background-subtracted input."
-        )
     wanted = choice.pixel_mask | np.any(choice.saturated_mask, axis=0)
     cadences = np.flatnonzero(choice.cadence_mask)
     return build_superpixel_units(
@@ -321,10 +313,9 @@ def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
     for where, values in stamp.flux.blocks(cadences, rows, cols, BLOCK):
         pixels[:, where] = values.T
     times, repairs = stamp.times[cadences], None
-    fast = 0.0 < stamp.dt_days <= FAST_CADENCE_DAYS
-    if config.mask_cosmic_rays and rows.size >= 5:
-        if fast or cosmic_rays_mitigated(stamp.tpf) is False:
-            repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
+    expected = cosmic_rays_expected(stamp.dt_days, cosmic_rays_mitigated(stamp.tpf))
+    if config.mask_cosmic_rays and expected and rows.size >= 5:
+        repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
     return _Inputs(
         sums=sums,
         rows=rows,
@@ -386,8 +377,8 @@ def _centroids(
         measure(where, stamp.flux.read(where, rows, cols))
     if inputs.any_repaired:  # again for these cadences, from the mended pixels
         mended = np.flatnonzero(inputs.repaired)
-        for start in range(0, mended.size, BLOCK):
-            some = mended[start : start + BLOCK]
+        for where in blocks(mended.size):
+            some = mended[where]
             pixels = inputs.pixels[:, some].T
             if in_units:
                 flux = np.asfortranarray(stamp.flux.read(inputs.cadences[some], rows, cols))
@@ -493,9 +484,7 @@ def _light_curve(
     inlier = np.zeros(n_cadences, dtype=bool)
     inlier[used[fit.inlier_mask]] = True
     in_mean = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
-    mean_flux = float(np.mean(fit.raw_flux[in_mean]))
-    if not np.isfinite(mean_flux) or abs(mean_flux) <= 1e-30:
-        mean_flux = 1.0
+    mean_flux = mean_or_one(fit.raw_flux[in_mean])
     norm = mean_flux if normalize else 1.0
 
     flux = np.full(n_cadences, np.nan)

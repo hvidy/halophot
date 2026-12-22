@@ -160,10 +160,6 @@ class SuperpixelReport:
             }
         )
 
-    def to_fits_hdu(self) -> fits.BinTableHDU:
-        """:meth:`to_table` as the FITS extension ``SUPERPIXELS``."""
-        return superpixels_hdu([self])
-
 
 #: ``{header key: (attribute of the report, comment)}``.
 _CARDS: dict[str, tuple[str, str]] = {

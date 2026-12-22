@@ -22,12 +22,11 @@ import numpy as np
 
 from ._contract import BkgCovariance
 from .cosmic_rays import PixelRepairs
-from .observation import Cube
+from .observation import GAUSS_MAD, Cube
 
 #: Cadences handled at once. Changing it can change results in the last digit.
 BLOCK: int = 8192
 _FLOAT32_EPS = float(np.finfo(np.float32).eps)
-_GAUSS_MAD = 1.482602218505602
 
 
 def blocks(n: int) -> Iterator[slice]:
@@ -269,7 +268,7 @@ def _compute_bg_irls_weights(
     has_z = np.any(np.isfinite(z), axis=1)
     if np.any(has_z):
         centre = np.nanmedian(z[has_z], axis=1, keepdims=True)
-        mad = _GAUSS_MAD * np.nanmedian(np.abs(z[has_z] - centre), axis=1, keepdims=True)
+        mad = GAUSS_MAD * np.nanmedian(np.abs(z[has_z] - centre), axis=1, keepdims=True)
         scatter[has_z] = np.maximum(1.0, mad)
     distance = np.where(usable, np.abs(z) / (4.685 * scatter), 0.0)
     q, inside = np.square(distance), distance < 1.0

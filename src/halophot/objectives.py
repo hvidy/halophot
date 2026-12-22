@@ -34,6 +34,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .observation import typical_step
+
 __all__ = [
     "OBJECTIVES",
     "charbonnier_abs",
@@ -123,9 +125,7 @@ def compute_step_mask(
     if math.isinf(float(gap_tol)):
         return np.ones(n_cad - lag, dtype=bool)
     if dt_nom is None:
-        diffs = np.diff(t_arr)
-        pos = diffs[diffs > 0.0]
-        dt_val = float(np.median(pos)) if pos.size > 0 else (1.0 / 48.0)
+        dt_val = typical_step(t_arr)
     else:
         dt_val = float(dt_nom)
     dt_pair = t_arr[lag:] - t_arr[:-lag]

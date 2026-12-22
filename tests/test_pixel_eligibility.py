@@ -31,13 +31,9 @@ from astropy.wcs import WCS
 from scipy import optimize, sparse
 
 from halophot._contract import PixelQuality
-from halophot.eligibility import (
-    contaminant_tolerance,
-    fit_halo_profile,
-    locate_target,
-    register_catalogue,
-    weight_diagnostics,
-)
+from halophot.contaminants import contaminant_tolerance, register_catalogue
+from halophot.eligibility import weight_diagnostics
+from halophot.halo_profile import fit_halo_profile, locate_target
 from halophot.lightcurve import write_lightcurve_fits
 from halophot.masking import (
     DEFAULT_EXCLUDE_QUALITY,
@@ -531,7 +527,7 @@ def test_registration_uses_stars_beside_uncollected_columns_and_the_bleed_trail(
 
 def test_core_width_fit_is_not_pulled_to_its_bound_by_a_free_background() -> None:
     """The Gaussian core width and flux scale of the real stamp came out at 2.5 px and 6."""
-    from halophot.eligibility import fit_core_width
+    from halophot.contaminants import fit_core_width
 
     img, cat_row, cat_col, rate = _stamp_with_bleed_and_uncollected_columns(0.4, 0.001)
     blocked = ~np.isfinite(img)
@@ -543,7 +539,7 @@ def test_core_width_fit_is_not_pulled_to_its_bound_by_a_free_background() -> Non
 
 
 def test_contaminant_fraction_is_a_ratio_of_predictions_not_of_the_observed_flux() -> None:
-    from halophot.eligibility import contaminant_fraction
+    from halophot.contaminants import contaminant_fraction
 
     predicted = np.array([0.02, 0.02, 0.0, 0.5])
     halo = np.array([10.0, 10.0, 10.0, 0.0])

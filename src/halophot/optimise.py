@@ -35,6 +35,7 @@ from .clipping import cadence_scaled_sigclip_mask
 from .lbfgs import _run_simplex_lbfgs_loop, _simplex_logit_grad_and_kkt
 from .lp import LP_REL_GAP_TOL, _unit_mean_flux, lp_option_error, solve_tv_lp
 from .objectives import compute_step_mask, normalized_flux, resolve_objective
+from .observation import DEFAULT_SPACING_DAYS
 from .simplex import initial_logits, logits_to_weights
 
 __all__ = [
@@ -353,7 +354,7 @@ def _checked_problem(
         )
 
     if times is None:
-        times = np.arange(n_cad, dtype=np.float64) * (1.0 / 48.0)
+        times = np.arange(n_cad, dtype=np.float64) * DEFAULT_SPACING_DAYS
     else:
         times = np.asarray(times, dtype=np.float64)
         if times.shape != (n_cad,):

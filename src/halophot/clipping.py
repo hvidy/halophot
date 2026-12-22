@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 from astropy.stats import mad_std, sigma_clip
 
+from .observation import DEFAULT_SPACING_DAYS, typical_step
+
 
 def cadence_scaled_sigclip_mask(
     flux: np.ndarray,
@@ -38,11 +40,9 @@ def cadence_scaled_sigclip_mask(
 
     if dt_days is None:
         if t_arr is not None:
-            diffs = np.diff(t_arr[fin_idx])
-            pos = diffs[diffs > 0.0]
-            dt_val = float(np.median(pos)) if pos.size > 0 else (1.0 / 48.0)
+            dt_val = typical_step(t_arr[fin_idx])
         else:
-            dt_val = 1.0 / 48.0
+            dt_val = DEFAULT_SPACING_DAYS
     else:
         dt_val = float(dt_days)
 

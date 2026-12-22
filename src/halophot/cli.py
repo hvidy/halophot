@@ -39,8 +39,9 @@ from .halo_tools import (
 )
 from .lightcurve import extract_halo_lightcurve
 from .lp import lp_option_error
+from .observation import typical_step
 from .optimise import OptimConfig, cadence_scaled_savgol_window
-from .tpf import bare_array, estimate_target_mag, header_numbers
+from .tpf import TARGET_MAG_KEYS, bare_array, celestial_wcs, estimate_target_mag, header_numbers
 
 #: Default cuts of a K2 campaign, as cadence numbers (``--do-split`` without a time).
 _CAMPAIGN_SPLITS: dict[int, list[int]] = {4: [550, 2200]}
@@ -376,11 +377,7 @@ def _read_tpf_header_context(fname: str) -> tuple[str, int | None, int | None, i
 def _read_tpf_wcs_and_target(fname: str) -> tuple[WCS | None, tuple[float, float] | None]:
     """The celestial WCS and the ``(RA_OBJ, DEC_OBJ)`` of the target."""
     with fits.open(fname) as hdul:
-        wcs = None
-        for name, present in (("APERTURE", "APERTURE" in hdul), (2, len(hdul) > 2)):
-            if wcs is None and present:
-                candidate = WCS(hdul[name].header)
-                wcs = candidate if candidate.has_celestial else None
+        wcs = celestial_wcs(hdul)
         ra, dec = hdul[0].header.get("RA_OBJ"), hdul[0].header.get("DEC_OBJ")
     target = (float(ra), float(dec)) if ra is not None and dec is not None else None
     return wcs, target
@@ -420,8 +417,7 @@ def _read_raw_tpf_times(fname: str) -> np.ndarray:
 def _read_tpf_header_mag(fname: str) -> float | None:
     """The magnitude of the target in the primary header, if there is one."""
     with fits.open(fname) as hdul:
-        keys = ("TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG")
-        return next(header_numbers(hdul[0].header, *keys), None)
+        return next(header_numbers(hdul[0].header, *TARGET_MAG_KEYS), None)
 
 
 # ----------------------------------------------------------------------- cuts in time
@@ -538,8 +534,7 @@ def _attach_trend_and_whitened(ts: Table) -> None:
     f_fin = np.asarray(ts["corr_flux"][fin_idx], dtype=np.float64)
 
     diffs = np.diff(t_fin)
-    pos_diffs = diffs[diffs > 0.0]
-    dt_nom = float(np.median(pos_diffs)) if pos_diffs.size > 0 else (1.0 / 48.0)
+    dt_nom = typical_step(t_fin)
 
     # Smooth the stretches between gaps one by one, so that the filter never rings across a gap.
     gap_breaks = np.flatnonzero(diffs > 10.0 * dt_nom) + 1

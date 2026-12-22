@@ -17,6 +17,14 @@ from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from astropy.wcs import WCS
 
+#: Time between cadences to assume when the times do not say: the 30 minutes of *Kepler*.
+DEFAULT_SPACING_DAYS: float = 1.0 / 48.0
+#: Cadences whose pointing is further than this from the median are not trusted.
+MAX_POINTING_OFFSET_PIX: float = 5.0
+#: Standard deviation of Gaussian noise divided by its median absolute deviation.
+#: :func:`robust_sigma` uses the shorter 1.4826. The two are kept apart on purpose: using
+#: one everywhere would change results in the fifth digit.
+GAUSS_MAD: float = 1.482602218505602
 #: Most cadences read at once.
 BLOCK_CADENCES: int = 4096
 #: ``sqrt(2) * Phi^-1(3/4)``: the median absolute deviation of the difference of two samples
@@ -211,6 +219,27 @@ def noise_from_steps(steps: np.ndarray) -> np.ndarray:
     """
     centre = nan_reduce(np.nanmedian, steps)
     return nan_reduce(np.nanmedian, np.abs(steps - centre)) / _STEP_MAD_OF_UNIT_NOISE
+
+
+def robust_sigma(values: np.ndarray) -> float:
+    """``1.4826`` times the median absolute deviation of the finite ``values``, or NaN."""
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return float("nan")
+    return 1.4826 * float(np.median(np.abs(values - np.median(values))))
+
+
+def mean_or_one(flux: np.ndarray) -> float:
+    """The mean to divide a light curve by; 1 if the mean is not finite, or zero."""
+    mean = float(np.mean(flux))
+    return mean if np.isfinite(mean) and abs(mean) > 1e-30 else 1.0
+
+
+def typical_step(times: np.ndarray, default: float = DEFAULT_SPACING_DAYS) -> float:
+    """The median step between successive ``times``, or ``default`` if none is positive."""
+    steps = np.diff(times)
+    steps = steps[steps > 0.0]
+    return float(np.median(steps)) if steps.size > 0 else default
 
 
 def exposure_seconds(dt_days: float | None, default: float) -> float:

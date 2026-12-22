@@ -39,12 +39,13 @@ from .config import (
     MaskConfig,
 )
 from .contaminants import ContaminantCut, cut_contaminants
-from .cosmic_rays import FAST_CADENCE_DAYS, cosmic_ray_cadences
+from .cosmic_rays import cosmic_ray_cadences, cosmic_rays_expected
 from .eligibility import EligibilityReport, explain_no_pixels, make_report
 from .halo_profile import TargetHalo, measure_halo
 from .observation import (
     KEPLER,
     KEPLER_SAT_RATE_E_PER_S,
+    MAX_POINTING_OFFSET_PIX,
     TESS_SAT_RATE_E_PER_S,
     Cube,
     Observation,
@@ -74,7 +75,6 @@ __all__ = [
 
 #: A cadence with a pixel below this (e-/s) is a negative glitch, unless ``minflux`` is set.
 _GLITCH_LEVEL = -100.0
-_MAX_POINTING_OFFSET_PIX = 5.0
 _MIN_FINITE_FRACTION = 0.85  # of the kept cadences, for a pixel to be offered
 _FAR_TOO_MANY_GLITCHES = 0.10  # of the cadences: then a few bad pixels are to blame
 #: Options that the caller applies before or after the masking, not :func:`build_halo_masks`.
@@ -98,25 +98,19 @@ class HaloMaskResult:
     quality_excluded_mask: np.ndarray
     snr_excluded_mask: np.ndarray
     source_excluded_mask: np.ndarray
-    _sky_excluded_mask: np.ndarray | None = None
+    #: Pixels that hold only subtracted sky.
+    sky_excluded_mask: np.ndarray
     #: Per-criterion pixel counts, halo profile, catalogue registration and the
     #: contaminant fractions behind the cuts (see :class:`~halophot.eligibility.EligibilityReport`).
-    eligibility: EligibilityReport | None = None
+    eligibility: EligibilityReport
     #: Dropped: pointing more than 5 px from the median, or a non-finite ``POS_CORR``.
-    pointing_cadence_mask: np.ndarray | None = None
+    pointing_cadence_mask: np.ndarray
     #: Dropped: scattered-light (Earthshine) glare.
-    glare_cadence_mask: np.ndarray | None = None
+    glare_cadence_mask: np.ndarray
     #: Dropped: a halo pixel was non-finite or below ``minflux`` at this cadence.
-    glitch_cadence_mask: np.ndarray | None = None
+    glitch_cadence_mask: np.ndarray
     #: Dropped: a cosmic ray dominated the whole stamp at this cadence.
-    cosmic_ray_cadence_mask: np.ndarray | None = None
-
-    @property
-    def sky_excluded_mask(self) -> np.ndarray:
-        """Boolean mask of zero-mean background-subtracted sky pixels excluded from the halo."""
-        if self._sky_excluded_mask is not None:
-            return self._sky_excluded_mask
-        return np.zeros_like(self.pixel_mask, dtype=bool)
+    cosmic_ray_cadence_mask: np.ndarray
 
 
 @dataclass
@@ -367,7 +361,7 @@ def _drop_bad_pointing(
         known = np.isfinite(x) & np.isfinite(y)
         if np.sum(known) >= 0.8 * known.size:
             offset = np.hypot(x - np.nanmedian(x), y - np.nanmedian(y))
-            s.drop("pointing", s.cadences[~(known & (offset < _MAX_POINTING_OFFSET_PIX))])
+            s.drop("pointing", s.cadences[~(known & (offset < MAX_POINTING_OFFSET_PIX))])
     if not np.any(s.kept):
         raise ValueError("No valid cadences survived quality and pointing filtering.")
 
@@ -618,11 +612,9 @@ def _glitchy_pixels(s: _Selection) -> np.ndarray:
 
 def _drop_cosmic_rays(s: _Selection) -> None:
     """Drop the few cadences dominated by a cosmic ray, if no one removed them on board."""
-    dt_days = s.obs.dt_days
-    fast = dt_days is not None and 0.0 < dt_days <= FAST_CADENCE_DAYS
-    unmitigated = fast or s.obs.cosmic_rays_mitigated is False
     rows, cols = np.nonzero(s.offered)
-    if s.config.mask_cosmic_rays and unmitigated and rows.size >= 5:
+    expected = cosmic_rays_expected(s.obs.dt_days, s.obs.cosmic_rays_mitigated)
+    if s.config.mask_cosmic_rays and expected and rows.size >= 5:
         hit = cosmic_ray_cadences(s.obs, s.cadences, rows, cols)
         s.drop_if_enough_remain("cosmic_ray", hit)
 
@@ -675,7 +667,7 @@ def _result(s: _Selection) -> HaloMaskResult:
         quality_excluded_mask=s.removed["quality_flags"],
         snr_excluded_mask=s.removed.get("low_snr", no_pixels),
         source_excluded_mask=s.removed.get("contaminated", no_pixels),
-        _sky_excluded_mask=s.removed.get("zero_mean_sky", no_pixels),
+        sky_excluded_mask=s.removed.get("zero_mean_sky", no_pixels),
         eligibility=make_report(s.removed, s.offered, strap, s.halo, s.contaminants, s.sky),
         pointing_cadence_mask=s.dropped.get("pointing", no_cadences),
         glare_cadence_mask=s.dropped.get("glare", no_cadences),

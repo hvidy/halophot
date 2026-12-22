@@ -74,9 +74,17 @@ from ._contract import PixelQuality
 from ._warn import warn_user
 from .config import SUPERPIXEL_MODES
 from .lp import lp_option_error
-from .noise import NoiseData, light_curve_error
+from .noise import BLOCK, NoiseData, blocks, light_curve_error
 from .objectives import resolve_objective
-from .observation import TESS_SAT_RATE_E_PER_S, Cube, exposure_seconds, nan_reduce
+from .observation import (
+    GAUSS_MAD,
+    TESS_SAT_RATE_E_PER_S,
+    Cube,
+    exposure_seconds,
+    mean_or_one,
+    nan_reduce,
+    typical_step,
+)
 from .optimise import (
     HaloFitResult,
     OptimConfig,
@@ -128,8 +136,6 @@ MAX_INVALID_CADENCE_FRACTION: float = 0.05
 MIN_FINITE_CADENCE_FRACTION: float = 0.85
 TESS_CCD_ROWS: int = 2048
 
-_GAUSS_MAD_SCALE: float = 1.482602218505602
-_STREAM_CHUNK_CADENCES: int = 8192
 _BAD_PIXELS = PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK
 
 
@@ -383,8 +389,7 @@ def _column_sums(
     rows, cols = np.arange(ny), np.full(ny, col)
     sums: list[_Sum] = []
     out_of_sample: list[_Sum] = []
-    for start in range(0, good.size, _STREAM_CHUNK_CADENCES):
-        where = slice(start, start + _STREAM_CHUNK_CADENCES)
+    for where in blocks(good.size):
         total, net = pixels.read(good[where], rows, cols)
         sums.append(_sum_envelope(total, net, envelope, levels))
         in_first_half = np.arange(good.size)[where] < good.size // 2
@@ -392,8 +397,8 @@ def _column_sums(
         pairs = zip(second, first, strict=True)
         out_of_sample.append(_Sum(*(np.where(in_first_half, s, f) for s, f in pairs)))
     whole, other = (
-        _Sum(*(np.concatenate(parts) for parts in zip(*blocks, strict=True)))
-        for blocks in (sums, out_of_sample)
+        _Sum(*(np.concatenate(values) for values in zip(*parts, strict=True)))
+        for parts in (sums, out_of_sample)
     )
     return whole, other
 
@@ -412,15 +417,13 @@ def _median_and_mad(values: np.ndarray) -> tuple[float, float]:
     if values.size == 0:
         return float("nan"), float("nan")
     centre = float(np.median(values))
-    return centre, float(_GAUSS_MAD_SCALE * np.median(np.abs(values - centre)))
+    return centre, float(GAUSS_MAD * np.median(np.abs(values - centre)))
 
 
 def _consecutive(times: np.ndarray) -> np.ndarray:
     """``True`` at ``k`` if cadence ``k + 1`` follows ``k`` within 1.25 median steps."""
     step = np.diff(times)
-    if not np.any(step > 0.0):
-        return np.zeros(step.size, dtype=bool)
-    return (step > 0.0) & (step <= 1.25 * float(np.median(step[step > 0.0])))
+    return (step > 0.0) & (step <= 1.25 * typical_step(times))
 
 
 def _step_scatter(series: np.ndarray, consecutive: np.ndarray) -> float:
@@ -703,7 +706,7 @@ def unit_series(
         rows = np.arange(unit.row_lo, unit.row_hi + 1)
         cols = np.full(rows.size, unit.col)
         total = np.empty(cadences.size)
-        for where, values in flux.blocks(cadences, rows, cols, _STREAM_CHUNK_CADENCES):
+        for where, values in flux.blocks(cadences, rows, cols, BLOCK):
             total[where] = np.sum(values, axis=1)
         yield total
 
@@ -778,15 +781,13 @@ def solve_in_contribution_space(
     scales = np.where(mean > 0.0, mean, np.maximum(rms, 1e-12))
     scaled = design / scales[:, None]
 
-    steps = np.diff(times)
-    steps = steps[steps > 0.0]
     name, _ = resolve_objective(config.objective)
 
     def smoothing(rows: np.ndarray, epsilon: float) -> float:
         return _compute_charbonnier_eps_eff(
             rows,
             times,
-            float(np.median(steps)) if steps.size > 0 else 1.0 / 48.0,
+            typical_step(times),
             obj_name=name,
             lag=int(config.lag),
             epsilon=epsilon,
@@ -807,7 +808,6 @@ def solve_in_contribution_space(
     weights = _unscaled(fit.weights, scales)
     raw_flux = weights @ design
     use = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
-    level = float(np.mean(raw_flux[use]))
     weight_std, jackknife = fit.weight_std, None
     if fit.jackknife_weights is not None:
         jackknife = np.array([_unscaled(row, scales) for row in fit.jackknife_weights])
@@ -816,7 +816,7 @@ def solve_in_contribution_space(
         fit,
         weights=weights,
         raw_flux=raw_flux,
-        norm_flux=raw_flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0),
+        norm_flux=raw_flux / mean_or_one(raw_flux[use]),
         weight_std=weight_std,
         jackknife_weights=jackknife,
     )
@@ -847,8 +847,7 @@ def _out_of_sample_scatter(
     for fitted, tested in (halves, halves[::-1]):
         fit, _ = solve_in_contribution_space(design[:, fitted], times[fitted], config=config)
         flux = fit.weights @ design[:, tested]
-        level = float(np.mean(flux))
-        flux = flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0)
+        flux = flux / mean_or_one(flux)
         scatter.append(_step_scatter(flux, _consecutive(times[tested])))
     return scatter[0], scatter[1]
 

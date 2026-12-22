@@ -9,6 +9,7 @@ import numpy as np
 from scipy import ndimage, optimize
 
 from ._warn import warn_user
+from .observation import robust_sigma
 
 #: Allowed range of the halo exponent ``alpha`` in ``A r^-alpha + c0``.
 ALPHA_BOUNDS: tuple[float, float] = (0.8, 4.5)
@@ -99,10 +100,10 @@ def _radial_bins(radius: np.ndarray, flux: np.ndarray) -> tuple[np.ndarray, np.n
             continue
         f_bin = flux[sel]
         med = float(np.median(f_bin))
-        mad = 1.4826 * float(np.median(np.abs(f_bin - med)))
         out_r.append(float(np.median(radius[sel])))
         out_f.append(med)
-        out_s.append(math.hypot(mad / math.sqrt(sel.sum()), _PROFILE_SYSTEMATIC_FRAC * med))
+        statistical = robust_sigma(f_bin) / math.sqrt(sel.sum())
+        out_s.append(math.hypot(statistical, _PROFILE_SYSTEMATIC_FRAC * med))
     return np.array(out_r), np.array(out_f), np.array(out_s)
 
 

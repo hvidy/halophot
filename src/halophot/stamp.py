@@ -29,7 +29,7 @@ from ._contract import (
 )
 from .config import MaskConfig
 from .noise import NoiseData, noise_data
-from .observation import Cube
+from .observation import DEFAULT_SPACING_DAYS, Cube, typical_step
 from .tpf import (
     bare_array,
     column_unit,
@@ -40,9 +40,6 @@ from .tpf import (
     rate_unit,
     tpf_attribute,
 )
-
-#: Cadence spacing (days) of an array that came without times.
-DEFAULT_SPACING_DAYS: float = 1.0 / 48.0
 
 # TESS cadence QUALITY bits excluded before halo fitting (SPOC SDPDD names): attitude tweak (1),
 # safe mode (2), coarse point (4), Earth point (8), Argabrightening (16), reaction-wheel desat
@@ -180,15 +177,15 @@ class Stamp:
         """The pixels allowed by the options ``aperture_mask`` and ``rr``."""
         _, ny, nx = self.flux.shape
         aperture = config.aperture_mask
-        if self.tpf is not None:
+        if isinstance(aperture, str) and aperture == "all":
+            aperture = np.ones((ny, nx), dtype=bool)
+        elif self.tpf is not None:
             aperture = self.tpf._parse_aperture_mask(aperture)
         elif isinstance(aperture, str):
-            if aperture != "all":
-                raise ValueError(
-                    f"String aperture_mask={aperture!r} requires a TargetPixelFile; "
-                    "pass 'all' or a 2D boolean mask for raw 3D arrays."
-                )
-            aperture = np.ones((ny, nx), dtype=bool)
+            raise ValueError(
+                f"String aperture_mask={aperture!r} requires a TargetPixelFile; "
+                "pass 'all' or a 2D boolean mask for raw 3D arrays."
+            )
         aperture = np.asarray(aperture, dtype=bool)
         if config.rr is not None:
             y, x = np.arange(ny) - ny / 2.0, np.arange(nx) - nx / 2.0
@@ -276,7 +273,8 @@ def read_stamp(
             )
     if isinstance(tpf, TargetPixelFile):
         time = Time(tpf.time.value, format=tpf.time.format, scale=tpf.time.scale)
-        data, unit = bare_array(tpf.flux), getattr(tpf.flux, "unit", None)
+        flux = tpf.flux  # lightkurve copies the whole cube every time that it is asked for
+        data, unit = bare_array(flux), getattr(flux, "unit", None)
         file_unit = column_unit(tpf, "FLUX", unit)
     else:
         tpf, data, unit = None, bare_array(source), getattr(source, "unit", None)
@@ -293,9 +291,7 @@ def read_stamp(
     finite = finite[np.isfinite(finite)]
     if finite.size < 2:
         raise ValueError("Input contains fewer than 2 finite timestamps.")
-    steps = np.diff(finite)
-    steps = steps[steps > 0.0]
-    dt_days = float(np.median(steps)) if steps.size > 0 else DEFAULT_SPACING_DAYS
+    dt_days = typical_step(finite)
 
     exposure = None
     if is_integrated_unit(file_unit):

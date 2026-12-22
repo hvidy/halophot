@@ -24,7 +24,7 @@ from ._warn import warn_user
 from .catalogue import Stars
 from .config import MaskConfig
 from .halo_profile import HaloProfile, TargetHalo, fit_or_warn
-from .observation import Detector
+from .observation import Detector, robust_sigma
 
 #: Start value for the Gaussian core width of a catalogue star (pixels).
 DEFAULT_CORE_SIGMA_PIX: float = 0.9
@@ -114,7 +114,7 @@ def _centroid(
     if int(good.sum()) < _MIN_GOOD_PIXELS or n_centre < 6 or int(ring.sum()) < 6:
         return None
     background = float(np.median(win[ring]))
-    noise = max(1.4826 * float(np.median(np.abs(win[ring] - background))), 1e-3)
+    noise = max(robust_sigma(win[ring]), 1e-3)
     flux0 = max(float(np.where(good, win - background, 0.0).sum()), 1.0)
     row0, col0 = float(row) - r0, float(col) - c0
     yy, xx = np.indices(win.shape, dtype=np.float64)
