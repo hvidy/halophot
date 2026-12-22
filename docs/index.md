@@ -1,210 +1,106 @@
 # halophot
 
+Total-variation halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars, written in JAX.
+
+A saturated star spills charge along the CCD columns, so its core pixels are unusable. Its point-spread-function halo, though, is still measured in the unsaturated pixels around it, and every pixel in the halo sees the same stellar variability but a different mix of pointing jitter and scattered light. `halophot` forms the light curve as a **non-negative weighted sum of the unsaturated halo pixels** ($w_i \ge 0$, $\sum_i w_i = 1$) and chooses the weights that make that light curve smoothest, by minimising its total variation (by default a smoothed first-order version, the Charbonnier total variation). Systematics that the pixels do not share are suppressed; variability that they all share survives. This works for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
+
 ## Contributors
 
 [Tim White](https://github.com/hvidy), [Benjamin Pope](https://github.com/benjaminpope), Jonatan Rudrasingam
 
-## Installation
+## Where to go next
 
-Simply run
+- [Installation](install.md): read this first. `pip install halophot` gives the old v1 package.
+- [Which options should I use?](choosing-options.md): the default path, and when to consider contained-column mode or the exact solver.
+- [Solvers and diagnostics](solvers.md): the two solvers, what the convergence flag means and does not mean, and the measured accuracy.
+- [Contained-column superpixel mode](superpixels.md)
+- [Pixel eligibility and masking](eligibility.md)
+- [Outputs](outputs.md): light-curve columns, quality flags and FITS header cards.
+- [Command line](cli.md), [custom objectives](objectives.md), [HPC](hpc.md), [migrating from v1](migrating.md), [API reference](api.md).
 
-```bash
-pip install halophot
+## Quickstart
+
+The example below makes a small synthetic stamp, so it runs anywhere without data: a bright star whose halo falls off with radius, a 0.2 % sinusoidal variation, and photon noise. The cube is already background-subtracted, as a real target pixel file prepared with `tessbkgd` would be, and we tell `halophot` that the sky it was subtracted from was 20 e⁻/s per pixel (`sky_level=20.0`).
+
+```python
+import numpy as np
+import halophot
+
+rng = np.random.default_rng(1)
+n_cad, ny, nx = 600, 15, 15
+times = 2000.0 + np.arange(n_cad) * 2.0 / 1440.0          # days, 2-minute cadence
+yy, xx = np.mgrid[:ny, :nx]
+halo = 4.0e4 / (np.hypot(yy - 7, xx - 7) + 1.5) ** 2        # e-/s, falls with radius
+star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want back
+cube = halo[None] * star[:, None, None]
+cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
+
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
+print(len(lc), lc.colnames)
 ```
 
-or clone this git repository, enter the directory, and run
+A raw 3D array needs `times=` (days) and either `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`; without one of them the call raises a `ValueError`, because the halo-bearing pixel floor is defined relative to the sky (see [Pixel eligibility](eligibility.md)). With a `lightkurve` target pixel file the sky is read from its `FLUX_BKG` column and neither is needed.
 
-```bash
-pip install -e .
+On this example you will see a `RuntimeWarning` that the L-BFGS solver "did not converge" after 500 steps. That is the default solver reporting that it stopped on its iteration limit; it is not an error and not, by itself, a measure of how inaccurate the light curve is. [Solvers and diagnostics](solvers.md) explains how to interpret it.
+
+```python
+print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")
+print("correlation with the injected signal:", round(float(np.corrcoef(lc.flux.value, star)[0, 1]), 3))
+print("weights sum to", float(np.sum(lc.meta["WEIGHTMAP"])))
+print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
 ```
 
-## K2 and TESS Halo Photometry
+`lc` is a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Its `flux` is normalised to unit mean, `lc.meta["WEIGHTMAP"]` is the `(ny, nx)` map of pixel weights, and the solver outcome is in `lc.meta` under the same names as the FITS header cards (see [Outputs](outputs.md)).
 
-This package implements Total Variation (TV) halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars in JAX.
+Save it as a FITS file and read it back:
 
-We minimize a smoothness objective (by default 1st-order smooth Charbonnier total variation) of a normalized light curve created as the non-negative weighted sum of unsaturated halo pixels, $w \in \Delta^{M-1}$, parameterized directly via symmetric zero-mean softmax logits. This is effective for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
+```python
+from astropy.io import fits
 
-## Basic usage
+lc.to_fits("synthetic_halo_lc.fits", overwrite=True)
 
-### Functional `lightkurve` API
+with fits.open("synthetic_halo_lc.fits") as hdul:
+    hdul.info()
+    print("HALOEXIT =", hdul[0].header["HALOEXIT"])
 
-`extract_halo_lightcurve` accepts a `lightkurve.TargetPixelFile`, a TPF FITS path, or a raw 3D `(N_cad, ny, nx)` NumPy array, and returns a `HaloLightCurve` (`KeplerLightCurve` / `TessLightCurve` subclass) whose `.to_fits()` delegates directly to `write_lightcurve_fits`:
+wmap = halophot.read_weightmap("synthetic_halo_lc.fits")
+print(wmap.shape)
+```
 
+For a light curve made from a real target pixel file, `lightkurve.read("file.fits")` also reads the file back (a synthetic cube has no time reference in its header, so `lightkurve` cannot read this one; use `astropy.io.fits`, as above).
+
+Finally, the diagnostic figure: the stamp (when you pass the target pixel file), the weight map, the light curve and its Lomb–Scargle power spectrum.
+
+```python
+import matplotlib
+
+matplotlib.use("Agg")  # no display needed; remove this line in a notebook
+fig = halophot.plot_diagnostics(lc)
+fig.savefig("synthetic_diagnostics.png", dpi=100)
+```
+
+### With real data
+
+<!-- notest -->
 ```python
 import lightkurve as lk
 import halophot
 
-tpf = lk.read("tess...-s_tp.fits")
-lc = halophot.extract_halo_lightcurve(
-    tpf,
-    sigclip=True,
-    compute_uncertainty=True,
-)
+tpf = lk.read("tess...-s_tp.fits")            # your downloaded target pixel file
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
 
-# Visual diagnostic summary (stamp, weightmap, light curve, Lomb-Scargle PSD)
-fig = halophot.plot_diagnostics(lc, tpf)
-
-# Save and reload with lossless WEIGHTMAP, WEIGHTMAP_ERR, SPLIT_TIMES, SEGMENT_SCALES, POS_CORR1/2
+fig = halophot.plot_diagnostics(lc, tpf)      # includes the median stamp
 lc.to_fits("target_halo_lc.fits", overwrite=True)
-lc_reloaded = lk.read("target_halo_lc.fits")
-wmap = halophot.read_weightmap("target_halo_lc.fits")
 ```
 
-Returned `HaloLightCurve` objects include:
+`extract_halo_lightcurve` takes a `lightkurve.TargetPixelFile`, a path to a target pixel file, or a raw 3D `(N_cad, ny, nx)` array. For array-only workflows with no `lightkurve` or `matplotlib` involvement, call [`halophot.optimise_halo(pixels, times)`](solvers.md#the-fit-result) directly on a 2D `(M, N)` pixel array and get the weights and normalised light curve back.
 
-- `flux`, unified coherent `flux_err` (uncorrelated pixel noise with `float32`-ULP and detector shot-noise floor, WLS oblique `SMEAR_ERR`, and `BKG_CHOL` / `BKG_BASIS` covariance), and `lc["inlier_mask"]` marking cadences kept during `sigclip` weight fitting;
-- positive-flux weightmap-weighted `centroid_col` / `centroid_row` alongside preserved `pos_corr1` / `pos_corr2`;
-- native `(ny, nx)` `lc.meta["WEIGHTMAP"]` (or `(n_splits, ny, nx)` with `split_times`), preserved automatically by both `lc.to_fits(path)` and `halophot.write_fits(lc, path)`.
+## Licence and citation
 
-### Writing custom JAX objective functions
+We invite anyone interested to use and modify this code under a GPL v3 licence. We request that anyone using this code for photometry of stars observed under the bright star GO programmes in *K2* include White and Pope as coauthors on any publications. If you use our code, please cite
 
-All built-in objectives (`"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"`, `"owl"`) live in `halophot.objectives.OBJECTIVES`. You can test your own JAX objective function directly without modifying `halophot`:
+- White et al. (2017), MNRAS, 471, 2882, [arXiv:1708.07462](https://arxiv.org/abs/1708.07462)
+- Pope et al. (2019), ApJS, 245, 8, [arXiv:1908.06981](https://arxiv.org/abs/1908.06981)
+- Rudrasingam et al. (2026), MNRAS, 547, stag413, [arXiv:2602.22472](https://arxiv.org/abs/2602.22472)
 
-```python
-import jax.numpy as jnp
-import halophot
-
-# 1-argument objective on unit-mean 1D flux
-def my_tv(flux):
-    diffs = jnp.diff(flux)
-    return jnp.mean(jnp.sqrt(diffs**2 + 1e-8))
-
-lc = halophot.extract_halo_lightcurve(tpf, objective=my_tv)
-
-# Gap-safe 2-argument objective receiving boolean step_mask of shape (N - lag,)
-def gap_safe_tv(flux, step_mask):
-    diffs = jnp.diff(flux)
-    return jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-
-fit = halophot.optimise_halo(pixels, times, objective=gap_safe_tv)
-
-# Keyword-aware objective requesting any subset of
-# (flux, *, step_mask, weights, pixels, times, dt_nom, lag)
-def weighted_custom_obj(flux, *, step_mask, weights):
-    diffs = jnp.diff(flux)
-    tv = jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-    return tv + 1e-3 * jnp.sum(weights**2)
-
-fit = halophot.optimise_halo(pixels, times, objective=weighted_custom_obj)
-
-# Register by name in halophot.OBJECTIVES
-@halophot.register_objective("l2_entropy")
-def l2_entropy(flux, *, step_mask, weights):
-    diffs = jnp.diff(flux)
-    l2 = jnp.sum(jnp.where(step_mask, diffs**2, 0.0)) / jnp.sum(step_mask)
-    return l2 + 1e-4 * jnp.sum(weights * jnp.log(jnp.maximum(weights, 1e-12)))
-
-lc = halophot.extract_halo_lightcurve(tpf, objective="l2_entropy")
-```
-
-Structured options can be grouped into `halophot.MaskConfig(...)` (including `exclude_zero_mean_sky=True` and `remove_contaminants=...`) and `halophot.OptimConfig(...)` (including `du_max=1.5`, `memory_size=20`, and `max_lifts=6`) or passed directly as keyword arguments.
-
-### Migrating from v1 & Custom JAX Objectives
-
-`halophot` v2 uses zero-dependency pure-JAX optimization (`jax` + `numpy`/`scipy`/`astropy`/`lightkurve`, with no `optax`, `equinox`, or `optimistix` requirement). Legacy v1 `halo_tpf`, `halo_tpf_tess`, `do_lc`, and `deathstar=...` calls remain supported (emitting `DeprecationWarning`; `deathstar` maps directly to `remove_contaminants`):
-
-```python
-import jax.numpy as jnp
-import halophot
-
-
-def my_obj(flux, *, step_mask):
-    diffs = flux[1:] - flux[:-1]
-    step_loss = jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)
-    return jnp.sum(step_loss) / jnp.maximum(jnp.sum(step_mask), 1)
-
-
-lc = halophot.extract_halo_lightcurve(tpf, objective=my_obj, remove_contaminants=True, sigclip=True)
-```
-
-### Command-line usage
-
-Call `halo` from the command line as, e.g.
-
-```bash
-halo ktwo200007768-c04_lpd-targ.fits --data-dir /path/to/data/directory/ --name Atlas -c 4 --do-plot
-```
-
-Key CLI flags:
-
-- `--hlsp-fits`: run `extract_halo_lightcurve` and write a `HALOCVER = 1` FITS file with lossless `WEIGHTMAP` (plus `SPLIT_TIMES`, `SEGMENT_SCALES`, and `WEIGHTMAP_ERR` when requested);
-- `--uncertainty`: compute orbit block-jackknife pixel weight uncertainties (`WEIGHTMAP_ERR`) in `--hlsp-fits` mode;
-- `--sigclip` / `--no-sigclip`: exclude local flux outliers during weight optimization and record `inlier_mask`;
-- `--deathstar --catalog-table <path>`: mask contaminant stars via WCS using a pre-cached FITS/Parquet/ECSV catalogue table (pair with `--offline` on compute nodes);
-- `--contaminant-rule {per_star,tolerance,local_contrast}` (`--hlsp-fits`; default `per_star`): a pixel is kept only if the summed ratio of catalogue-star flux to the target's predicted halo is at most `--dilution-limit` (0.02) **and** the quadrature sum of each star's ratio times its assumed fractional variability is at most `sqrt(0.2) * sigma_phot` (`--sigma-phot`, default estimated from the image). A star's variability comes from Gaia DR3 (`--gaia-table <csv/ecsv/fits/parquet>`; 5e-3 for `VARIABLE`-flagged stars, instability-strip stars and giants whose `nu_max` lies in `--oscillation-band`, 1e-3 otherwise, `--variability-class`/`--variability-floor`); stars without a Gaia match, and every star when no table is given, are assumed variable (5e-3). `--gaia-mag-limit` (default 16) adds Gaia stars the TESS catalogue lacks. `tolerance` is the single-limit rule (`--contaminant-tolerance`, default 4e-3). If no pixel survives, the error names the limit that removed them; limits are never loosened automatically;
-- `--cache-dir <path>` and `--strict-hpc` / `--no-strict-hpc`: guard HPC `/fred/` inode quotas when performing live catalogue downloads.
-
-## Licence
-
-We invite anyone interested to use and modify this code under a GPL v3 licence.
-
-## Citation
-
-We request that anyone using this code for photometry of stars observed under the bright star GO programmes in *K2* include White and Pope as coauthors on any publications.
-
-If you use our code, please cite
-
-    White et al. (2017), MNRAS, 471, 2882-2901, arXiv:1708.07462
-
-    Pope et al. (2019), ApJS, 245, 8, arXiv:1908.06981
-
-and
-
-    Rudrasingam et al. (2026), MNRAS, 547, stag413, arXiv:2602.22472
-
-Or use these BibTeX entries:
-
-    @ARTICLE{White2017,
-       author = {{White}, T.~R. and {Pope}, B.~J.~S. and {Antoci}, V. and {P{\'a}pics}, P.~I. and
-      {Aerts}, C. and {Gies}, D.~R. and {Gordon}, K. and {Huber}, D. and
-      {Schaefer}, G.~H. and {Aigrain}, S. and {Albrecht}, S. and {Barclay}, T. and
-      {Barentsen}, G. and {Beck}, P.~G. and {Bedding}, T.~R. and {Fredslund Andersen}, M. and
-      {Grundahl}, F. and {Howell}, S.~B. and {Ireland}, M.~J. and
-      {Murphy}, S.~J. and {Nielsen}, M.~B. and {Silva Aguirre}, V. and
-      {Tuthill}, P.~G.},
-        title = "{Beyond the Kepler/K2 bright limit: variability in the seven brightest members of the Pleiades}",
-      journal = {\mnras},
-    archivePrefix = "arXiv",
-       eprint = {1708.07462},
-     primaryClass = "astro-ph.SR",
-     keywords = {asteroseismology, techniques: photometric, stars: early type, stars: variables: general, open clusters and associations: individual: Pleiades},
-         year = 2017,
-        month = nov,
-       volume = 471,
-        pages = {2882-2901},
-          doi = {10.1093/mnras/stx1050},
-       adsurl = {https://ui.adsabs.harvard.edu/abs/2017MNRAS.471.2882W},
-      adsnote = {Provided by the SAO/NASA Astrophysics Data System}
-    }
-
-    @ARTICLE{Pope2019,
-       author = {{Pope}, Benjamin J.~S. and {White}, Timothy R. and {Farr}, Will M. and {Yu}, Jie and {Greklek-McKeon}, Michael and {Huber}, Daniel and {Aerts}, Conny and {Aigrain}, Suzanne and {Bedding}, Timothy R. and {Boyajian}, Tabetha and {Creevey}, Orlagh L. and {Hogg}, David W.},
-        title = "{The K2 Bright Star Survey. I. Methodology and Data Release}",
-      journal = {\apjs},
-     keywords = {Asteroseismology, Photometry, Astronomical techniques, Eclipsing binary stars, Red giant stars, Variable stars, Astrophysics - Solar and Stellar Astrophysics, Astrophysics - Instrumentation and Methods for Astrophysics},
-         year = 2019,
-        month = nov,
-       volume = {245},
-       number = {1},
-          eid = {8},
-        pages = {8},
-          doi = {10.3847/1538-4365/ab3d29},
-       adsurl = {https://ui.adsabs.harvard.edu/abs/2019ApJS..245....8P},
-      adsnote = {Provided by the SAO/NASA Astrophysics Data System}
-    }
-
-    @ARTICLE{Rudrasingam2026,
-       author = {{Rudrasingam}, Jonatan and {Bedding}, Timothy R. and {Pope}, Benjamin J.~S. and {Pedersen}, May Gade and {Lund}, Mikkel N. and {White}, Timothy R. and {Hey}, Daniel},
-        title = "{Halo Photometry and Asteroseismology for 98 of the Brightest Stars Observed by TESS}",
-      journal = {\mnras},
-    archivePrefix = "arXiv",
-       eprint = {2602.22472},
-     primaryClass = "astro-ph.SR",
-         year = 2026,
-       volume = {547},
-          eid = {stag413},
-        pages = {stag413},
-          doi = {10.1093/mnras/stag413},
-       adsurl = {https://ui.adsabs.harvard.edu/abs/2026MNRAS.547..413R},
-      adsnote = {Provided by the SAO/NASA Astrophysics Data System}
-    }
+The BibTeX entries are in the [README](https://github.com/hvidy/halophot#citation).
