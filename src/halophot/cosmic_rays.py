@@ -97,7 +97,7 @@ def _scan_for_hits(
     """
     flux, n = obs.flux, cadences.size
     hit, impulse, stamp_flux = np.zeros(n, dtype=bool), np.zeros(n), np.full(n, np.nan)
-    if n < 4:
+    if n < 4 or rows.size == 0:
         return hit, impulse, stamp_flux
     contiguous = contiguous_steps(cadences, obs.times, obs.dt_days)
 

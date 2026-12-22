@@ -210,14 +210,15 @@ def build_halo_masks(
 
     The arguments listed here describe the data. How to choose is set by ``config``, or by
     any :class:`~halophot.MaskConfig` field given as a keyword (a keyword wins over
-    ``config``).
+    ``config``). The fields ``rr``, ``sub``, ``superpixels`` and ``full_well_rate`` are
+    for :func:`~halophot.extract_halo_lightcurve` and have no effect here.
 
     Args:
         flux: ``(n_cadences, n_rows, n_columns)`` cube; ``flux * flux_scale`` is in e-/s.
         flux_err, flux_bkg: Cubes of the same shape, with their own scales.
         bkgsub: Whether ``flux_bkg`` is already subtracted from ``flux``.
         pixel_quality: ``(n_rows, n_columns)`` array of :class:`~halophot.PixelQuality` bits.
-        aperture_mask: Pixels that may be used at all.
+        aperture_mask: Pixels that may be used at all; ``config.aperture_mask`` if not given.
         cadence_quality_mask: Cadences that may be used at all.
         pos_corr1, pos_corr2: Pointing offsets in pixels.
         wcs, target_coord, target_mag, obs_time: Needed to place catalogue stars.
@@ -249,6 +250,8 @@ def build_halo_masks(
     s = _Selection(
         obs, config, kept=_given_mask("cadence_quality_mask", cadence_quality_mask, (n_cadences,))
     )
+    if aperture_mask is None:
+        aperture_mask = _aperture_from_config(config)
     s.removed["outside_aperture"] = ~_given_mask("aperture_mask", aperture_mask, s.shape)
 
     # Cadences and pixels that are bad whatever star is observed.
@@ -289,6 +292,18 @@ def _with_options(config: MaskConfig | None, options: dict[str, Any]) -> MaskCon
         if name not in known:
             raise TypeError(f"build_halo_masks() got an unexpected keyword argument {name!r}")
     return dataclasses.replace(config or MaskConfig(), **options)
+
+
+def _aperture_from_config(config: MaskConfig) -> np.ndarray | None:
+    """The boolean array in ``config.aperture_mask``; ``None`` for ``"all"``."""
+    if not isinstance(config.aperture_mask, str):
+        return config.aperture_mask
+    if config.aperture_mask != "all":
+        raise ValueError(
+            f"aperture_mask={config.aperture_mask!r} needs a TargetPixelFile; "
+            "give build_halo_masks a boolean array."
+        )
+    return None
 
 
 def _given_mask(name: str, mask: np.ndarray | None, shape: tuple[int, ...]) -> np.ndarray:
