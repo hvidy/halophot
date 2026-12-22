@@ -808,7 +808,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.cache_dir = resolve_cache_dir(args.cache_dir, strict_hpc=args.strict_hpc, create=True)
 
     if args.hlsp_fits:
-        _run_hlsp(args, fname)
+        try:
+            _run_hlsp(args, fname)
+        except ValueError as error:
+            if "superpixels=" not in str(error):
+                raise
+            ap.exit(2, f"halo: error: {error}\n")
     else:
         _run_legacy(args, fname)
 

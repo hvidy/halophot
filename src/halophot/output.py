@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import warnings
 from collections.abc import Mapping
 from enum import IntFlag
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 import lightkurve as lk
 import numpy as np
 from astropy.io import fits
+from astropy.time import TimeDeltaMissingUnitWarning
 
 from ._contract import write_lightcurve_fits as _write_contract_fits
 from .optimise import HaloFitResult
@@ -222,7 +224,11 @@ def write_lightcurve_fits(
     the ``FLUX_ERR_EMP`` column, and the ``SUPERPIXELS`` binary table extension.
     Non-finite values are skipped because FITS headers cannot hold them.
     """
-    out = Path(_write_contract_fits(lc, path, weightmap, overwrite=overwrite))
+    with warnings.catch_warnings():
+        # For Kepler and K2, lightkurve's own to_fits adds a plain number of days to a time.
+        # The user can do nothing about that warning.
+        warnings.simplefilter("ignore", TimeDeltaMissingUnitWarning)
+        out = Path(_write_contract_fits(lc, path, weightmap, overwrite=overwrite))
     meta = getattr(lc, "meta", None)
     if not isinstance(meta, Mapping):
         return out

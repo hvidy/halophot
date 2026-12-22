@@ -15,6 +15,7 @@ from typing import Any
 import lightkurve as lk
 import numpy as np
 from astropy.io import fits
+from astropy.table import Table
 from astropy.time import Time
 from lightkurve.targetpixelfile import TargetPixelFile
 
@@ -275,6 +276,32 @@ def _array_times(times: np.ndarray | Time | None, n_cadences: int) -> Time:
     return Time(times, format="jd" if is_jd else "btjd", scale="tdb")
 
 
+def _refuse_non_arrays(source: Any) -> None:
+    """Refuse what is neither one file nor an array, before ``np.asarray`` tries to read it.
+
+    A collection of files would be read one by one, for minutes and gigabytes.
+    """
+    one_file = (TargetPixelFile, str, os.PathLike, fits.HDUList)
+    several = isinstance(source, lk.SearchResult | lk.collections.Collection) or (
+        isinstance(source, list | tuple) and any(isinstance(x, one_file) for x in source)
+    )
+    if several:
+        raise TypeError(
+            f"Expected one target pixel file, got a {type(source).__name__}. Pass one file, "
+            "for example search.download() or collection[0], and repeat for the others."
+        )
+    if isinstance(source, Table):  # a light curve is a Table
+        raise TypeError(
+            f"Expected a target pixel file, got a {type(source).__name__}. Download one with "
+            "lightkurve.search_targetpixelfile, not search_lightcurve."
+        )
+    if not (hasattr(source, "__array__") or isinstance(source, list | tuple)):
+        raise TypeError(
+            "Expected a lightkurve.TargetPixelFile, FITS path, or 3D (N_cad, ny, nx) array; "
+            f"got {type(source).__name__}."
+        )
+
+
 def read_stamp(
     source: Any, times: np.ndarray | Time | None = None, flux_err: np.ndarray | None = None
 ) -> Stamp:
@@ -295,6 +322,7 @@ def read_stamp(
         data, unit = bare_array(flux), getattr(flux, "unit", None)
         file_unit = column_unit(tpf, "FLUX", unit)
     else:
+        _refuse_non_arrays(source)
         tpf, data, unit = None, bare_array(source), getattr(source, "unit", None)
         if data.ndim != 3:
             got = f"an array of shape {data.shape}" if data.ndim else type(source).__name__
