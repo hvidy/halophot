@@ -36,6 +36,7 @@ weights can be from optimal; a solution is accepted only if
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy.optimize import linprog
@@ -46,6 +47,7 @@ __all__ = [
     "LP_REL_GAP_TOL",
     "LPSolution",
     "exact_tv_mean",
+    "lp_option_error",
     "solve_tv_lp",
 ]
 
@@ -282,3 +284,43 @@ def solve_tv_lp(
         status=int(res.status),
         message=str(res.message),
     )
+
+
+def lp_option_error(options: Any, *, superpixels: str = "none", cli: bool = False) -> str | None:
+    """Return why ``solver="lp"`` cannot run with these options, or ``None`` if it can.
+
+    ``options`` is an :class:`~halophot.OptimConfig`. This is the only place that knows what the
+    exact solver supports: the extraction, :func:`~halophot.optimise_halo` and the command line
+    all ask here. ``cli=True`` names the options by their command-line flags.
+    """
+    if superpixels != "none":
+        if cli:
+            return (
+                "The exact solver (--solver lp) does not support --superpixels contained yet; "
+                "use --solver lbfgs (the default) or --superpixels none."
+            )
+        return (
+            "The exact solver (solver='lp') does not support superpixels='contained' yet; "
+            "use solver='lbfgs' (the default) or superpixels='none'."
+        )
+
+    lag, uncertainty = options.lag, options.compute_uncertainty
+    objective_ok = isinstance(options.objective, str) and options.objective == "tv"
+    lag_ok = not isinstance(lag, bool) and lag == 1
+    for supported, name, value, keyword, flag in (
+        (objective_ok, "objective", options.objective, "objective='tv'", "--objective tv"),
+        (lag_ok, "lag", lag, "lag=1", "--lag 1"),
+        (not options.sigclip, "sigclip", options.sigclip, "sigclip=False", "--no-sigclip"),
+        (
+            not uncertainty,
+            "uncertainty",
+            uncertainty,
+            "compute_uncertainty=False",
+            "running without --uncertainty",
+        ),
+    ):
+        if not supported:
+            if cli:
+                return f"--solver lp supports only {flag} (got {name}={value!r}); use --solver lbfgs."
+            return f"solver='lp' supports only {keyword} (got {value!r}); use solver='lbfgs'."
+    return None

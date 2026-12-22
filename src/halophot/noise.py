@@ -1,0 +1,618 @@
+"""Uncertainty of the light curve, from the uncertainties of its pixels.
+
+The light curve is a weighted sum of pixels. Three kinds of error enter it:
+
+* *pixel noise* is independent from pixel to pixel, so its variances add;
+* the *smear correction* has one error per column, shared by every pixel of that column;
+* the *background model* has a few coefficients, shared by every pixel of the stamp.
+
+The pixels' ``FLUX_ERR`` contains all three. The shared parts are taken out of it, and each
+part is then summed in its own way (:func:`light_curve_error`). The pixels that the
+background was fitted to need extra care: their noise enters the light curve a second time,
+through the background (:class:`_BackgroundFit`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import numpy as np
+
+from ._contract import BkgCovariance
+from .cosmic_rays import PixelRepairs
+from .observation import Cube
+
+#: Cadences handled at once. Changing it can change results in the last digit.
+BLOCK: int = 8192
+_FLOAT32_EPS = float(np.finfo(np.float32).eps)
+_GAUSS_MAD = 1.482602218505602
+
+
+def blocks(n: int) -> Iterator[slice]:
+    """Successive slices of at most :data:`BLOCK` out of ``n``."""
+    for start in range(0, n, BLOCK):
+        yield slice(start, min(start + BLOCK, n))
+
+
+def _finite_or_zero(values: np.ndarray) -> np.ndarray:
+    return np.where(np.isfinite(values), values, 0.0)
+
+
+@dataclass(frozen=True)
+class NoiseData:
+    """The uncertainties that came with one stamp (``None``: not in the file)."""
+
+    n_cadences: int
+    #: Total error of every pixel, and the fluxes themselves.
+    flux_err: Cube | None = None
+    flux: Cube | None = None
+    #: ``(cadence, column)`` error of the smear correction.
+    smear_err: np.ndarray | None = None
+    #: Covariance of the background coefficients, or else a background error per pixel.
+    background_cov: BkgCovariance | None = None
+    background_err: Cube | None = None
+    #: Pixels that the background was fitted to.
+    background_pixels: np.ndarray | None = None
+    #: Order of the polynomial background.
+    background_order: int | None = None
+    #: Shot noise of each pixel (or cadence and pixel), as a variance. Used only where the
+    #: pixel's own noise is lost in rounding (see ``_random_variance``).
+    shot_var: np.ndarray | None = None
+
+    def shot_var_at(self, where: slice, rows: np.ndarray, cols: np.ndarray) -> np.ndarray | None:
+        """The shot variance of some pixels, for a block of cadences."""
+        if self.shot_var is None:
+            return None
+        if self.shot_var.ndim == 2:
+            return self.shot_var[rows, cols][None, :]
+        return self.shot_var[where, rows, cols]
+
+
+def noise_data(
+    *,
+    flux_err: Cube | None = None,
+    flux: Cube | None = None,
+    smear_err: np.ndarray | None = None,
+    background_cov: BkgCovariance | None = None,
+    background_err: Cube | None = None,
+    background_pixels: np.ndarray | None = None,
+    background_order: int | None = None,
+    shot_var: np.ndarray | None = None,
+    background_subtracted: bool = True,
+) -> NoiseData:
+    """Collect the uncertainties; background errors count only if a background was subtracted."""
+    chol = None if background_cov is None else np.asarray(background_cov.chol)
+    given = [x for x in (flux_err, smear_err, chol, background_err) if x is not None]
+    if not given:
+        raise ValueError("At least one per-cadence uncertainty array must be provided.")
+    if not background_subtracted:
+        flux = background_cov = background_err = background_order = None
+    if background_cov is not None:
+        background_cov = BkgCovariance(
+            chol=np.ascontiguousarray(background_cov.chol, dtype=np.float64),
+            basis=np.ascontiguousarray(background_cov.basis, dtype=np.float64),
+        )
+    return NoiseData(
+        n_cadences=int(given[0].shape[0]),
+        flux_err=flux_err,
+        flux=flux,
+        smear_err=None
+        if smear_err is None
+        else np.ascontiguousarray(smear_err, dtype=np.float64),
+        background_cov=background_cov,
+        background_err=background_err,
+        background_pixels=None
+        if background_pixels is None
+        else np.asarray(background_pixels, dtype=bool),
+        background_order=background_order,
+        shot_var=None if shot_var is None else np.asarray(shot_var, dtype=np.float64),
+    )
+
+
+def _check_shapes(noise: NoiseData, stamp: tuple[int, int]) -> None:
+    """Raise ``ValueError`` if an array does not fit a weight map of shape ``stamp``."""
+    cube = (noise.n_cadences, *stamp)
+    expected: dict[str, tuple[Any, tuple[tuple[int, ...], ...]]] = {
+        "flux_err": (noise.flux_err, (cube,)),
+        "flux": (noise.flux, (cube,)),
+        "smear_err": (noise.smear_err, ((noise.n_cadences, stamp[1]),)),
+        "flux_bkg_err": (noise.background_err, (cube,)),
+        "bg_mask": (noise.background_pixels, (stamp,)),
+        "shot_var": (noise.shot_var, (stamp, cube)),
+    }
+    for name, (array, shapes) in expected.items():
+        if array is not None and array.shape not in shapes:
+            wanted = " or ".join(str(shape) for shape in shapes)
+            raise ValueError(f"{name} shape {array.shape} does not match {wanted}.")
+    cov = noise.background_cov
+    if cov is not None and (
+        cov.chol.shape[0] != noise.n_cadences or cov.basis.shape[1:] != tuple(stamp)
+    ):
+        raise ValueError(
+            f"bkg_cov shapes are inconsistent with {cube}: "
+            f"chol={cov.chol.shape}, basis={cov.basis.shape}."
+        )
+
+
+# --------------------------------------------------------------------------- pixel noise
+
+
+def _random_variance(
+    total_sq: np.ndarray,
+    background_sq: np.ndarray | float,
+    smear_sq: np.ndarray | float,
+    shot_var: np.ndarray | None,
+) -> np.ndarray:
+    """The independent part of the squared ``FLUX_ERR``: the rest after the shared parts.
+
+    ``FLUX_ERR`` is stored in ``float32``, so where the shared parts make up almost all of
+    it the difference is rounding error. There the detector's shot noise is used instead.
+    """
+    rest = np.maximum(total_sq - background_sq, 0.0) - smear_sq
+    subtracted = (smear_sq > 0.0) | (np.isfinite(background_sq) & (background_sq > 0.0))
+    rounding = np.where(
+        subtracted & np.isfinite(total_sq) & (total_sq > 0.0), 0.5 * _FLOAT32_EPS * total_sq, 0.0
+    )
+    variance = np.maximum(rest, rounding)
+    if shot_var is not None:
+        shot_var = np.where(np.isfinite(shot_var) & (shot_var > 0.0), shot_var, 0.0)
+        lost = subtracted & (rest <= 4.0 * rounding)
+        variance = np.where(lost, np.maximum(rounding, shot_var), variance)
+    return variance
+
+
+def _background_variance(chol: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    """``(cadence, pixel)`` variance of the background model at the pixels of ``basis``."""
+    return np.sum(np.square(np.einsum("tqp,qm->tpm", chol, basis)), axis=1)
+
+
+def _pixel_term(
+    noise: NoiseData,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    weights: np.ndarray,
+    repairs: PixelRepairs | None,
+) -> np.ndarray:
+    """Variance of the light curve from pixel noise.
+
+    A sample that was repaired is a weighted sum of its two neighbours in time, so it has the
+    weighted sum of their variances instead of its own.
+    """
+    assert noise.flux_err is not None
+    cov, weights_sq = noise.background_cov, np.square(weights)
+    basis = None if cov is None else cov.basis[:, rows, cols]
+    term = np.zeros(noise.n_cadences)
+    if repairs is not None:
+        # The variance at each repaired sample, and at the two cadences it was made from.
+        cadences = (repairs.cadence, repairs.src_a, repairs.src_b)
+        variances = np.full((3, repairs.count), np.nan)
+
+    for where in blocks(noise.n_cadences):
+        flux_err = noise.flux_err.read(where, rows, cols)
+        smear_sq: np.ndarray | float = 0.0
+        if noise.smear_err is not None:
+            smear_sq = _finite_or_zero(np.square(noise.smear_err[where][:, cols]))
+        background_sq: np.ndarray | float = 0.0
+        if cov is not None:
+            background_sq = _background_variance(cov.chol[where], basis)
+            background_sq = np.where(_no_fit(cov.chol[where])[:, None], np.nan, background_sq)
+        elif noise.background_err is not None:
+            background_err = noise.background_err.read(where, rows, cols)
+            background_sq = np.where(np.isfinite(background_err), np.square(background_err), 0.0)
+
+        shot_var = noise.shot_var_at(where, rows, cols)
+        variance = _random_variance(np.square(flux_err), background_sq, smear_sq, shot_var)
+        block = variance @ weights_sq
+        unknown = np.any(~np.isfinite(flux_err), axis=1)
+        if cov is not None:
+            unknown |= np.any(~np.isfinite(background_sq), axis=1)
+        block[unknown] = np.nan
+        term[where] = block
+        if repairs is not None:
+            for k, cadence in enumerate(cadences):
+                here = np.flatnonzero((cadence >= where.start) & (cadence < where.stop))
+                variances[k, here] = variance[cadence[here] - where.start, repairs.pixel[here]]
+
+    if repairs is not None:
+        struck, before, after = variances
+        repaired = np.square(repairs.coef_a) * before + np.square(repairs.coef_b) * after
+        usable = np.isfinite(repaired) & np.isfinite(struck)
+        change = np.where(usable, (repaired - struck) * weights_sq[repairs.pixel], 0.0)
+        np.add.at(term, repairs.cadence, change)
+    return term
+
+
+# ------------------------------------------------------------------------- background fit
+
+
+def _no_fit(chol: np.ndarray) -> np.ndarray:
+    """Cadences without a background covariance."""
+    return np.all(np.isnan(chol), axis=(1, 2))
+
+
+def _compute_bg_irls_weights(
+    fe_bg: np.ndarray,
+    bkg_bg_sq_clean: np.ndarray,
+    se_bg_sq_clean: np.ndarray,
+    nan_chol: np.ndarray,
+    *,
+    flux_bg: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The weights that the background fit gave each pixel, worked out again from the data.
+
+    The fit is an iteratively reweighted least squares (IRLS) with Tukey's biweight, which
+    ignores outliers beyond 4.685 sigma. Returns ``(w * rho'', rho'', w * psi, psi)``, where
+    ``w`` is the inverse variance, ``psi`` the biweight, and ``rho''`` its response to a small
+    change of the flux.
+    """
+    valid = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
+    total_sq = np.square(fe_bg)
+    rounding = np.where(
+        (bkg_bg_sq_clean > 0.0) & np.isfinite(total_sq) & (total_sq > 0.0),
+        0.5 * _FLOAT32_EPS * total_sq,
+        0.0,
+    )
+    variance = np.maximum(
+        total_sq - bkg_bg_sq_clean,
+        np.maximum(se_bg_sq_clean, np.maximum(rounding, 1e-12)),
+    )
+    weight = np.where(valid, 1.0 / variance, 0.0)
+    if flux_bg is None:
+        ones = np.ones_like(weight)
+        return weight * ones, ones, weight * ones, ones
+
+    usable = valid & np.isfinite(flux_bg)
+    z = np.where(usable, flux_bg / np.sqrt(variance), np.nan)
+    scatter = np.ones((fe_bg.shape[0], 1), dtype=np.float64)
+    has_z = np.any(np.isfinite(z), axis=1)
+    if np.any(has_z):
+        centre = np.nanmedian(z[has_z], axis=1, keepdims=True)
+        mad = _GAUSS_MAD * np.nanmedian(np.abs(z[has_z] - centre), axis=1, keepdims=True)
+        scatter[has_z] = np.maximum(1.0, mad)
+    distance = np.where(usable, np.abs(z) / (4.685 * scatter), 0.0)
+    q, inside = np.square(distance), distance < 1.0
+    otherwise = np.where(~np.isfinite(flux_bg), 0.0, 1.0)
+    psi = np.where(usable, np.where(inside, np.square(1.0 - q), 0.0), otherwise)
+    rho2 = np.where(usable, np.where(inside, (1.0 - q) * (1.0 - 5.0 * q), 0.0), otherwise)
+    return weight * rho2, rho2, weight * psi, psi
+
+
+class _FitBlock(NamedTuple):
+    """The background fit in a block of cadences. ``m`` runs over the fitted pixels."""
+
+    #: ``(t, p)``: ``G^-1 phi_w``, how the light curve responds to each coefficient's data.
+    response: np.ndarray
+    #: ``(t, m)`` weights in the fit, and the ``rho''`` factor in them.
+    weights: np.ndarray
+    robust: np.ndarray
+    #: Cadences where the weighted fit could be solved.
+    solved: np.ndarray
+    #: Cadences without a fit.
+    missing: np.ndarray
+    #: ``(t, m)`` total error, and the shared variances in it.
+    flux_err: np.ndarray
+    background_sq: np.ndarray
+    smear_sq: np.ndarray
+
+
+class _BackgroundFit:
+    """How noise in the fitted background pixels reaches the light curve.
+
+    The background is ``sum_p c_p phi_p``. Subtracting it takes ``phi_w = sum_i w_i phi_i``
+    of each coefficient out of the light curve. The coefficients come from a weighted least
+    squares fit with normal matrix ``G``, so a change ``d`` in fitted pixel ``m`` changes the
+    light curve by ``-W_m (phi_m . G^-1 phi_w) d``.
+    """
+
+    def __init__(self, noise: NoiseData, phi_w: np.ndarray) -> None:
+        assert noise.background_cov is not None and noise.background_pixels is not None
+        self.noise, self.phi_w = noise, phi_w
+        self.chol = noise.background_cov.chol
+        self.rows, self.cols = np.where(noise.background_pixels)
+        self.basis = noise.background_cov.basis[:, self.rows, self.cols]
+        #: The response of a fit without weights, for cadences where the weights are no use.
+        self.unweighted: np.ndarray | None = None
+        gram = self.basis @ self.basis.T
+        values, vectors = np.linalg.eigh(0.5 * (gram + gram.T))
+        largest = float(values[-1]) if values.size > 0 else 0.0
+        if largest > 0.0 and np.all(values > 1e-12 * largest):
+            self.unweighted = vectors @ ((vectors.T @ phi_w) / values)
+
+    def _solve(self, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``G^-1 phi_w`` in every cadence, and whether ``G`` had full rank."""
+        gram = np.einsum("pm,tm,qm->tpq", self.basis, weights, self.basis)
+        values, vectors = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
+        largest = np.max(values, axis=-1, keepdims=True)
+        keep = values > np.maximum(1e-12 * largest, 0.0)
+        inverse = np.where((largest > 0.0) & keep, 1.0 / np.where(keep, values, 1.0), 0.0)
+        full_rank = (largest[:, 0] > 0.0) & np.all(keep, axis=-1)
+        response = np.einsum("tpi,ti,tqi,q->tp", vectors, inverse, vectors, self.phi_w)
+        return response, full_rank
+
+    def block(self, where: slice) -> _FitBlock:
+        """Repeat the last step of the fit in the cadences ``where``."""
+        noise, rows, cols = self.noise, self.rows, self.cols
+        assert noise.flux_err is not None
+        missing = _no_fit(self.chol[where])
+        flux_err = noise.flux_err.read(where, rows, cols)
+        flux = None if noise.flux is None else noise.flux.read(where, rows, cols)
+        if noise.smear_err is None:
+            smear_sq = np.zeros_like(flux_err)
+        else:
+            smear_sq = _finite_or_zero(np.square(noise.smear_err[where][:, cols]))
+        background_sq = _finite_or_zero(_background_variance(self.chol[where], self.basis))
+        w_rho2, rho2, w_psi, _ = _compute_bg_irls_weights(
+            flux_err, background_sq, smear_sq, missing, flux_bg=flux
+        )
+        # rho'' is the exact response. It can be negative for outliers, and where that spoils
+        # the normal matrix the biweight itself is used.
+        exact, exact_ok = self._solve(w_rho2)
+        secant, secant_ok = self._solve(w_psi)
+        return _FitBlock(
+            response=np.where(exact_ok[:, None], exact, secant),
+            weights=np.where(exact_ok[:, None], w_rho2, w_psi),
+            robust=rho2,
+            solved=exact_ok | secant_ok,
+            missing=missing,
+            flux_err=flux_err,
+            background_sq=background_sq,
+            smear_sq=smear_sq,
+        )
+
+
+# --------------------------------------------------------------------------------- smear
+
+
+def column_orthogonal_smear_weights(
+    col_weights: np.ndarray,
+    bkg_order: int | None,
+    *,
+    valid_cols: np.ndarray | None = None,
+) -> np.ndarray:
+    """Remove from ``col_weights`` the part that a polynomial background absorbs.
+
+    A smear error that varies smoothly from column to column is taken out by the background
+    fit. Returns the residual of ``col_weights`` after a least squares fit of Chebyshev
+    polynomials up to order ``bkg_order``. Columns outside ``valid_cols`` are left out of the
+    fit and returned unchanged.
+    """
+    g = np.asarray(col_weights, dtype=np.float64)
+    if g.ndim != 1:
+        raise ValueError(f"col_weights must be 1D (nx,), got shape {g.shape}.")
+    nx, out = g.shape[0], g.copy()
+    if bkg_order is None or bkg_order < 0 or nx == 0:
+        return out
+    use = np.ones(nx, dtype=bool) if valid_cols is None else np.asarray(valid_cols, dtype=bool)
+    if use.shape != (nx,):
+        raise ValueError(f"valid_cols shape {use.shape} does not match ({nx},).")
+    n_use = int(np.count_nonzero(use))
+    if n_use == 0:
+        return out
+    if bkg_order >= n_use - 1:
+        out[use] = 0.0
+        return out
+    x = np.linspace(-1.0, 1.0, nx, dtype=np.float64)[use]
+    q, _ = np.linalg.qr(np.polynomial.chebyshev.chebvander(x, int(bkg_order)), mode="reduced")
+    out[use] = g[use] - q @ (q.T @ g[use])
+    return out
+
+
+def _columns_with_smear_err(smear_err: np.ndarray) -> np.ndarray:
+    """Columns whose smear error is finite whenever any is, else those finite at least once."""
+    finite = np.isfinite(smear_err)
+    measured = np.any(finite, axis=1)
+    if np.any(measured):
+        always = np.all(finite[measured], axis=0)
+        if np.any(always):
+            return always
+    return np.any(finite, axis=0)
+
+
+def _smear_term(
+    noise: NoiseData, weightmap: np.ndarray, fit: _BackgroundFit | None
+) -> np.ndarray:
+    """Variance from the smear correction: one error per column, times the weight in it.
+
+    The background fit absorbs part of a smear error. That part follows from ``fit`` if there
+    is one, else it is estimated with :func:`column_orthogonal_smear_weights`.
+    """
+    smear_err = noise.smear_err
+    assert smear_err is not None
+    weight = np.sum(weightmap, axis=0)
+    unabsorbed = column_orthogonal_smear_weights(
+        weight, noise.background_order, valid_cols=_columns_with_smear_err(smear_err)
+    )
+    if fit is None:
+        used = np.abs(unabsorbed) > 0.0
+        term = np.square(smear_err[:, used]) @ np.square(unabsorbed[used])
+        term[np.any(~np.isfinite(smear_err[:, used]), axis=1)] = np.nan
+        return term
+
+    in_column = np.zeros((fit.cols.size, weight.size))  # 1 where pixel m lies in the column
+    in_column[np.arange(fit.cols.size), fit.cols] = 1.0
+    if fit.unweighted is not None:
+        unabsorbed = weight - fit.unweighted @ (fit.basis @ in_column)
+    term = np.zeros(noise.n_cadences)
+    for where in blocks(noise.n_cadences):
+        err = smear_err[where]
+        if noise.flux_err is None:
+            sensitivity = np.broadcast_to(unabsorbed[None, :], err.shape)
+            missing = _no_fit(fit.chol[where])
+        else:
+            at = fit.block(where)
+            missing = at.missing
+            data = np.einsum("pm,tm,mc->tpc", fit.basis, at.weights, in_column)
+            sensitivity = weight[None, :] - np.einsum("tp,tpc->tc", at.response, data)
+            sensitivity = np.where(at.solved[:, None], sensitivity, unabsorbed[None, :])
+        used, known = np.abs(sensitivity) > 0.0, np.isfinite(err)
+        err_sq = np.where(used & known, np.square(err), 0.0)
+        block = np.sum(np.square(sensitivity) * err_sq, axis=1)
+        block[np.any(used & ~known, axis=1) | missing] = np.nan
+        term[where] = block
+    return term
+
+
+# ---------------------------------------------------------------------------- background
+
+
+def _overlap_term(
+    noise: NoiseData,
+    fit: _BackgroundFit,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Twice the covariance between pixel noise and background, for pixels that are in both.
+
+    A pixel that has weight and was also used in the background fit is partly subtracted
+    from itself.
+    """
+    assert noise.background_cov is not None and noise.background_pixels is not None
+    number = np.full(noise.background_pixels.shape, -1, dtype=np.intp)
+    number[fit.rows, fit.cols] = np.arange(fit.rows.size, dtype=np.intp)
+    in_both = number[rows, cols] >= 0
+    m, weights = number[rows, cols][in_both], weights[in_both]
+    basis = noise.background_cov.basis[:, rows, cols][:, in_both]
+    rows, cols = rows[in_both], cols[in_both]
+    unweighted = None if fit.unweighted is None else fit.unweighted @ basis
+
+    term = np.zeros(noise.n_cadences)
+    for where in blocks(noise.n_cadences):
+        at = fit.block(where)
+        variance = _random_variance(
+            np.square(at.flux_err[:, m]),
+            at.background_sq[:, m],
+            at.smear_sq[:, m],
+            noise.shot_var_at(where, rows, cols),
+        )
+        block = np.sum(
+            weights[None, :] * variance * at.weights[:, m] * (at.response @ basis), axis=1
+        )
+        fallback = np.zeros(block.size)
+        if unweighted is not None:
+            fallback = np.sum(
+                weights[None, :] * variance * at.robust[:, m] * unweighted[None, :], axis=1
+            )
+        block = np.where(at.solved, block, fallback)
+        block[at.missing] = 0.0
+        term[where] = 2.0 * block
+    return term
+
+
+# --------------------------------------------------------------------------------- total
+
+
+def light_curve_error(
+    noise: NoiseData,
+    weightmap: np.ndarray,
+    *,
+    norm: float = 1.0,
+    repairs: PixelRepairs | None = None,
+) -> np.ndarray:
+    """1-sigma error of ``sum(weightmap * flux) / norm`` in every cadence."""
+    weightmap = np.ascontiguousarray(weightmap, dtype=np.float64)
+    weightmap = np.where(np.isfinite(weightmap) & (weightmap > 0.0), weightmap, 0.0)
+    rows, cols = np.where(weightmap > 0.0)
+    if rows.size == 0:
+        return np.full(noise.n_cadences, np.nan)
+    _check_shapes(noise, weightmap.shape)
+    scale = abs(float(norm))
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"norm_factor must be finite and non-zero, got {norm!r}.")
+    weights = weightmap[rows, cols]
+    cov, fitted = noise.background_cov, noise.background_pixels
+
+    fit = None
+    if cov is not None:
+        phi_w = cov.basis[:, rows, cols] @ weights
+        if fitted is not None and np.count_nonzero(fitted) >= cov.basis.shape[0]:
+            fit = _BackgroundFit(noise, phi_w)
+
+    variance = pixel_noise = np.zeros(noise.n_cadences)
+    if noise.flux_err is not None:
+        if repairs is not None:
+            repairs = repairs.on_pixels(rows, cols, weightmap.shape)
+        pixel_noise = _pixel_term(noise, rows, cols, weights, repairs)
+        variance = variance + pixel_noise
+    if noise.smear_err is not None:
+        variance = variance + _smear_term(noise, weightmap, fit)
+    if cov is not None:
+        background = np.sum(np.square(np.einsum("tqp,q->tp", cov.chol, phi_w)), axis=1)
+        background[_no_fit(cov.chol)] = np.nan
+        variance = variance + background
+        if fit is not None and noise.flux_err is not None and np.any(fitted[rows, cols]):
+            overlap = _overlap_term(noise, fit, rows, cols, weights)
+            # No covariance can exceed the product of the two standard deviations.
+            limit = 2.0 * np.sqrt(np.maximum(pixel_noise, 0.0) * np.maximum(background, 0.0))
+            bounded = np.clip(overlap, -limit, limit)
+            variance = variance - np.where(np.isfinite(limit), bounded, overlap)
+    elif noise.background_err is not None:
+        for where in blocks(noise.n_cadences):
+            err = noise.background_err.read(where, rows, cols)
+            err = np.where(np.isfinite(err), np.maximum(err, 0.0), 0.0)
+            variance[where] += np.square(err @ weights)  # the same sign in every pixel
+    return np.sqrt(np.maximum(variance, 0.0)) / scale
+
+
+def compute_coherent_flux_err(
+    weightmap_2d: np.ndarray,
+    *,
+    flux_err: np.ndarray | None,
+    flux: np.ndarray | None = None,
+    smear_err: np.ndarray | None = None,
+    bkg_cov: BkgCovariance | None = None,
+    flux_bkg_err: np.ndarray | None = None,
+    bg_mask: np.ndarray | None = None,
+    shot_var: np.ndarray | None = None,
+    bkgsub: bool = True,
+    bkg_order: int | None = None,
+    norm_factor: float = 1.0,
+    flux_scale: float = 1.0,
+    flux_err_scale: float = 1.0,
+    flux_bkg_err_scale: float = 1.0,
+    repairs: PixelRepairs | None = None,
+) -> np.ndarray:
+    """1-sigma error of the light curve ``sum(weightmap_2d * flux) / norm_factor``.
+
+    For use on plain arrays. ``extract_halo_lightcurve`` does not call it: both call
+    :func:`light_curve_error`, which is where to change the noise model. Errors that pixels share (smear and background) are added coherently; see the
+    description at the top of this module.
+
+    Args:
+        weightmap_2d: ``(n_rows, n_columns)`` weights.
+        flux_err: ``(n_cadences, n_rows, n_columns)`` total error of every pixel.
+        flux: The fluxes; tells which background pixels the fit treated as outliers.
+        smear_err: ``(n_cadences, n_columns)`` error of the smear correction in each cadence.
+            The static smear error that ``mundey`` reports in the header (``SMEARPED``) is
+            not included.
+        bkg_cov: Covariance of the background coefficients (``BKG_CHOL``, ``BKG_BASIS``).
+        flux_bkg_err: Error of the background in every pixel; used without ``bkg_cov``.
+        bg_mask: Pixels that the background was fitted to.
+        shot_var: Shot-noise variance per pixel, for pixels whose error is nearly all shared.
+        bkgsub: Whether the background was subtracted from ``flux``.
+        bkg_order: Order of the polynomial background.
+        norm_factor: What the light curve was divided by.
+        flux_scale, flux_err_scale, flux_bkg_err_scale: Factors that convert the arrays to e-/s.
+        repairs: Pixel samples that were replaced by interpolation, with cadences and flat
+            pixel numbers of the cube (see :class:`~halophot.cosmic_rays.PixelRepairs`).
+    """
+    if np.ndim(weightmap_2d) != 2:
+        raise ValueError(f"weightmap_2d must be 2D (ny, nx), got shape {np.shape(weightmap_2d)}.")
+
+    def cube(values: np.ndarray | None, scale: float) -> Cube | None:
+        return None if values is None else Cube(np.asarray(values), scale)
+
+    noise = noise_data(
+        flux_err=cube(flux_err, flux_err_scale),
+        flux=cube(flux, flux_scale),
+        smear_err=smear_err,
+        background_cov=bkg_cov,
+        background_err=cube(flux_bkg_err, flux_bkg_err_scale),
+        background_pixels=bg_mask,
+        background_order=bkg_order,
+        shot_var=shot_var,
+        background_subtracted=bkgsub,
+    )
+    return light_curve_error(noise, weightmap_2d, norm=norm_factor, repairs=repairs)

@@ -788,6 +788,16 @@ def test_unit_arithmetic_preconditions_error_budget_and_gap_tv(tmp_path: Path) -
         assert hdul2[0].header["SPMODE"] == "contained"
         assert "FLUX_ERR_EMP" in {c.name.upper() for c in hdul2[1].columns}
         assert "SUPERPIXELS" in hdul2
+        written = [card for card in hdul2[0].header.cards if card.keyword.startswith("SP")]
+
+    # A light curve that carries only the report still gets its header cards.
+    for card in written:
+        del lc3.meta[card.keyword]
+    write_lightcurve_fits(lc3, tmp_fits2, overwrite=True)
+    with fits.open(tmp_fits2) as hdul2:
+        again = [card for card in hdul2[0].header.cards if card.keyword.startswith("SP")]
+    assert len(written) > 20
+    assert [str(card) for card in again] == [str(card) for card in written]
 
     # Split-times compatibility (unnormalized scale anchoring + SP* header aggregation).
     lc3_split = extract_halo_lightcurve(

@@ -16,13 +16,13 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-import halophot.optimise as opt
+import halophot.lbfgs as lbfgs
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
+from halophot.cosmic_rays import repair_cosmic_rays
 from halophot.lightcurve import (
     HaloQuality,
     PixelRepairs,
     _halo_quality_flags,
-    _repair_fast_cosmic_ray_pixels,
     compute_coherent_flux_err,
 )
 from halophot.optimise import EXIT_REASONS, optimise_halo
@@ -70,13 +70,13 @@ def test_only_a_met_kkt_tolerance_reports_converged(
     The loop is made to stop after its first step on a chosen exit, so the test
     does not depend on which exit a given platform's arithmetic happens to take.
     """
-    real_test = opt._evaluate_simplex_convergence
+    real_test = lbfgs._evaluate_simplex_convergence
 
     def _forced_exit(*args: object, **kwargs: object):
         consec, _, _, _ = real_test(*args, **kwargs)  # type: ignore[arg-type]
         return consec, jnp.bool_(True), jnp.bool_(False), jnp.int32(exit_code)
 
-    monkeypatch.setattr(opt, "_evaluate_simplex_convergence", _forced_exit)
+    monkeypatch.setattr(lbfgs, "_evaluate_simplex_convergence", _forced_exit)
     pixels, t = _jittery_pixels(np.random.default_rng(11))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -341,7 +341,7 @@ def test_repair_record_describes_the_repair_exactly() -> None:
     pixels[7, 120:122] += 700.0  # hit split over two cadences
     times = 3000.0 + np.arange(n_cad) * DT_20S
 
-    rep = _repair_fast_cosmic_ray_pixels(pixels, times, DT_20S)
+    rep = repair_cosmic_rays(pixels, times, DT_20S)
     assert rep.count == 3
     hits = {(int(p), int(c)) for p, c in zip(rep.pixel, rep.cadence, strict=True)}
     assert hits == {(3, 50), (7, 120), (7, 121)}

@@ -66,15 +66,20 @@ class Cube:
         return self.data.shape
 
     def read(
-        self, cadences: np.ndarray, rows: np.ndarray | None = None, cols: np.ndarray | None = None
+        self,
+        cadences: np.ndarray | slice,
+        rows: np.ndarray | None = None,
+        cols: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Copy the chosen cadences as ``float64`` e-/s.
+        """Copy the chosen cadences (numbers, or a slice) as ``float64`` e-/s.
 
         Without ``rows`` and ``cols`` the result is whole frames, ``(cadence, row, column)``;
         with them it is ``(cadence, pixel)`` for the pixels ``(rows[k], cols[k])``.
         """
         if rows is None or cols is None:
             values = self.data[cadences]
+        elif isinstance(cadences, slice):
+            values = self.data[cadences, rows, cols]
         else:
             values = self.data[cadences[:, None], rows[None, :], cols[None, :]]
         values = np.asarray(values, dtype=np.float64)
@@ -165,7 +170,7 @@ def nan_reduce(function, values: np.ndarray, *args) -> np.ndarray:
     return out
 
 
-def _with_sky(values: np.ndarray, sky: np.ndarray) -> np.ndarray:
+def with_sky(values: np.ndarray, sky: np.ndarray) -> np.ndarray:
     """Add the positive, finite part of ``sky`` to ``values``."""
     return np.where(np.isfinite(sky), values + np.maximum(sky, 0.0), values)
 
@@ -179,7 +184,7 @@ def median_image(flux: Cube, cadences: np.ndarray, *, add_sky: Cube | None = Non
     cadences = cadences[:: max(1, cadences.size // 256)]
     frames = flux.read(cadences)
     if add_sky is not None:
-        frames = _with_sky(frames, add_sky.read(cadences))
+        frames = with_sky(frames, add_sky.read(cadences))
     return nan_reduce(np.nanmedian, frames)
 
 
@@ -193,7 +198,7 @@ def percentile_image(
         rows = np.full(nx, row)
         series = flux.read(cadences, rows, cols)
         if add_sky is not None:
-            series = _with_sky(series, add_sky.read(cadences, rows, cols))
+            series = with_sky(series, add_sky.read(cadences, rows, cols))
         out[row] = nan_reduce(np.nanpercentile, series, percentile)
     return out
 

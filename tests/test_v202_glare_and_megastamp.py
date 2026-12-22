@@ -24,28 +24,28 @@ from halophot._contract import (
     write_lightcurve_fits,
 )
 from halophot.halo_tools import halo_tpf_tess, jax_func, tv_tpf
-from halophot.lightcurve import (
-    _compute_bg_irls_weights,
-    _load_tpf_auxiliary_views,
-    compute_coherent_flux_err,
-)
-from halophot.masking import (
-    LEGACY_EXCLUDE_QUALITY,
-    MaskConfig,
-)
-from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
-from halophot.optimise import (
-    OptimConfig,
-    _compute_charbonnier_eps_eff,
-    _compute_diag_scale,
+from halophot.lbfgs import (
     _LBFGSState,
     _lift_suppressed_logits,
     _run_simplex_lbfgs_loop,
     _simplex_logit_grad_and_kkt,
     _strong_wolfe_line_search,
+)
+from halophot.lightcurve import compute_coherent_flux_err
+from halophot.masking import (
+    LEGACY_EXCLUDE_QUALITY,
+    MaskConfig,
+)
+from halophot.noise import _compute_bg_irls_weights
+from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
+from halophot.optimise import (
+    OptimConfig,
+    _compute_charbonnier_eps_eff,
+    _compute_diag_scale,
     optimise_halo,
 )
 from halophot.simplex import initial_logits, logits_to_weights
+from halophot.stamp import read_stamp
 from halophot.tpf import tpf_wcs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -659,9 +659,9 @@ def test_conv0_atol_parity_grad_verification_and_eps_invariance() -> None:
 
     # Confirm _LBFGSState NamedTuple fields, < 45-line helper bodies, and <= 100-char formatting
     assert "xi" in _LBFGSState._fields and "n_lifts" in _LBFGSState._fields
-    opt_src = (REPO_ROOT / "src" / "halophot" / "optimise.py").read_text(encoding="utf-8")
+    opt_src = (REPO_ROOT / "src" / "halophot" / "lbfgs.py").read_text(encoding="utf-8")
     for lineno, line_txt in enumerate(opt_src.splitlines(), start=1):
-        assert len(line_txt) <= 100, f"optimise.py:{lineno} exceeds 100 chars ({len(line_txt)})"
+        assert len(line_txt) <= 100, f"lbfgs.py:{lineno} exceeds 100 chars ({len(line_txt)})"
     tree = ast.parse(opt_src)
     checked_helpers: set[str] = set()
     expected_helpers = {
@@ -843,17 +843,7 @@ def test_sparse_finite_column_rb1_disjoint_glitch_m2_and_sky_glare_robustness() 
     h1.header["BKGSUB"] = False
     ap0 = fits.ImageHDU(data=np.full((5, 5), 3, dtype=np.int32), name="APERTURE")
     tpf_zero = lk.TessTargetPixelFile(fits.HDUList([p0, h1, ap0]))
-    aux_zero = _load_tpf_auxiliary_views(
-        tpf_zero,
-        np.ones((10, 5, 5), dtype=np.float32),
-        flux_err=None,
-        flux_unit_raw=None,
-        convert_counts=False,
-        exp_sec=120.0,
-        flux_scale=1.0,
-        mask_cfg=MaskConfig(),
-    )
-    assert aux_zero["flux_bkg_view"] is None
+    assert read_stamp(tpf_zero).background is None
 
     cube_loc = rng.normal(5.0, 2.0, size=(200, 200, 11)).astype(np.float32)
     cube_loc[:, 12:19, 3:8] = 44_000.0

@@ -1,4 +1,10 @@
-"""Contained-column superpixel construction, cross-half validation, and contribution-space solve.
+"""Use the light in saturated columns: ``superpixels="contained"``.
+
+Charge from a saturated pixel spills along its column but is not lost, so the sum over the
+column still follows the star. If all the charge of a column stays on the stamp (the column is
+*contained*), that sum becomes one more time series, a *unit*, with a weight of its own.
+:func:`build_superpixel_units` finds these columns, and :func:`solve_in_contribution_space`
+finds the weights of the units and the halo pixels together.
 
 Used by ``extract_halo_lightcurve(..., superpixels="contained")`` (TESS 20-s and
 2-min data only). All rates are in e-/s per pixel; ``fw`` is the full-well rate
@@ -54,30 +60,32 @@ curve's mean flux (``SPWCONT`` / ``SPWHALO`` in the header).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
-import warnings
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, NamedTuple
 
 import numpy as np
-from astropy.io import fits
-from astropy.table import Table
 from scipy import ndimage
 from scipy.signal import savgol_filter
 
-from ._contract import BkgCovariance
+from ._contract import PixelQuality
+from ._warn import warn_user
 from .config import SUPERPIXEL_MODES
+from .lp import lp_option_error
+from .noise import NoiseData, light_curve_error
 from .objectives import resolve_objective
-from .observation import TESS_SAT_RATE_E_PER_S
+from .observation import TESS_SAT_RATE_E_PER_S, Cube, exposure_seconds, nan_reduce
 from .optimise import (
     HaloFitResult,
     OptimConfig,
     _compute_charbonnier_eps_eff,
-    _lp_option_error,
     cadence_scaled_savgol_window,
     optimise_halo,
 )
+from .superpixel_report import SuperpixelReport, SuperpixelUnit
+from .tpf import header_numbers, tpf_attribute
 
 __all__ = [
     "DEFAULT_TESS_FULL_WELL_RATE_E_PER_S",
@@ -98,11 +106,11 @@ __all__ = [
     "SuperpixelUnit",
     "build_superpixel_units",
     "compare_binned_fast_vs_2min_units",
-    "extract_offered_unit_series",
     "finalize_superpixel_report",
     "resolve_ccd_row_origin",
     "resolve_full_well_rate",
     "solve_in_contribution_space",
+    "unit_series",
     "validate_superpixel_mode",
 ]
 
@@ -122,266 +130,7 @@ TESS_CCD_ROWS: int = 2048
 
 _GAUSS_MAD_SCALE: float = 1.482602218505602
 _STREAM_CHUNK_CADENCES: int = 8192
-
-_SP_HEADER_COMMENTS: dict[str, str] = {
-    "SPMODE": "Superpixel mode (none or contained)",
-    "SPFW": "[e-/s] Full-well rate for E1 superpixels",
-    "SPFWSRC": "Source of SPFW full-well rate",
-    "SPNSAT": "Saturated columns inspected",
-    "SPNCONT": "Contained superpixel units offered",
-    "SPNDROP": "Contained units dropped by quality gates",
-    "SPNEDGE": "Edge bleed columns excluded (not offered)",
-    "SPNCCDE": "Columns reaching CCD row 1 or 2048",
-    "SPNHALO": "Unsaturated halo pixels offered",
-    "SPNINV": "Cadences dropped: unit envelope excursion",
-    "SPFCONT": "Stamp flux fraction in offered units",
-    "SPFEDGE": "Stamp flux fraction in excluded EDGE cols",
-    "SPFHALO": "Stamp flux fraction in eligible halo",
-    "SPWCONT": "Light-curve flux share from superpixels",
-    "SPWHALO": "Light-curve flux share from halo pixels",
-    "SPSIGHF": "Measured lag-1 MAD/sqrt(2) rel scatter",
-    "SPSIGPH": "Median detector model relative flux_err",
-    "SPSCATF": "Empirical scatter / detector flux_err",
-    "SPOOS12": "Out-of-sample rel scatter half1->half2",
-    "SPOOS21": "Out-of-sample rel scatter half2->half1",
-    "SPPC1R": "Raw LC correlation with POS_CORR1",
-    "SPPC2R": "Raw LC correlation with POS_CORR2",
-    "SPPC1HP": "High-pass LC correlation with POS_CORR1",
-    "SPPC2HP": "High-pass LC correlation with POS_CORR2",
-    "SPGAIN": "Assumed signal gain (uncalibrated=1.0)",
-    "SPGAINM": "Signal gain determination method",
-    "SPERRMOD": "Model used for FLUX_ERR column",
-}
-
-
-@dataclass(frozen=True)
-class SuperpixelUnit:
-    """One saturated-column E1 row-envelope candidate and its error/validity diagnostics.
-
-    A contained superpixel sums a fixed contiguous row slice ``[row_lo, row_hi]``
-    (inclusive) in a single column ``col`` after background subtraction. An
-    unresolved binary sharing a single contiguous saturated run forms one
-    blended unit; a column with two or more disconnected
-    saturated runs (``n_runs > 1``) is conservatively dropped rather than split.
-    Unit signal gain of 1.0 for contained units is an assumption supported by
-    real-data regression rather than an independently calibrated detector
-    property.
-    """
-
-    col: int
-    row_lo: int
-    row_hi: int
-    core_lo: int
-    core_hi: int
-    n_rows: int
-    n_runs: int
-    classification: str  # "CONTAINED" or "EDGE"
-    reaches_ccd_edge: bool
-    offered: bool
-    drop_reason: str
-    mean_flux_e_per_s: float
-    flux_fraction: float
-    valid_cadence_fraction: float
-    oos_valid_cadence_fraction: float
-    leak_fraction_median: float
-    leak_fraction_mad: float
-    oos_leak_fraction_median: float
-    oos_leak_fraction_mad: float
-    photon_err_rel: float
-    bkg_err_rel: float
-    smear_err_rel: float
-    total_model_err_rel: float
-    sigma_hf_rel: float
-    sigma_hf_over_photon: float
-    pos_corr1_r_raw: float
-    pos_corr2_r_raw: float
-    pos_corr1_r_hp: float
-    pos_corr2_r_hp: float
-    raw_weight: float = 0.0
-    flux_contribution: float = 0.0
-
-
-@dataclass(frozen=True)
-class SuperpixelReport:
-    """Run-level superpixel summary, FITS header cards, and per-column unit table."""
-
-    mode: str
-    full_well_rate_e_per_s: float
-    full_well_source: str
-    sat_rate_e_per_s: float
-    low_rate_e_per_s: float
-    ccd_row0: int | None
-    units: tuple[SuperpixelUnit, ...]
-    n_saturated_cols: int
-    n_contained_offered: int
-    n_contained_dropped: int
-    n_edge_cols: int
-    n_ccd_edge_cols: int
-    n_halo_pixels: int
-    n_good_cadences_before: int
-    n_invalid_cadences_dropped: int
-    n_glitch_cadences_dropped: int
-    stamp_flux_e_per_s: float
-    contained_flux_fraction: float
-    edge_flux_fraction: float
-    halo_flux_fraction: float
-    contained_weight_contribution: float = 0.0
-    halo_weight_contribution: float = 0.0
-    lc_sigma_hf_rel: float = float("nan")
-    lc_model_err_rel: float = float("nan")
-    scatter_factor: float = float("nan")
-    half1_to_half2_oos_sigma_hf_rel: float = float("nan")
-    half2_to_half1_oos_sigma_hf_rel: float = float("nan")
-    lc_pos_corr1_r_raw: float = float("nan")
-    lc_pos_corr2_r_raw: float = float("nan")
-    lc_pos_corr1_r_hp: float = float("nan")
-    lc_pos_corr2_r_hp: float = float("nan")
-    assumed_gain: float = 1.0
-    gain_method: str = "assumed_contained_1"
-    error_model: str = "photon_sky_read_coh"
-
-    def header_cards(self) -> dict[str, tuple[Any, str]]:
-        """Return <=8-character primary FITS header ``(value, comment)`` cards (finite values only)."""
-        raw_items: tuple[tuple[str, Any], ...] = (
-            ("SPMODE", str(self.mode)),
-            ("SPFW", float(self.full_well_rate_e_per_s)),
-            ("SPFWSRC", str(self.full_well_source)[:20]),
-            ("SPNSAT", int(self.n_saturated_cols)),
-            ("SPNCONT", int(self.n_contained_offered)),
-            ("SPNDROP", int(self.n_contained_dropped)),
-            ("SPNEDGE", int(self.n_edge_cols)),
-            ("SPNCCDE", int(self.n_ccd_edge_cols)),
-            ("SPNHALO", int(self.n_halo_pixels)),
-            ("SPNINV", int(self.n_invalid_cadences_dropped)),
-            ("SPFCONT", float(self.contained_flux_fraction)),
-            ("SPFEDGE", float(self.edge_flux_fraction)),
-            ("SPFHALO", float(self.halo_flux_fraction)),
-            ("SPWCONT", float(self.contained_weight_contribution)),
-            ("SPWHALO", float(self.halo_weight_contribution)),
-            ("SPSIGHF", float(self.lc_sigma_hf_rel)),
-            ("SPSIGPH", float(self.lc_model_err_rel)),
-            ("SPSCATF", float(self.scatter_factor)),
-            ("SPOOS12", float(self.half1_to_half2_oos_sigma_hf_rel)),
-            ("SPOOS21", float(self.half2_to_half1_oos_sigma_hf_rel)),
-            ("SPPC1R", float(self.lc_pos_corr1_r_raw)),
-            ("SPPC2R", float(self.lc_pos_corr2_r_raw)),
-            ("SPPC1HP", float(self.lc_pos_corr1_r_hp)),
-            ("SPPC2HP", float(self.lc_pos_corr2_r_hp)),
-            ("SPGAIN", float(self.assumed_gain)),
-            ("SPGAINM", str(self.gain_method)),
-            ("SPERRMOD", str(self.error_model)),
-        )
-        cards: dict[str, tuple[Any, str]] = {}
-        for key, value in raw_items:
-            if isinstance(value, np.generic):
-                value = value.item()
-            if isinstance(value, float) and not np.isfinite(value):
-                continue
-            cards[key] = (value, _SP_HEADER_COMMENTS[key])
-        return cards
-
-    def to_table(self) -> Table:
-        """Return an Astropy Table with one row per saturated column (sorted by ``col``)."""
-        sorted_units = sorted(self.units, key=lambda item: item.col)
-        return Table(
-            {
-                "COL": np.array([u.col for u in sorted_units], dtype=np.int32),
-                "ROW_LO": np.array([u.row_lo for u in sorted_units], dtype=np.int32),
-                "ROW_HI": np.array([u.row_hi for u in sorted_units], dtype=np.int32),
-                "CORE_LO": np.array([u.core_lo for u in sorted_units], dtype=np.int32),
-                "CORE_HI": np.array([u.core_hi for u in sorted_units], dtype=np.int32),
-                "N_ROWS": np.array([u.n_rows for u in sorted_units], dtype=np.int32),
-                "N_RUNS": np.array([u.n_runs for u in sorted_units], dtype=np.int32),
-                "CLASS": np.array([u.classification for u in sorted_units], dtype="U12"),
-                "CCD_EDGE": np.array([u.reaches_ccd_edge for u in sorted_units], dtype=bool),
-                "OFFERED": np.array([u.offered for u in sorted_units], dtype=bool),
-                "DROP_REASON": np.array([u.drop_reason for u in sorted_units], dtype="U28"),
-                "MEAN_FLUX": np.array(
-                    [u.mean_flux_e_per_s for u in sorted_units], dtype=np.float64
-                ),
-                "FLUX_FRAC": np.array([u.flux_fraction for u in sorted_units], dtype=np.float64),
-                "VALID_FRAC": np.array(
-                    [u.valid_cadence_fraction for u in sorted_units], dtype=np.float64
-                ),
-                "OOS_VALID_FRAC": np.array(
-                    [u.oos_valid_cadence_fraction for u in sorted_units], dtype=np.float64
-                ),
-                "LEAK_MED": np.array(
-                    [u.leak_fraction_median for u in sorted_units], dtype=np.float64
-                ),
-                "LEAK_MAD": np.array([u.leak_fraction_mad for u in sorted_units], dtype=np.float64),
-                "OOS_LEAK_MED": np.array(
-                    [u.oos_leak_fraction_median for u in sorted_units], dtype=np.float64
-                ),
-                "OOS_LEAK_MAD": np.array(
-                    [u.oos_leak_fraction_mad for u in sorted_units], dtype=np.float64
-                ),
-                "PHOT_ERR_REL": np.array(
-                    [u.photon_err_rel for u in sorted_units], dtype=np.float64
-                ),
-                "BKG_ERR_REL": np.array([u.bkg_err_rel for u in sorted_units], dtype=np.float64),
-                "SMEAR_ERR_REL": np.array(
-                    [u.smear_err_rel for u in sorted_units], dtype=np.float64
-                ),
-                "MODEL_ERR_REL": np.array(
-                    [u.total_model_err_rel for u in sorted_units], dtype=np.float64
-                ),
-                "SIGMA_HF_REL": np.array([u.sigma_hf_rel for u in sorted_units], dtype=np.float64),
-                "SIGMA_OVER_PHOT": np.array(
-                    [u.sigma_hf_over_photon for u in sorted_units], dtype=np.float64
-                ),
-                "PC1_R_RAW": np.array([u.pos_corr1_r_raw for u in sorted_units], dtype=np.float64),
-                "PC2_R_RAW": np.array([u.pos_corr2_r_raw for u in sorted_units], dtype=np.float64),
-                "PC1_R_HP": np.array([u.pos_corr1_r_hp for u in sorted_units], dtype=np.float64),
-                "PC2_R_HP": np.array([u.pos_corr2_r_hp for u in sorted_units], dtype=np.float64),
-                "RAW_WEIGHT": np.array([u.raw_weight for u in sorted_units], dtype=np.float64),
-                "CONTRIBUTION": np.array(
-                    [u.flux_contribution for u in sorted_units], dtype=np.float64
-                ),
-            }
-        )
-
-    def to_fits_hdu(self) -> fits.BinTableHDU:
-        """Return a ``BinTableHDU`` named ``'SUPERPIXELS'`` with all per-unit columns."""
-        tbl = self.to_table()
-        col_specs: tuple[tuple[str, str], ...] = (
-            ("COL", "J"),
-            ("ROW_LO", "J"),
-            ("ROW_HI", "J"),
-            ("CORE_LO", "J"),
-            ("CORE_HI", "J"),
-            ("N_ROWS", "J"),
-            ("N_RUNS", "J"),
-            ("CLASS", "12A"),
-            ("CCD_EDGE", "L"),
-            ("OFFERED", "L"),
-            ("DROP_REASON", "28A"),
-            ("MEAN_FLUX", "D"),
-            ("FLUX_FRAC", "D"),
-            ("VALID_FRAC", "D"),
-            ("OOS_VALID_FRAC", "D"),
-            ("LEAK_MED", "D"),
-            ("LEAK_MAD", "D"),
-            ("OOS_LEAK_MED", "D"),
-            ("OOS_LEAK_MAD", "D"),
-            ("PHOT_ERR_REL", "D"),
-            ("BKG_ERR_REL", "D"),
-            ("SMEAR_ERR_REL", "D"),
-            ("MODEL_ERR_REL", "D"),
-            ("SIGMA_HF_REL", "D"),
-            ("SIGMA_OVER_PHOT", "D"),
-            ("PC1_R_RAW", "D"),
-            ("PC2_R_RAW", "D"),
-            ("PC1_R_HP", "D"),
-            ("PC2_R_HP", "D"),
-            ("RAW_WEIGHT", "D"),
-            ("CONTRIBUTION", "D"),
-        )
-        cols = [
-            fits.Column(name=name, format=fmt, array=np.asarray(tbl[name]))
-            for name, fmt in col_specs
-        ]
-        return fits.BinTableHDU.from_columns(cols, name="SUPERPIXELS")
+_BAD_PIXELS = PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK
 
 
 def validate_superpixel_mode(
@@ -406,7 +155,7 @@ def validate_superpixel_mode(
             f"superpixels='contained' is only supported for TESS observations, got mission={mission!r}."
         )
     if solver == "lp":
-        raise ValueError(_lp_option_error(superpixels=cleaned))
+        raise ValueError(lp_option_error(None, superpixels=cleaned))
     dt_sec = float(dt_days) * 86400.0
     if not np.isfinite(dt_sec) or dt_sec <= 0.0 or dt_sec > SUPERPIXEL_MAX_CADENCE_SEC:
         raise ValueError(
@@ -416,798 +165,583 @@ def validate_superpixel_mode(
     return "contained"
 
 
+# --------------------------------------------------------------------- facts from the file
+
+
 def resolve_ccd_row_origin(tpf_obj: Any | None) -> int | None:
-    """Return the 1-based CCD row of stamp row 0 when available, else ``None``."""
-    if tpf_obj is None:
+    """The CCD row (counted from 1) of the lowest row of the stamp, if the file gives it."""
+    row = tpf_attribute(tpf_obj, "row")
+    if isinstance(row, int | np.integer) and not isinstance(row, bool) and int(row) >= 1:
+        return int(row)
+    hdus = getattr(tpf_obj, "hdu", None)
+    if hdus is None:
         return None
-    try:
-        row_val = getattr(tpf_obj, "row", None)
-    except (AttributeError, KeyError):
-        row_val = None
-    if (
-        isinstance(row_val, int | np.integer)
-        and not isinstance(row_val, bool)
-        and int(row_val) >= 1
-    ):
-        return int(row_val)
-
-    hdul = getattr(tpf_obj, "hdu", None)
-    if hdul is None:
-        return None
-    headers: list[Any] = []
-    if len(hdul) > 1:
-        headers.append(hdul[1].header)
-    if "APERTURE" in hdul:
-        headers.append(hdul["APERTURE"].header)
-    elif len(hdul) > 2:
-        headers.append(hdul[2].header)
-    if len(hdul) > 0:
-        headers.append(hdul[0].header)
-
-    for hdr in headers:
-        if not hasattr(hdr, "get"):
-            continue
-        for key in ("2CRV5P", "2CRV4P", "CRVAL2P"):
-            val = hdr.get(key)
-            if val is None or isinstance(val, bool | np.bool_):
-                continue
-            try:
-                fval = float(val)
-            except (TypeError, ValueError):
-                continue
-            if np.isfinite(fval) and fval >= 1.0:
-                return int(round(fval))
+    for extension in (1, "APERTURE" if "APERTURE" in hdus else 2, 0):
+        with contextlib.suppress(IndexError):
+            for value in header_numbers(hdus[extension].header, "2CRV5P", "2CRV4P", "CRVAL2P"):
+                if value >= 1.0:
+                    return int(round(value))
     return None
 
 
 def resolve_full_well_rate(
-    tpf_obj: Any | None,
-    p99_cal: np.ndarray,
-    *,
-    config_full_well: float | None = None,
+    tpf_obj: Any | None, p99_cal: np.ndarray, *, config_full_well: float | None = None
 ) -> tuple[float, str]:
-    """Resolve CCD full-well electron rate (e-/s) and its provenance label."""
+    """Full-well rate of a pixel (e-/s) and where it comes from.
+
+    In order: the option ``full_well_rate``, the header card ``FULLWELL``, the median of the
+    saturated pixels in ``p99_cal``, and the default for *TESS*.
+    """
     if config_full_well is not None:
-        fw = float(config_full_well)
-        if not np.isfinite(fw) or fw <= 0.0:
+        rate = float(config_full_well)
+        if not np.isfinite(rate) or rate <= 0.0:
             raise ValueError(f"full_well_rate must be finite and > 0, got {config_full_well!r}.")
-        return fw, "config"
-
-    if tpf_obj is not None:
-        hdul = getattr(tpf_obj, "hdu", None)
-        if hdul is not None:
-            for idx in (0, 1):
-                if len(hdul) <= idx:
-                    continue
-                hdr = hdul[idx].header
-                if hasattr(hdr, "get"):
-                    val = hdr.get("FULLWELL")
-                    if val is not None and not isinstance(val, bool | np.bool_):
-                        try:
-                            fval = float(val)
-                        except (TypeError, ValueError):
-                            fval = float("nan")
-                        if np.isfinite(fval) and fval > 0.0:
-                            return fval, "header"
-
-    p99_arr = np.asarray(p99_cal, dtype=np.float64)
-    plateau = p99_arr[np.isfinite(p99_arr) & (p99_arr >= TESS_SAT_RATE_E_PER_S)]
+        return rate, "config"
+    for hdu in (getattr(tpf_obj, "hdu", None) or [])[:2]:
+        for value in header_numbers(hdu.header, "FULLWELL"):
+            if value > 0.0:
+                return value, "header"
+    plateau = p99_cal[np.isfinite(p99_cal) & (p99_cal >= TESS_SAT_RATE_E_PER_S)]
     if plateau.size >= MIN_PLATEAU_PIXELS:
         return float(np.median(plateau)), "measured_plateau"
-
     return DEFAULT_TESS_FULL_WELL_RATE_E_PER_S, "default_tess"
 
 
-def _e1_column_bounds(
-    p99_col: np.ndarray,
-    *,
-    sat_rate: float,
-    low_rate: float,
-) -> tuple[int, int, int, int, int, bool, bool, str]:
-    """Apply fixed rule-E1 envelope expansion and edge-zone classification to one column."""
-    ny = p99_col.shape[0]
-    sat = np.isfinite(p99_col) & (p99_col >= sat_rate)
-    rows = np.flatnonzero(sat)
-    core_lo = int(rows[0])
-    core_hi = int(rows[-1])
-    padded = np.concatenate(([0], sat.astype(np.int8), [0]))
-    n_runs = int(np.sum(np.diff(padded) == 1))
-
-    def _walk(start: int, step: int) -> tuple[int, bool]:
-        consec = 0
-        r = start + step
-        while 0 <= r < ny:
-            val = p99_col[r]
-            if not np.isfinite(val) or val < low_rate:
-                consec += 1
-                if consec >= E1_CONSECUTIVE_LOW_ROWS:
-                    bound = int(np.clip(r + step * E1_MARGIN_ROWS, 0, ny - 1))
-                    return bound, True
-            else:
-                consec = 0
-            r += step
-        return (ny - 1 if step > 0 else 0), False
-
-    row_lo, found_lo = _walk(core_lo, -1)
-    row_hi, found_hi = _walk(core_hi, +1)
-
-    low_zone = p99_col[: min(EDGE_ZONE_ROWS, ny)]
-    high_zone = p99_col[max(0, ny - EDGE_ZONE_ROWS) :]
-    hot_lo = bool(np.any(np.isfinite(low_zone) & (low_zone > low_rate))) or (not found_lo)
-    hot_hi = bool(np.any(np.isfinite(high_zone) & (high_zone > low_rate))) or (not found_hi)
-    cls = "EDGE" if (hot_lo or hot_hi) else "CONTAINED"
-    return row_lo, row_hi, core_lo, core_hi, n_runs, hot_lo, hot_hi, cls
+# --------------------------------------------------------------- brightness of every pixel
 
 
-def _outer_end_rows(lo: int, hi: int) -> np.ndarray:
-    """Return sorted unique indices of the outer ``VALIDITY_END_ROWS`` rows at each end of ``[lo, hi]``."""
-    return np.unique(
-        np.concatenate(
-            [
-                np.arange(lo, min(lo + VALIDITY_END_ROWS, hi + 1), dtype=np.intp),
-                np.arange(max(lo, hi + 1 - VALIDITY_END_ROWS), hi + 1, dtype=np.intp),
-            ]
-        )
+class _Pixels(NamedTuple):
+    """The stamp as extracted (``net``) and as the detector saw it (``total``, with the sky)."""
+
+    flux: Cube
+    background: Cube | None
+    sky: float
+
+    def read(self, cadences: np.ndarray, rows: np.ndarray, cols: np.ndarray):
+        """``(total, net)`` flux of some pixels, each ``(cadence, pixel)``."""
+        net = self.flux.read(cadences, rows, cols)
+        if self.background is None:
+            return (net + self.sky if self.sky != 0.0 else net), net
+        sky = self.background.read(cadences, rows, cols)
+        return np.where(np.isfinite(sky), net + sky, net), net
+
+
+class _Images(NamedTuple):
+    """Images of the stamp (e-/s)."""
+
+    #: 99th percentile of the total flux: in all cadences, and in each half of them.
+    high: np.ndarray
+    high_halves: tuple[np.ndarray, ...]
+    median_total: np.ndarray
+    median_net: np.ndarray
+
+
+def _make_images(pixels: _Pixels, good: np.ndarray) -> _Images:
+    """Take the images one row at a time. The halves are left out with under 4 cadences."""
+    _, ny, nx = pixels.flux.shape
+    half = good.size // 2
+    parts = [slice(None)]
+    if good.size >= 4:
+        parts += [slice(0, half), slice(half, None)]
+    high = np.empty((len(parts), ny, nx))
+    median_total, median_net = np.empty((ny, nx)), np.empty((ny, nx))
+    for row in range(ny):
+        total, net = pixels.read(good, np.full(nx, row), np.arange(nx))
+        for k, part in enumerate(parts):
+            high[k, row] = nan_reduce(np.nanpercentile, total[part], ENVELOPE_PERCENTILE)
+        median_total[row] = nan_reduce(np.nanmedian, total)
+        median_net[row] = nan_reduce(np.nanmedian, net)
+    return _Images(high[0], tuple(high[1:]), median_total, median_net)
+
+
+def _positive(values: np.ndarray) -> np.ndarray:
+    """``values`` with everything that is not a positive number set to zero."""
+    return np.where(np.isfinite(values) & (values > 0.0), values, 0.0)
+
+
+def _target_columns(saturated: np.ndarray, median_net: np.ndarray) -> np.ndarray:
+    """Columns that the target saturates.
+
+    The target is the connected group of saturated pixels (diagonals count) with the most
+    flux. Other saturated stars on the stamp are never offered.
+    """
+    groups, n_groups = ndimage.label(saturated, structure=np.ones((3, 3), dtype=int))
+    if n_groups == 0:
+        return np.empty(0, dtype=np.intp)
+    flux = ndimage.sum(_positive(median_net), groups, index=np.arange(1, n_groups + 1))
+    return np.flatnonzero(np.any(groups == int(np.argmax(flux)) + 1, axis=0))
+
+
+# ------------------------------------------------------------------------ rows of a column
+
+
+class _Levels(NamedTuple):
+    """Fluxes (e-/s) above which a pixel is saturated, and below which it holds no bled charge."""
+
+    saturated: float
+    low: float
+
+
+class _Envelope(NamedTuple):
+    """The rows ``lo`` to ``hi`` (included) that hold all the bled charge of a column."""
+
+    lo: int
+    hi: int
+    core_lo: int
+    core_hi: int
+    n_runs: int
+    #: Charge may reach beyond the lowest or the highest row of the stamp.
+    open_below: bool
+    open_above: bool
+
+    @property
+    def contained(self) -> bool:
+        return not (self.open_below or self.open_above)
+
+
+def _walk_out(is_low: np.ndarray, start: int, step: int) -> int | None:
+    """Walk away from the saturated core until the charge has ended, and add a margin.
+
+    Returns ``None`` if the stamp ends first.
+    """
+    n_low, row = 0, start + step
+    while 0 <= row < is_low.size:
+        n_low = n_low + 1 if is_low[row] else 0
+        if n_low == E1_CONSECUTIVE_LOW_ROWS:
+            return int(np.clip(row + step * E1_MARGIN_ROWS, 0, is_low.size - 1))
+        row += step
+    return None
+
+
+def _envelope(high: np.ndarray, levels: _Levels) -> _Envelope | None:
+    """The envelope of one column of a 99th percentile image; ``None`` if nothing saturates."""
+    saturated = high >= levels.saturated
+    rows = np.flatnonzero(saturated)
+    if rows.size == 0:
+        return None
+    is_low = ~(high >= levels.low)
+    lo, hi = _walk_out(is_low, int(rows[0]), -1), _walk_out(is_low, int(rows[-1]), +1)
+    bright = high > levels.low
+    return _Envelope(
+        lo=0 if lo is None else lo,
+        hi=high.size - 1 if hi is None else hi,
+        core_lo=int(rows[0]),
+        core_hi=int(rows[-1]),
+        n_runs=1 + int(np.count_nonzero(np.diff(rows) > 1)),
+        open_below=lo is None or bool(np.any(bright[:EDGE_ZONE_ROWS])),
+        open_above=hi is None or bool(np.any(bright[-EDGE_ZONE_ROWS:])),
     )
 
 
-def _robust_median_and_mad(values: np.ndarray) -> tuple[float, float]:
-    """Return ``(median, 1.4826 * MAD)`` over finite entries, or ``(nan, nan)`` when empty."""
-    fin = values[np.isfinite(values)]
-    if fin.size == 0:
+def _reaches_ccd_edge(envelope: _Envelope, first_row: int | None, ny: int) -> bool:
+    """Whether the charge may have reached the first or last row of the CCD."""
+    if first_row is None:
+        return False
+    below = first_row <= 1 and (envelope.open_below or envelope.lo == 0)
+    above = first_row + ny - 1 >= TESS_CCD_ROWS and (envelope.open_above or envelope.hi == ny - 1)
+    return below or above
+
+
+# --------------------------------------------------------------------- the sum of a column
+
+
+class _Sum(NamedTuple):
+    """The sum of an envelope in every cadence, and whether it can be trusted."""
+
+    finite: np.ndarray
+    flux: np.ndarray
+    #: The outer rows hold no bled charge, so none has left the sum.
+    valid: np.ndarray
+    #: Share of the flux in the outer rows.
+    leak: np.ndarray
+
+
+def _sum_envelope(total: np.ndarray, net: np.ndarray, envelope: _Envelope, levels: _Levels) -> _Sum:
+    """Sum the envelope in ``(cadence, row)`` fluxes of its column."""
+    inside = np.arange(envelope.lo, envelope.hi + 1)
+    outer = np.union1d(inside[:VALIDITY_END_ROWS], inside[-VALIDITY_END_ROWS:])
+    finite = np.all(np.isfinite(net[:, inside]), axis=1)
+    finite &= np.all(np.isfinite(total[:, outer]), axis=1)
+    flux = np.where(finite, np.sum(net[:, envelope.lo : envelope.hi + 1], axis=1), np.nan)
+    leak = np.sum(net[:, outer], axis=1) / np.where(np.abs(flux) > 1e-12, flux, np.nan)
+    return _Sum(finite, flux, finite & np.all(total[:, outer] < levels.low, axis=1), leak)
+
+
+def _column_sums(
+    pixels: _Pixels,
+    good: np.ndarray,
+    col: int,
+    envelope: _Envelope,
+    halves: tuple[_Envelope, _Envelope],
+    levels: _Levels,
+) -> tuple[_Sum, _Sum]:
+    """The sum over ``envelope``, and the out-of-sample sum.
+
+    Out of sample, each half of the light curve uses the envelope found in the other half.
+    """
+    ny = pixels.flux.shape[1]
+    rows, cols = np.arange(ny), np.full(ny, col)
+    sums: list[_Sum] = []
+    out_of_sample: list[_Sum] = []
+    for start in range(0, good.size, _STREAM_CHUNK_CADENCES):
+        where = slice(start, start + _STREAM_CHUNK_CADENCES)
+        total, net = pixels.read(good[where], rows, cols)
+        sums.append(_sum_envelope(total, net, envelope, levels))
+        in_first_half = np.arange(good.size)[where] < good.size // 2
+        first, second = (_sum_envelope(total, net, e, levels) for e in halves)
+        pairs = zip(second, first, strict=True)
+        out_of_sample.append(_Sum(*(np.where(in_first_half, s, f) for s, f in pairs)))
+    whole, other = (
+        _Sum(*(np.concatenate(parts) for parts in zip(*blocks, strict=True)))
+        for blocks in (sums, out_of_sample)
+    )
+    return whole, other
+
+
+# ----------------------------------------------------------------------- noise and scatter
+
+
+def _median_or(values: np.ndarray, default: float) -> float:
+    """Median of the finite values, or ``default`` if there are none."""
+    return float(np.nanmedian(values)) if np.any(np.isfinite(values)) else default
+
+
+def _median_and_mad(values: np.ndarray) -> tuple[float, float]:
+    """Median and Gaussian-equivalent scatter of the finite values."""
+    values = values[np.isfinite(values)]
+    if values.size == 0:
         return float("nan"), float("nan")
-    med = float(np.median(fin))
-    mad = float(_GAUSS_MAD_SCALE * np.median(np.abs(fin - med)))
-    return med, mad
+    centre = float(np.median(values))
+    return centre, float(_GAUSS_MAD_SCALE * np.median(np.abs(values - centre)))
 
 
-def _contiguous_step_mask(times: np.ndarray, *, gap_tol: float = 0.25) -> np.ndarray:
-    """Return boolean mask of length ``N - 1`` marking contiguous cadences within ``(1 + gap_tol) * dt_med``."""
-    t_arr = np.asarray(times, dtype=np.float64)
-    if t_arr.size < 2:
-        return np.zeros(0, dtype=bool)
-    dt = np.diff(t_arr)
-    pos = dt[np.isfinite(dt) & (dt > 0.0)]
-    if pos.size == 0:
-        return np.zeros(t_arr.size - 1, dtype=bool)
-    dt_med = float(np.median(pos))
-    return np.isfinite(dt) & (dt > 0.0) & (dt <= (1.0 + float(gap_tol)) * dt_med)
+def _consecutive(times: np.ndarray) -> np.ndarray:
+    """``True`` at ``k`` if cadence ``k + 1`` follows ``k`` within 1.25 median steps."""
+    step = np.diff(times)
+    if not np.any(step > 0.0):
+        return np.zeros(step.size, dtype=bool)
+    return (step > 0.0) & (step <= 1.25 * float(np.median(step[step > 0.0])))
 
 
-def _lag1_mad_sigma(series: np.ndarray, step_ok: np.ndarray) -> float:
-    """Return lag-1 ``1.4826 * MAD / sqrt(2)`` over contiguous finite differences."""
-    y = np.asarray(series, dtype=np.float64)
-    if y.size < 2 or step_ok.size != y.size - 1:
-        return float("nan")
-    dy = np.diff(y)
-    ok = step_ok & np.isfinite(dy)
-    if not np.any(ok):
-        return float("nan")
-    d = dy[ok]
-    med = float(np.median(d))
-    mad = float(np.median(np.abs(d - med)))
-    return float(_GAUSS_MAD_SCALE * mad / math.sqrt(2.0))
+def _step_scatter(series: np.ndarray, consecutive: np.ndarray) -> float:
+    """White noise of ``series`` from the differences between consecutive cadences."""
+    steps = np.diff(series)
+    return _median_and_mad(steps[consecutive & np.isfinite(steps)])[1] / math.sqrt(2.0)
 
 
-def _pos_corr_correlations(
-    series: np.ndarray,
-    pos_corr: np.ndarray | None,
-    *,
-    dt_days: float,
+def _correlation(a: np.ndarray, b: np.ndarray) -> float:
+    if float(np.std(a)) > 0.0 and float(np.std(b)) > 0.0:
+        return float(np.corrcoef(a, b)[0, 1])
+    return float("nan")
+
+
+def _pointing_correlations(
+    series: np.ndarray, pos_corr: np.ndarray | None, dt_days: float
 ) -> tuple[float, float]:
-    """Return ``(r_raw, r_hp)`` Pearson correlations against a pointing series."""
+    """Correlation with a pointing offset: as measured, and without trends over 0.5 day."""
     if pos_corr is None:
         return float("nan"), float("nan")
-    y = np.asarray(series, dtype=np.float64)
-    p = np.asarray(pos_corr, dtype=np.float64)
-    if y.shape != p.shape:
+    use = np.isfinite(series) & np.isfinite(pos_corr)
+    if int(np.sum(use)) < 3:
         return float("nan"), float("nan")
-    ok = np.isfinite(y) & np.isfinite(p)
-    if int(np.sum(ok)) < 3:
-        return float("nan"), float("nan")
-    yv = y[ok]
-    pv = p[ok]
-    if float(np.std(yv)) > 0.0 and float(np.std(pv)) > 0.0:
-        r_raw = float(np.corrcoef(yv, pv)[0, 1])
+    pair = [series[use], pos_corr[use]]
+    window = cadence_scaled_savgol_window(dt_days, window_days=0.5)
+    if pair[0].size >= window:
+        fast = [x - savgol_filter(x, window_length=window, polyorder=2) for x in pair]
     else:
-        r_raw = float("nan")
+        fast = [np.diff(x) for x in pair]
+    return _correlation(*pair), _correlation(*fast)
 
-    win = cadence_scaled_savgol_window(dt_days, window_days=0.5)
-    if yv.size >= win:
-        y_hp = yv - savgol_filter(yv, window_length=win, polyorder=2, mode="interp")
-        p_hp = pv - savgol_filter(pv, window_length=win, polyorder=2, mode="interp")
+
+def _predicted_errors(
+    noise: NoiseData,
+    good: np.ndarray,
+    envelope: _Envelope,
+    col: int,
+    flux: float,
+    median_total: np.ndarray,
+    exposure: float,
+) -> dict[str, float]:
+    """Relative error of a column sum: photon noise, background, smear, and all together."""
+    rows = slice(envelope.lo, envelope.hi + 1)
+    column = np.zeros(median_total.shape)
+    column[rows, col] = 1.0
+
+    def error(default: float, **without: None) -> float:
+        part = dataclasses.replace(noise, **without)
+        return _median_or(light_curve_error(part, column, norm=flux)[good], default)
+
+    no_background = {"background_cov": None, "background_err": None}
+    if noise.flux_err is not None:
+        photon = error(float("nan"), smear_err=None, **no_background)
     else:
-        y_hp = np.diff(yv)
-        p_hp = np.diff(pv)
-    if y_hp.size >= 2 and float(np.std(y_hp)) > 0.0 and float(np.std(p_hp)) > 0.0:
-        r_hp = float(np.corrcoef(y_hp, p_hp)[0, 1])
-    else:
-        r_hp = float("nan")
-    return r_raw, r_hp
+        variance = 0.0
+        if noise.shot_var is not None:
+            variance = float(np.sum(_positive(noise.shot_var[rows, col])))
+        if variance <= 0.0:
+            variance = float(np.sum(_positive(median_total[rows, col]))) / exposure
+        photon = math.sqrt(variance) / flux
+    background = smear = 0.0
+    if noise.background_cov is not None or noise.background_err is not None:
+        background = error(0.0, flux_err=None, smear_err=None)
+    if noise.smear_err is not None:
+        smear = error(0.0, flux_err=None, **no_background)
+    total = math.hypot(photon, background, smear)
+    if noise.flux_err is not None:
+        total = error(total)
+    return {
+        "photon_err_rel": photon,
+        "bkg_err_rel": background,
+        "smear_err_rel": smear,
+        "total_model_err_rel": total,
+    }
 
 
-def _reconstruct_cal_and_sub(
-    flux_slice: np.ndarray,
-    bkg_slice: np.ndarray | None,
-    *,
-    bkgsub: bool,
-    flux_scale: float,
-    flux_bkg_scale: float,
-    sky_fallback: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(cal_rate, sub_rate)`` in ``float64`` e-/s for a slice without full-cube copies."""
-    f = np.asarray(flux_slice, dtype=np.float64)
-    if flux_scale != 1.0:
-        f = f * float(flux_scale)
-    if bkg_slice is not None:
-        b = np.asarray(bkg_slice, dtype=np.float64)
-        if flux_bkg_scale != 1.0:
-            b = b * float(flux_bkg_scale)
-        if bkgsub:
-            sub = f
-            cal = np.where(np.isfinite(b), sub + b, sub)
-        else:
-            cal = f
-            sub = cal - b
-    else:
-        sub = f
-        cal = sub + sky_fallback if sky_fallback != 0.0 else sub
-    return cal, sub
-
-
-def _eval_envelope_chunk(
-    cal_col: np.ndarray,
-    sub_col: np.ndarray,
-    lo: int,
-    hi: int,
-    *,
-    low_rate: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate finite mask, unit sum, outer-row validity, and leak fraction on a column chunk."""
-    ends = _outer_end_rows(lo, hi)
-    sub_sl = sub_col[:, lo : hi + 1]
-    cal_ends = cal_col[:, ends]
-    all_fin = np.all(np.isfinite(sub_sl), axis=1) & np.all(np.isfinite(cal_ends), axis=1)
-    unit_sum = np.where(all_fin, np.sum(sub_sl, axis=1), np.nan)
-    end_max_cal = np.max(np.where(np.isfinite(cal_ends), cal_ends, np.inf), axis=1)
-    valid_env = all_fin & (end_max_cal < low_rate)
-    denom = np.where(np.abs(unit_sum) > 1e-12, unit_sum, np.nan)
-    leak_env = np.sum(sub_col[:, ends], axis=1) / denom
-    return all_fin, unit_sum, valid_env, leak_env
+# ------------------------------------------------------------------------ all the columns
 
 
 def build_superpixel_units(
-    flux_view: np.ndarray,
+    flux_view: np.ndarray | Cube,
     *,
     good_cadence_mask: np.ndarray,
     halo_pixel_mask: np.ndarray,
     tpf_obj: Any | None = None,
-    flux_bkg_view: np.ndarray | None = None,
-    flux_err_view: np.ndarray | None = None,
-    flux_bkg_err_view: np.ndarray | None = None,
-    smear_err_2d: np.ndarray | None = None,
-    bkg_cov: BkgCovariance | None = None,
-    bg_mask_2d: np.ndarray | None = None,
-    bkg_order: int | None = None,
-    shot_var_2d: np.ndarray | None = None,
+    background: Cube | None = None,
+    noise: NoiseData | None = None,
     bkgsub: bool = True,
     dt_days: float = 120.0 / 86400.0,
-    flux_scale: float = 1.0,
-    flux_bkg_scale: float = 1.0,
-    flux_err_scale: float = 1.0,
-    flux_bkg_err_scale: float = 1.0,
     sky_level: float | None = None,
     full_well_rate: float | None = None,
-    pos_corr1: np.ndarray | None = None,
-    pos_corr2: np.ndarray | None = None,
+    pos_corr: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
     pixel_quality_2d: np.ndarray | None = None,
 ) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
-    """Identify saturated columns, build E1 superpixels, validate cross-half, and budget errors."""
-    # Deferred import avoids a circular dependency and keeps `import halophot.superpixels` light.
-    from .lightcurve import compute_coherent_flux_err
+    """Look at every column that the target saturates, and decide which can be summed.
 
-    if tpf_obj is not None and not bkgsub and flux_bkg_view is None:
+    Args:
+        flux_view: ``(cadence, row, column)`` flux with the background subtracted.
+        good_cadence_mask, halo_pixel_mask: What the masking left.
+        tpf_obj: Target pixel file, for the times, the full well and the CCD row.
+        background: The background that was subtracted, or else its level ``sky_level``.
+        noise: Uncertainties, with the detector's ``shot_var`` if that is known.
+        bkgsub: Whether the background was subtracted (it must be, for a target pixel file).
+        dt_days: Time between cadences.
+        full_well_rate: Overrides the full-well rate of a pixel (e-/s).
+        pos_corr: Pointing offsets along columns and rows.
+        pixel_quality_2d: :class:`~halophot.PixelQuality` bits of every pixel.
+
+    Returns:
+        The report; the halo pixels without the offered columns; and two masks of cadences to
+        drop: those where charge may have left a sum, and those where a sum is not finite.
+    """
+    if not bkgsub and (tpf_obj is not None or background is not None):
         raise ValueError(
-            "superpixels='contained' requires background-subtracted FLUX (BKGSUB=True) "
-            "or a non-zero FLUX_BKG column."
+            "superpixels='contained' requires a background-subtracted FLUX (BKGSUB=True): "
+            "the coherent background variance of a column sum is only propagated for "
+            "background-subtracted input."
         )
-
-    n_cad, ny, nx = flux_view.shape
+    flux = flux_view if isinstance(flux_view, Cube) else Cube(np.asarray(flux_view))
+    n_cad, ny, nx = flux.shape
     good_mask = np.asarray(good_cadence_mask, dtype=bool)
     if good_mask.shape != (n_cad,):
         raise ValueError(f"good_cadence_mask shape {good_mask.shape} does not match ({n_cad},).")
-    good_idx = np.flatnonzero(good_mask)
-    if good_idx.size == 0:
+    good = np.flatnonzero(good_mask)
+    if good.size == 0:
         raise ValueError("good_cadence_mask contains no valid cadences.")
+    halo = np.array(halo_pixel_mask, dtype=bool)
+    if halo.shape != (ny, nx):
+        raise ValueError(f"halo_pixel_mask shape {halo.shape} does not match {(ny, nx)}.")
+    if noise is None:
+        noise = NoiseData(n_cad)
+    if pixel_quality_2d is None:
+        pixel_quality_2d = np.zeros((ny, nx), dtype=np.uint16)
 
-    halo_in = np.asarray(halo_pixel_mask, dtype=bool)
-    if halo_in.shape != (ny, nx):
-        raise ValueError(f"halo_pixel_mask shape {halo_in.shape} does not match {(ny, nx)}.")
-
-    sky_fallback = float(sky_level or 0.0) if flux_bkg_view is None else 0.0
-    do_halves = good_idx.size >= 4
-    half = good_idx.size // 2
-
-    # Step A: stream row-by-row so peak RAM stays O(N_good * nx) without full-cube copies.
-    p99_cal = np.full((ny, nx), np.nan, dtype=np.float64)
-    med_sub = np.full((ny, nx), np.nan, dtype=np.float64)
-    med_cal = np.full((ny, nx), np.nan, dtype=np.float64)
-    p99_cal_h1 = np.full((ny, nx), np.nan, dtype=np.float64) if do_halves else None
-    p99_cal_h2 = np.full((ny, nx), np.nan, dtype=np.float64) if do_halves else None
-
-    for r in range(ny):
-        f_row = flux_view[good_idx, r, :]
-        b_row = flux_bkg_view[good_idx, r, :] if flux_bkg_view is not None else None
-        cal_row, sub_row = _reconstruct_cal_and_sub(
-            f_row,
-            b_row,
-            bkgsub=bkgsub,
-            flux_scale=flux_scale,
-            flux_bkg_scale=flux_bkg_scale,
-            sky_fallback=sky_fallback,
-        )
-        fin_cal = np.any(np.isfinite(cal_row), axis=0)
-        if np.any(fin_cal):
-            p99_cal[r, fin_cal] = np.nanpercentile(cal_row[:, fin_cal], ENVELOPE_PERCENTILE, axis=0)
-            med_cal[r, fin_cal] = np.nanmedian(cal_row[:, fin_cal], axis=0)
-        fin_sub = np.any(np.isfinite(sub_row), axis=0)
-        if np.any(fin_sub):
-            med_sub[r, fin_sub] = np.nanmedian(sub_row[:, fin_sub], axis=0)
-        if do_halves and p99_cal_h1 is not None and p99_cal_h2 is not None:
-            cal_h1 = cal_row[:half]
-            fin_h1 = np.any(np.isfinite(cal_h1), axis=0)
-            if np.any(fin_h1):
-                p99_cal_h1[r, fin_h1] = np.nanpercentile(
-                    cal_h1[:, fin_h1], ENVELOPE_PERCENTILE, axis=0
-                )
-            cal_h2 = cal_row[half:]
-            fin_h2 = np.any(np.isfinite(cal_h2), axis=0)
-            if np.any(fin_h2):
-                p99_cal_h2[r, fin_h2] = np.nanpercentile(
-                    cal_h2[:, fin_h2], ENVELOPE_PERCENTILE, axis=0
-                )
-
-    stamp_flux_e_per_s = float(
-        np.sum(np.where(np.isfinite(med_sub) & (med_sub > 0.0), med_sub, 0.0))
+    pixels = _Pixels(flux, background, float(sky_level or 0.0))
+    images = _make_images(pixels, good)
+    full_well, source = resolve_full_well_rate(
+        tpf_obj, images.high, config_full_well=full_well_rate
     )
-    fw_rate, fw_source = resolve_full_well_rate(tpf_obj, p99_cal, config_full_well=full_well_rate)
-    sat_rate = SAT_WELL_FRACTION * fw_rate
-    low_rate = TRAIL_LOW_WELL_FRACTION * fw_rate
-    ccd_row0 = resolve_ccd_row_origin(tpf_obj)
-
-    # Resolve timestamps over good_idx for contiguous lag-1 scatter diagnostics.
-    t_good: np.ndarray | None = None
-    if tpf_obj is not None:
-        try:
-            tpf_time = getattr(tpf_obj, "time", None)
-        except (AttributeError, KeyError):
-            tpf_time = None
-        if tpf_time is not None:
-            t_all = np.asarray(getattr(tpf_time, "value", tpf_time), dtype=np.float64)
-            if t_all.shape == (n_cad,):
-                t_good = t_all[good_idx]
-    if t_good is None:
-        t_good = good_idx.astype(np.float64) * float(dt_days)
-    step_ok_good = _contiguous_step_mask(t_good, gap_tol=0.25)
-
-    pc1_good = (
-        np.asarray(pos_corr1, dtype=np.float64)[good_idx]
-        if (pos_corr1 is not None and np.shape(pos_corr1) == (n_cad,))
-        else None
-    )
-    pc2_good = (
-        np.asarray(pos_corr2, dtype=np.float64)[good_idx]
-        if (pos_corr2 is not None and np.shape(pos_corr2) == (n_cad,))
-        else None
-    )
-
-    dt_sec = max(float(dt_days) * 86400.0, 1.0)
-    # Candidates are limited to the target's own saturated blob: the 8-connected component of
-    # saturated pixels carrying the most flux. Disconnected saturated stars are not offered.
-    sat_img = np.isfinite(p99_cal) & (p99_cal >= sat_rate)
-    blob_labels, n_blobs = ndimage.label(sat_img, structure=np.ones((3, 3), dtype=int))
-    target_blob = np.zeros_like(sat_img)
-    if n_blobs >= 1:
-        blob_flux = ndimage.sum(
-            np.where(np.isfinite(med_sub), np.maximum(med_sub, 0.0), 0.0),
-            blob_labels,
-            index=np.arange(1, n_blobs + 1),
-        )
-        target_blob = blob_labels == (int(np.argmax(blob_flux)) + 1)
-    sat_cols = [c for c in range(nx) if bool(np.any(target_blob[:, c]))]
-    bad_pq_bits = np.uint16(0)
-    if pixel_quality_2d is not None:
-        from ._contract import PixelQuality
-
-        bad_pq_bits = np.uint16(PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK)
+    levels = _Levels(SAT_WELL_FRACTION * full_well, TRAIL_LOW_WELL_FRACTION * full_well)
+    first_row = resolve_ccd_row_origin(tpf_obj)
+    stamp_flux = float(np.sum(_positive(images.median_net)))
+    flagged = (np.asarray(pixel_quality_2d) & np.uint16(_BAD_PIXELS)) != 0
+    consecutive = _consecutive(_times_of(tpf_obj, good, n_cad, dt_days))
+    pointing = [at_cadences(p, good, n_cad) for p in pos_corr]
 
     units: list[SuperpixelUnit] = []
-    multi_run_cols: list[int] = []
-    any_offered_invalid = np.zeros(good_idx.size, dtype=bool)
-    any_offered_nonfin = np.zeros(good_idx.size, dtype=bool)
-    updated_halo_mask = halo_in.copy()
-    has_bg_mask = bg_mask_2d is not None and bool(np.any(bg_mask_2d))
-    eff_bg_mask = bg_mask_2d if has_bg_mask else None
-    eff_bkgsub_for_bkg_err = bool(bkgsub or (flux_bkg_view is not None))
+    not_finite, not_valid = np.zeros(good.size, dtype=bool), np.zeros(good.size, dtype=bool)
+    for col in _target_columns(images.high >= levels.saturated, images.median_net).tolist():
+        envelope = _envelope(images.high[:, col], levels)
+        assert envelope is not None
+        in_halves = [_envelope(high[:, col], levels) for high in images.high_halves]
+        if not in_halves:
+            in_halves = [envelope, envelope]
+        # A column that saturates in only one half is changing too much to be offered.
+        contained = all(e is not None and e.contained for e in (envelope, *in_halves))
+        halves = tuple(envelope if e is None else e for e in in_halves)
+        ccd_edge = _reaches_ccd_edge(envelope, first_row, ny)
 
-    # Steps B, C, D, E per saturated column in ascending order.
-    for col in sat_cols:
-        row_lo, row_hi, core_lo, core_hi, n_runs, hot_lo, hot_hi, cls_full = _e1_column_bounds(
-            p99_cal[:, col], sat_rate=sat_rate, low_rate=low_rate
+        whole, other = _column_sums(pixels, good, col, envelope, halves, levels)
+        valid = whole.valid & other.valid
+        valid_fraction = float(np.mean(valid))
+        flux_mean = float(np.mean(whole.flux[whole.finite])) if np.any(whole.finite) else np.nan
+        # The first rule that applies is the one reported.
+        rules = {
+            "ccd_edge": ccd_edge,
+            "edge": not contained,
+            "multiple_runs": envelope.n_runs > 1,
+            "pixel_quality": bool(np.any(flagged[envelope.lo : envelope.hi + 1, col])),
+            "too_few_finite_cadences": np.mean(whole.finite) < MIN_FINITE_CADENCE_FRACTION,
+            "invalid_cadence_fraction": 1.0 - valid_fraction > MAX_INVALID_CADENCE_FRACTION,
+            "non_positive_flux": not flux_mean > 0.0,
+        }
+        reason = next((name for name, applies in rules.items() if applies), "")
+        if not reason:
+            halo[:, col] = False
+            not_finite |= ~whole.finite
+            not_valid |= whole.finite & ~valid
+
+        norm = abs(flux_mean) if abs(flux_mean) > 1e-30 else 1.0
+        exposure = exposure_seconds(dt_days, 1.0)
+        errors = _predicted_errors(noise, good, envelope, col, norm, images.median_total, exposure)
+        series = whole.flux / norm
+        scatter, photon = _step_scatter(series, consecutive), errors["photon_err_rel"]
+        raw, fast = zip(
+            *(_pointing_correlations(series, p, dt_days) for p in pointing), strict=True
         )
-        if do_halves and p99_cal_h1 is not None and p99_cal_h2 is not None:
-            col_h1 = p99_cal_h1[:, col]
-            if bool(np.any(np.isfinite(col_h1) & (col_h1 >= sat_rate))):
-                lo1, hi1, _, _, _, _, _, cls1 = _e1_column_bounds(
-                    col_h1, sat_rate=sat_rate, low_rate=low_rate
-                )
-            else:
-                # Not saturated in this half: non-stationary, so it cannot be validated.
-                lo1, hi1, cls1 = row_lo, row_hi, "EDGE"
-
-            col_h2 = p99_cal_h2[:, col]
-            if bool(np.any(np.isfinite(col_h2) & (col_h2 >= sat_rate))):
-                lo2, hi2, _, _, _, _, _, cls2 = _e1_column_bounds(
-                    col_h2, sat_rate=sat_rate, low_rate=low_rate
-                )
-            else:
-                lo2, hi2, cls2 = row_lo, row_hi, "EDGE"
-        else:
-            lo1, hi1, cls1 = row_lo, row_hi, cls_full
-            lo2, hi2, cls2 = row_lo, row_hi, cls_full
-
-        cls = (
-            "CONTAINED"
-            if (cls_full == "CONTAINED" and cls1 == "CONTAINED" and cls2 == "CONTAINED")
-            else "EDGE"
-        )
-        reaches_ccd_edge = False
-        if ccd_row0 is not None:
-            touches_low_ccd = (ccd_row0 <= 1) and (hot_lo or row_lo == 0)
-            touches_high_ccd = (ccd_row0 + ny - 1 >= TESS_CCD_ROWS) and (hot_hi or row_hi == ny - 1)
-            reaches_ccd_edge = bool(touches_low_ccd or touches_high_ccd)
-        if reaches_ccd_edge:
-            cls = "EDGE"
-
-        # Stream column time series in bounded chunks over good_idx.
-        n_good = good_idx.size
-        all_fin_full = np.zeros(n_good, dtype=bool)
-        unit_sum_full = np.full(n_good, np.nan, dtype=np.float64)
-        valid_full = np.zeros(n_good, dtype=bool)
-        leak_full = np.full(n_good, np.nan, dtype=np.float64)
-        valid_oos = np.zeros(n_good, dtype=bool)
-        leak_oos = np.full(n_good, np.nan, dtype=np.float64)
-
-        for start in range(0, n_good, _STREAM_CHUNK_CADENCES):
-            stop = min(start + _STREAM_CHUNK_CADENCES, n_good)
-            idx_c = good_idx[start:stop]
-            f_col = flux_view[idx_c, :, col]
-            b_col = flux_bkg_view[idx_c, :, col] if flux_bkg_view is not None else None
-            cal_c, sub_c = _reconstruct_cal_and_sub(
-                f_col,
-                b_col,
-                bkgsub=bkgsub,
-                flux_scale=flux_scale,
-                flux_bkg_scale=flux_bkg_scale,
-                sky_fallback=sky_fallback,
-            )
-            af, us, vf, lf = _eval_envelope_chunk(cal_c, sub_c, row_lo, row_hi, low_rate=low_rate)
-            all_fin_full[start:stop] = af
-            unit_sum_full[start:stop] = us
-            valid_full[start:stop] = vf
-            leak_full[start:stop] = lf
-
-            if do_halves:
-                if start < half:
-                    h1_end = min(stop, half) - start
-                    _, _, v_o1, l_o1 = _eval_envelope_chunk(
-                        cal_c[:h1_end], sub_c[:h1_end], lo2, hi2, low_rate=low_rate
-                    )
-                    valid_oos[start : start + h1_end] = v_o1
-                    leak_oos[start : start + h1_end] = l_o1
-                if stop > half:
-                    h2_beg = max(start, half) - start
-                    _, _, v_o2, l_o2 = _eval_envelope_chunk(
-                        cal_c[h2_beg:], sub_c[h2_beg:], lo1, hi1, low_rate=low_rate
-                    )
-                    valid_oos[start + h2_beg : stop] = v_o2
-                    leak_oos[start + h2_beg : stop] = l_o2
-            else:
-                valid_oos[start:stop] = vf
-                leak_oos[start:stop] = lf
-
-        valid_combined = valid_full & valid_oos
-        finite_frac = float(np.mean(all_fin_full))
-        valid_frac = float(np.mean(valid_combined))
-        oos_valid_frac = float(np.mean(valid_oos))
-        leak_med, leak_mad = _robust_median_and_mad(leak_full[valid_full])
-        oos_leak_med, oos_leak_mad = _robust_median_and_mad(leak_oos[valid_oos])
-
-        fin_vals = unit_sum_full[all_fin_full]
-        mean_flux = float(np.mean(fin_vals)) if fin_vals.size > 0 else float("nan")
-
-        # Step C: offering / dropping rules in strict priority order.
-        if reaches_ccd_edge:
-            offered = False
-            drop_reason = "ccd_edge"
-        elif cls != "CONTAINED":
-            offered = False
-            drop_reason = "edge"
-        elif n_runs > 1:
-            offered = False
-            drop_reason = "multiple_runs"
-            multi_run_cols.append(col)
-        elif pixel_quality_2d is not None and bool(
-            np.any((np.asarray(pixel_quality_2d)[row_lo : row_hi + 1, col] & bad_pq_bits) != 0)
-        ):
-            offered = False
-            drop_reason = "pixel_quality"
-        elif finite_frac < MIN_FINITE_CADENCE_FRACTION:
-            offered = False
-            drop_reason = "too_few_finite_cadences"
-        elif (1.0 - valid_frac) > MAX_INVALID_CADENCE_FRACTION:
-            offered = False
-            drop_reason = "invalid_cadence_fraction"
-        elif not np.isfinite(mean_flux) or mean_flux <= 0.0:
-            offered = False
-            drop_reason = "non_positive_flux"
-        else:
-            offered = True
-            drop_reason = ""
-
-        # Step D: update halo pixel mask & cadence drop masks for offered units only.
-        if offered:
-            updated_halo_mask[:, col] = False
-            any_offered_nonfin |= ~all_fin_full
-            any_offered_invalid |= (~valid_combined) & all_fin_full
-
-        # Step E: per-unit error budget and high-frequency / pointing diagnostics.
-        n_rows = row_hi - row_lo + 1
-        denom = (
-            max(abs(mean_flux), 1e-30)
-            if (np.isfinite(mean_flux) and abs(mean_flux) > 1e-30)
-            else 1.0
-        )
-        wm_u = np.zeros((ny, nx), dtype=np.float64)
-        wm_u[row_lo : row_hi + 1, col] = 1.0
-
-        if flux_err_view is not None:
-            err_phot = compute_coherent_flux_err(
-                wm_u,
-                flux_err=flux_err_view,
-                flux=flux_view,
-                smear_err=None,
-                bkg_cov=None,
-                flux_bkg_err=None,
-                shot_var=shot_var_2d,
-                bkgsub=bkgsub,
-                bkg_order=None,
-                norm_factor=denom,
-                flux_scale=flux_scale,
-                flux_err_scale=flux_err_scale,
-            )
-            ep_good = err_phot[good_idx]
-            photon_err_rel = (
-                float(np.nanmedian(ep_good)) if np.any(np.isfinite(ep_good)) else float("nan")
-            )
-        elif shot_var_2d is not None:
-            sv_sl = shot_var_2d[row_lo : row_hi + 1, col]
-            sv_sum = float(np.sum(np.where(np.isfinite(sv_sl) & (sv_sl > 0.0), sv_sl, 0.0)))
-            if sv_sum > 0.0:
-                photon_err_rel = math.sqrt(sv_sum) / denom
-            else:
-                cal_sl = med_cal[row_lo : row_hi + 1, col]
-                cal_pos = np.where(np.isfinite(cal_sl) & (cal_sl > 0.0), cal_sl, 0.0)
-                photon_err_rel = math.sqrt(float(np.sum(cal_pos)) / dt_sec) / denom
-        else:
-            cal_sl = med_cal[row_lo : row_hi + 1, col]
-            cal_pos = np.where(np.isfinite(cal_sl) & (cal_sl > 0.0), cal_sl, 0.0)
-            photon_err_rel = math.sqrt(float(np.sum(cal_pos)) / dt_sec) / denom
-
-        if bkg_cov is not None or flux_bkg_err_view is not None:
-            err_bkg = compute_coherent_flux_err(
-                wm_u,
-                flux_err=None,
-                flux=flux_view,
-                smear_err=None,
-                bkg_cov=bkg_cov,
-                flux_bkg_err=flux_bkg_err_view,
-                bg_mask=eff_bg_mask,
-                shot_var=None,
-                bkgsub=eff_bkgsub_for_bkg_err,
-                bkg_order=bkg_order,
-                norm_factor=denom,
-                flux_scale=flux_scale,
-                flux_bkg_err_scale=flux_bkg_err_scale,
-            )
-            eb_good = err_bkg[good_idx]
-            bkg_err_rel = float(np.nanmedian(eb_good)) if np.any(np.isfinite(eb_good)) else 0.0
-        else:
-            bkg_err_rel = 0.0
-
-        if smear_err_2d is not None:
-            err_smear = compute_coherent_flux_err(
-                wm_u,
-                flux_err=None,
-                flux=flux_view,
-                smear_err=smear_err_2d,
-                bkg_cov=None,
-                flux_bkg_err=None,
-                shot_var=None,
-                bkgsub=bkgsub,
-                bkg_order=bkg_order,
-                norm_factor=denom,
-                flux_scale=flux_scale,
-            )
-            es_good = err_smear[good_idx]
-            smear_err_rel = float(np.nanmedian(es_good)) if np.any(np.isfinite(es_good)) else 0.0
-        else:
-            smear_err_rel = 0.0
-
-        if flux_err_view is not None:
-            err_tot = compute_coherent_flux_err(
-                wm_u,
-                flux_err=flux_err_view,
-                flux=flux_view,
-                smear_err=smear_err_2d,
-                bkg_cov=bkg_cov,
-                flux_bkg_err=flux_bkg_err_view,
-                bg_mask=eff_bg_mask,
-                shot_var=shot_var_2d,
-                bkgsub=bkgsub,
-                bkg_order=bkg_order,
-                norm_factor=denom,
-                flux_scale=flux_scale,
-                flux_err_scale=flux_err_scale,
-                flux_bkg_err_scale=flux_bkg_err_scale,
-            )
-            et_good = err_tot[good_idx]
-            total_model_err_rel = (
-                float(np.nanmedian(et_good))
-                if np.any(np.isfinite(et_good))
-                else math.hypot(photon_err_rel, bkg_err_rel, smear_err_rel)
-            )
-        else:
-            total_model_err_rel = math.hypot(photon_err_rel, bkg_err_rel, smear_err_rel)
-
-        y_u = unit_sum_full / denom
-        sigma_hf_rel = _lag1_mad_sigma(y_u, step_ok_good)
-        sigma_hf_over_photon = (
-            float(sigma_hf_rel / photon_err_rel)
-            if (np.isfinite(sigma_hf_rel) and np.isfinite(photon_err_rel) and photon_err_rel > 0.0)
-            else float("nan")
-        )
-        pc1_r_raw, pc1_r_hp = _pos_corr_correlations(y_u, pc1_good, dt_days=dt_days)
-        pc2_r_raw, pc2_r_hp = _pos_corr_correlations(y_u, pc2_good, dt_days=dt_days)
-
-        flux_frac = (
-            float(mean_flux / stamp_flux_e_per_s)
-            if (np.isfinite(mean_flux) and stamp_flux_e_per_s > 0.0)
-            else 0.0
-        )
-
+        leak, leak_mad = _median_and_mad(whole.leak[whole.valid])
+        oos_leak, oos_leak_mad = _median_and_mad(other.leak[other.valid])
         units.append(
             SuperpixelUnit(
-                col=int(col),
-                row_lo=int(row_lo),
-                row_hi=int(row_hi),
-                core_lo=int(core_lo),
-                core_hi=int(core_hi),
-                n_rows=int(n_rows),
-                n_runs=int(n_runs),
-                classification=cls,
-                reaches_ccd_edge=reaches_ccd_edge,
-                offered=offered,
-                drop_reason=drop_reason,
-                mean_flux_e_per_s=mean_flux,
-                flux_fraction=flux_frac,
-                valid_cadence_fraction=valid_frac,
-                oos_valid_cadence_fraction=oos_valid_frac,
-                leak_fraction_median=leak_med,
+                col=col,
+                row_lo=envelope.lo,
+                row_hi=envelope.hi,
+                core_lo=envelope.core_lo,
+                core_hi=envelope.core_hi,
+                n_rows=envelope.hi - envelope.lo + 1,
+                n_runs=envelope.n_runs,
+                classification="CONTAINED" if contained and not ccd_edge else "EDGE",
+                reaches_ccd_edge=ccd_edge,
+                offered=not reason,
+                drop_reason=reason,
+                mean_flux_e_per_s=flux_mean,
+                flux_fraction=flux_mean / stamp_flux
+                if np.isfinite(flux_mean) and stamp_flux > 0.0
+                else 0.0,
+                valid_cadence_fraction=valid_fraction,
+                oos_valid_cadence_fraction=float(np.mean(other.valid)),
+                leak_fraction_median=leak,
                 leak_fraction_mad=leak_mad,
-                oos_leak_fraction_median=oos_leak_med,
+                oos_leak_fraction_median=oos_leak,
                 oos_leak_fraction_mad=oos_leak_mad,
-                photon_err_rel=photon_err_rel,
-                bkg_err_rel=bkg_err_rel,
-                smear_err_rel=smear_err_rel,
-                total_model_err_rel=total_model_err_rel,
-                sigma_hf_rel=sigma_hf_rel,
-                sigma_hf_over_photon=sigma_hf_over_photon,
-                pos_corr1_r_raw=pc1_r_raw,
-                pos_corr2_r_raw=pc2_r_raw,
-                pos_corr1_r_hp=pc1_r_hp,
-                pos_corr2_r_hp=pc2_r_hp,
+                sigma_hf_rel=scatter,
+                sigma_hf_over_photon=scatter / photon if photon > 0.0 else float("nan"),
+                pos_corr1_r_raw=raw[0],
+                pos_corr2_r_raw=raw[1],
+                pos_corr1_r_hp=fast[0],
+                pos_corr2_r_hp=fast[1],
+                **errors,
             )
         )
 
-    if multi_run_cols:
-        warnings.warn(
-            f"Skipping saturated column(s) {multi_run_cols} with multiple saturated runs.",
-            UserWarning,
-            stacklevel=2,
-        )
+    several = [unit.col for unit in units if unit.drop_reason == "multiple_runs"]
+    if several:
+        warn_user(f"Skipping saturated column(s) {several} with multiple saturated runs.")
 
-    sp_invalid_cad = np.zeros(n_cad, dtype=bool)
-    sp_glitch_cad = np.zeros(n_cad, dtype=bool)
-    n_contained_offered = sum(1 for u in units if u.offered)
-    if n_contained_offered > 0:
-        sp_glitch_cad[good_idx[any_offered_nonfin]] = True
-        sp_invalid_cad[good_idx[any_offered_invalid & ~any_offered_nonfin]] = True
-
-    n_contained_dropped = sum(1 for u in units if u.classification == "CONTAINED" and not u.offered)
-    n_edge_cols = sum(1 for u in units if u.classification == "EDGE")
-    n_ccd_edge_cols = sum(1 for u in units if u.reaches_ccd_edge)
-
-    contained_flux_fraction = float(sum(max(u.flux_fraction, 0.0) for u in units if u.offered))
-    edge_flux_fraction = float(
-        sum(max(u.flux_fraction, 0.0) for u in units if u.classification == "EDGE")
-    )
-    halo_flux_sum = float(
-        np.sum(np.where(updated_halo_mask & np.isfinite(med_sub) & (med_sub > 0.0), med_sub, 0.0))
-    )
-    halo_flux_fraction = halo_flux_sum / stamp_flux_e_per_s if stamp_flux_e_per_s > 0.0 else 0.0
-
+    invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
+    glitch[good[not_finite]] = True
+    invalid[good[not_valid & ~not_finite]] = True
+    offered = [unit for unit in units if unit.offered]
+    edge = [unit for unit in units if unit.classification == "EDGE"]
+    halo_flux = float(np.sum(_positive(np.where(halo, images.median_net, 0.0))))
     report = SuperpixelReport(
         mode="contained",
-        full_well_rate_e_per_s=fw_rate,
-        full_well_source=fw_source,
-        sat_rate_e_per_s=sat_rate,
-        low_rate_e_per_s=low_rate,
-        ccd_row0=ccd_row0,
+        full_well_rate_e_per_s=full_well,
+        full_well_source=source,
+        sat_rate_e_per_s=levels.saturated,
+        low_rate_e_per_s=levels.low,
+        ccd_row0=first_row,
         units=tuple(units),
         n_saturated_cols=len(units),
-        n_contained_offered=n_contained_offered,
-        n_contained_dropped=n_contained_dropped,
-        n_edge_cols=n_edge_cols,
-        n_ccd_edge_cols=n_ccd_edge_cols,
-        n_halo_pixels=int(np.sum(updated_halo_mask)),
-        n_good_cadences_before=int(good_idx.size),
-        n_invalid_cadences_dropped=int(np.sum(sp_invalid_cad)),
-        n_glitch_cadences_dropped=int(np.sum(sp_glitch_cad)),
-        stamp_flux_e_per_s=stamp_flux_e_per_s,
-        contained_flux_fraction=contained_flux_fraction,
-        edge_flux_fraction=edge_flux_fraction,
-        halo_flux_fraction=halo_flux_fraction,
+        n_contained_offered=len(offered),
+        n_contained_dropped=len(units) - len(offered) - len(edge),
+        n_edge_cols=len(edge),
+        n_ccd_edge_cols=sum(unit.reaches_ccd_edge for unit in units),
+        n_halo_pixels=int(np.sum(halo)),
+        n_good_cadences_before=int(good.size),
+        n_invalid_cadences_dropped=int(np.sum(invalid)),
+        n_glitch_cadences_dropped=int(np.sum(glitch)),
+        stamp_flux_e_per_s=stamp_flux,
+        contained_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in offered)),
+        edge_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in edge)),
+        halo_flux_fraction=halo_flux / stamp_flux if stamp_flux > 0.0 else 0.0,
     )
-    return report, updated_halo_mask, sp_invalid_cad, sp_glitch_cad
+    return report, halo, invalid, glitch
 
 
-def extract_offered_unit_series(
-    flux_view: np.ndarray,
-    units: tuple[SuperpixelUnit, ...],
-    act_idx: np.ndarray,
-    *,
-    flux_bkg_view: np.ndarray | None = None,
-    bkgsub: bool = True,
-    flux_scale: float = 1.0,
-    flux_bkg_scale: float = 1.0,
-    chunk_cadences: int = 8192,
-) -> np.ndarray:
-    """Stream background-subtracted column sums ``(K, len(act_idx))`` for offered units."""
-    offered = sorted((u for u in units if u.offered), key=lambda item: item.col)
-    idx_arr = np.asarray(act_idx, dtype=np.intp)
-    n_act = idx_arr.size
-    out = np.empty((len(offered), n_act), dtype=np.float64)
-    if not offered or n_act == 0:
-        return out
+def _times_of(tpf: Any | None, good: np.ndarray, n_cad: int, dt_days: float) -> np.ndarray:
+    """Times of the cadences ``good``, from the file or else evenly spaced."""
+    times = tpf_attribute(tpf, "time")
+    if times is not None:
+        times = np.asarray(getattr(times, "value", times), dtype=np.float64)
+        if times.shape == (n_cad,):
+            return times[good]
+    return good.astype(np.float64) * float(dt_days)
 
-    step = max(1, int(chunk_cadences))
-    for k, unit in enumerate(offered):
-        r_slice = slice(unit.row_lo, unit.row_hi + 1)
-        col = unit.col
-        for start in range(0, n_act, step):
-            stop = min(start + step, n_act)
-            cads = idx_arr[start:stop]
-            f_ch = np.asarray(flux_view[cads, r_slice, col], dtype=np.float64)
-            if flux_scale != 1.0:
-                f_ch = f_ch * float(flux_scale)
-            if not bkgsub and flux_bkg_view is not None:
-                b_ch = np.asarray(flux_bkg_view[cads, r_slice, col], dtype=np.float64)
-                if flux_bkg_scale != 1.0:
-                    b_ch = b_ch * float(flux_bkg_scale)
-                f_ch = f_ch - b_ch
-            out[k, start:stop] = np.sum(f_ch, axis=1)
-    return out
+
+def at_cadences(series: np.ndarray | None, cadences: np.ndarray, n_cad: int) -> np.ndarray | None:
+    """``series[cadences]``, or ``None`` if there is no value for each of ``n_cad`` cadences."""
+    if series is None or np.shape(series) != (n_cad,):
+        return None
+    return np.asarray(series, dtype=np.float64)[cadences]
+
+
+def unit_series(
+    flux: Cube, units: tuple[SuperpixelUnit, ...], cadences: np.ndarray
+) -> Iterator[np.ndarray]:
+    """The column sum of each unit in the given cadences."""
+    for unit in units:
+        rows = np.arange(unit.row_lo, unit.row_hi + 1)
+        cols = np.full(rows.size, unit.col)
+        total = np.empty(cadences.size)
+        for where, values in flux.blocks(cadences, rows, cols, _STREAM_CHUNK_CADENCES):
+            total[where] = np.sum(values, axis=1)
+        yield total
+
+
+# ----------------------------------------------------------------------------- the solver
+
+
+def flux_shares(design: np.ndarray, weights: np.ndarray, default: np.ndarray) -> np.ndarray:
+    """Share of the light curve's mean flux from each row of ``design``.
+
+    ``default`` is returned if the mean flux is not positive.
+    """
+    mean = np.maximum(np.mean(design, axis=1), 0.0)
+    total = float(np.dot(weights, mean))
+    return (weights * mean) / total if np.isfinite(total) and total > 0.0 else default.copy()
+
+
+def _unscaled(weights: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Weights of the original rows, from the weights of the rows divided by ``scales``."""
+    weights = weights / scales
+    total = float(np.sum(weights))
+    ok = np.isfinite(total) and total > 0.0
+    return weights / total if ok else np.full_like(weights, np.nan)
+
+
+def _scaled_start(w_init: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Initial weights of the scaled rows, from those of the original rows."""
+    w_init = np.asarray(w_init, dtype=np.float64)
+    if w_init.shape != scales.shape:
+        raise ValueError(f"w_init_phys must have shape ({scales.size},), got {w_init.shape}.")
+    if not np.all(np.isfinite(w_init)) or np.any(w_init < 0.0):
+        raise ValueError("w_init_phys must be finite and non-negative.")
+    if float(np.sum(w_init)) <= 0.0:
+        raise ValueError("w_init_phys must have a positive sum.")
+    start = w_init * scales
+    if float(np.sum(start)) <= 0.0:
+        raise ValueError("Scaled initial weights must have a positive sum.")
+    return start / float(np.sum(start))
 
 
 def solve_in_contribution_space(
@@ -1217,244 +751,173 @@ def solve_in_contribution_space(
     w_init_phys: np.ndarray | None = None,
     config: OptimConfig | None = None,
 ) -> tuple[HaloFitResult, np.ndarray]:
-    """Run ``optimise_halo`` in row-normalized contribution space with matched Charbonnier ``eps_eff``."""
-    p_mat = np.asarray(design_active, dtype=np.float64)
-    if p_mat.ndim != 2 or p_mat.shape[0] < 1 or p_mat.shape[1] < 2:
+    """:func:`~halophot.optimise_halo` for rows of very different brightness.
+
+    A column sum can be 10^4 times brighter than a halo pixel. The rows of ``design_active``
+    are therefore divided by their means before the fit, so that the solver works with shares
+    of the flux, and the weights are converted back afterwards. The smoothing ``epsilon`` is
+    adjusted so that the function that is minimised stays the same.
+
+    Returns the fit, in terms of the original rows, and each row's share of the flux.
+    """
+    design = np.asarray(design_active, dtype=np.float64)
+    if design.ndim != 2 or design.shape[0] < 1 or design.shape[1] < 2:
         raise ValueError(
             f"design_active must be 2D (K + M, N_act) with >= 1 feature and >= 2 cadences, "
-            f"got shape {p_mat.shape}."
+            f"got shape {design.shape}."
         )
-    if not np.all(np.isfinite(p_mat)):
+    if not np.all(np.isfinite(design)):
         raise ValueError("design_active contains non-finite values.")
-    t_arr = np.asarray(times_active, dtype=np.float64)
-    if t_arr.shape != (p_mat.shape[1],):
-        raise ValueError(f"times_active shape {t_arr.shape} does not match ({p_mat.shape[1]},).")
+    times = np.asarray(times_active, dtype=np.float64)
+    if times.shape != (design.shape[1],):
+        raise ValueError(f"times_active shape {times.shape} does not match ({design.shape[1]},).")
+    config = config or OptimConfig()
 
-    p_bar = np.mean(p_mat, axis=1)
-    p_rms = np.sqrt(np.mean(np.square(p_mat), axis=1))
-    scales = np.where(p_bar > 0.0, p_bar, np.maximum(p_rms, 1e-12))
-    q_mat = p_mat / scales[:, None]
+    mean = np.mean(design, axis=1)
+    rms = np.sqrt(np.mean(np.square(design), axis=1))
+    scales = np.where(mean > 0.0, mean, np.maximum(rms, 1e-12))
+    scaled = design / scales[:, None]
 
-    cfg = config or OptimConfig()
-    pos = np.diff(t_arr)
-    pos = pos[pos > 0.0]
-    dt_nom = float(np.median(pos)) if pos.size > 0 else (1.0 / 48.0)
-    obj_name, _ = resolve_objective(cfg.objective)
+    steps = np.diff(times)
+    steps = steps[steps > 0.0]
+    name, _ = resolve_objective(config.objective)
 
-    eps_phys = _compute_charbonnier_eps_eff(
-        p_mat,
-        t_arr,
-        dt_nom,
-        obj_name=obj_name,
-        lag=int(cfg.lag),
-        epsilon=float(cfg.epsilon),
-        gap_tol=float(cfg.gap_tol),
-    )
-    eps_q1 = _compute_charbonnier_eps_eff(
-        q_mat,
-        t_arr,
-        dt_nom,
-        obj_name=obj_name,
-        lag=int(cfg.lag),
-        epsilon=1.0,
-        gap_tol=float(cfg.gap_tol),
-    )
-    epsilon_adj = (
-        float(eps_phys / max(eps_q1, 1e-30))
-        if (eps_phys > 0.0 and eps_q1 > 0.0)
-        else float(cfg.epsilon)
+    def smoothing(rows: np.ndarray, epsilon: float) -> float:
+        return _compute_charbonnier_eps_eff(
+            rows,
+            times,
+            float(np.median(steps)) if steps.size > 0 else 1.0 / 48.0,
+            obj_name=name,
+            lag=int(config.lag),
+            epsilon=epsilon,
+            gap_tol=float(config.gap_tol),
+        )
+
+    wanted, per_epsilon = smoothing(design, float(config.epsilon)), smoothing(scaled, 1.0)
+    epsilon = float(config.epsilon)
+    if wanted > 0.0 and per_epsilon > 0.0:
+        epsilon = float(wanted / max(per_epsilon, 1e-30))
+    fit = optimise_halo(
+        scaled,
+        times,
+        w_init=None if w_init_phys is None else _scaled_start(w_init_phys, scales),
+        config=dataclasses.replace(config, epsilon=epsilon),
     )
 
-    theta_init: np.ndarray | None = None
-    if w_init_phys is not None:
-        w_arr = np.asarray(w_init_phys, dtype=np.float64)
-        if w_arr.ndim != 1 or w_arr.shape != (p_mat.shape[0],):
-            raise ValueError(f"w_init_phys must have shape ({p_mat.shape[0]},), got {w_arr.shape}.")
-        if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0.0):
-            raise ValueError("w_init_phys must be finite and non-negative.")
-        w_sum = float(np.sum(w_arr))
-        if w_sum <= 0.0:
-            raise ValueError("w_init_phys must have a positive sum.")
-        ws = w_arr * scales
-        ws_sum = float(np.sum(ws))
-        if ws_sum <= 0.0:
-            raise ValueError("Scaled initial weights must have a positive sum.")
-        theta_init = ws / ws_sum
-
-    fit_q = optimise_halo(
-        q_mat,
-        t_arr,
-        w_init=theta_init,
-        config=dataclasses.replace(cfg, epsilon=epsilon_adj),
-    )
-
-    w_q = np.asarray(fit_q.weights, dtype=np.float64)
-    unnorm = w_q / scales
-    u_sum = float(np.sum(unnorm))
-    w_raw = unnorm / u_sum if (np.isfinite(u_sum) and u_sum > 0.0) else np.full_like(w_q, np.nan)
-    raw_flux = w_raw @ p_mat
-    inliers = np.asarray(fit_q.inlier_mask, dtype=bool)
-    norm_denom = float(np.mean(raw_flux[inliers])) if np.any(inliers) else float(np.mean(raw_flux))
-    norm_flux = raw_flux / (
-        norm_denom if (np.isfinite(norm_denom) and abs(norm_denom) > 1e-30) else 1.0
-    )
-
-    pos_bar = np.maximum(p_bar, 0.0)
-    c_denom = float(np.dot(w_raw, pos_bar))
-    contrib = (
-        (w_raw * pos_bar) / c_denom if (np.isfinite(c_denom) and c_denom > 0.0) else w_q.copy()
-    )
-
-    if fit_q.jackknife_weights is not None:
-        jk_q = np.asarray(fit_q.jackknife_weights, dtype=np.float64)
-        jk_phys = np.full_like(jk_q, np.nan, dtype=np.float64)
-        for b in range(jk_q.shape[0]):
-            row_q = jk_q[b]
-            if np.all(np.isfinite(row_q)):
-                u_r = row_q / scales
-                s_u = float(np.sum(u_r))
-                if np.isfinite(s_u) and s_u > 0.0:
-                    jk_phys[b] = u_r / s_u
-        valid_rows = np.all(np.isfinite(jk_phys), axis=1)
-        b_valid = jk_phys[valid_rows]
-        b_eff = b_valid.shape[0]
-        if b_eff >= 2:
-            mean_jk = np.mean(b_valid, axis=0)
-            w_std: np.ndarray | None = np.sqrt(
-                ((b_eff - 1.0) / float(b_eff)) * np.sum(np.square(b_valid - mean_jk), axis=0)
-            )
-        else:
-            w_std = np.full(w_raw.shape, np.nan, dtype=np.float64)
-    else:
-        jk_phys = None
-        w_std = fit_q.weight_std
-
-    fit_phys = dataclasses.replace(
-        fit_q,
-        weights=w_raw,
+    weights = _unscaled(fit.weights, scales)
+    raw_flux = weights @ design
+    use = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
+    level = float(np.mean(raw_flux[use]))
+    weight_std, jackknife = fit.weight_std, None
+    if fit.jackknife_weights is not None:
+        jackknife = np.array([_unscaled(row, scales) for row in fit.jackknife_weights])
+        weight_std = _equal_blocks_std(jackknife)
+    converted = dataclasses.replace(
+        fit,
+        weights=weights,
         raw_flux=raw_flux,
-        norm_flux=norm_flux,
-        weight_std=w_std,
-        jackknife_weights=jk_phys,
+        norm_flux=raw_flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0),
+        weight_std=weight_std,
+        jackknife_weights=jackknife,
     )
-    return fit_phys, contrib
+    return converted, flux_shares(design, weights, default=fit.weights)
+
+
+def _equal_blocks_std(jackknife: np.ndarray) -> np.ndarray:
+    """Delete-one jackknife standard deviation of the weights, over the fits that worked."""
+    worked = jackknife[np.all(np.isfinite(jackknife), axis=1)]
+    n = worked.shape[0]
+    if n < 2:
+        return np.full(jackknife.shape[1], np.nan)
+    spread = np.sum(np.square(worked - np.mean(worked, axis=0)), axis=0)
+    return np.sqrt(((n - 1.0) / float(n)) * spread)
+
+
+# ------------------------------------------------------------------------ after the fit
+
+
+def _out_of_sample_scatter(
+    design: np.ndarray, times: np.ndarray, config: OptimConfig
+) -> tuple[float, float]:
+    """Scatter of each half of the light curve, with weights fitted to the other half."""
+    half = times.size // 2
+    halves = slice(0, half), slice(half, None)
+    config = dataclasses.replace(config, compute_uncertainty=False, sigclip=False)
+    scatter = []
+    for fitted, tested in (halves, halves[::-1]):
+        fit, _ = solve_in_contribution_space(design[:, fitted], times[fitted], config=config)
+        flux = fit.weights @ design[:, tested]
+        level = float(np.mean(flux))
+        flux = flux / (level if np.isfinite(level) and abs(level) > 1e-30 else 1.0)
+        scatter.append(_step_scatter(flux, _consecutive(times[tested])))
+    return scatter[0], scatter[1]
 
 
 def finalize_superpixel_report(
     report: SuperpixelReport,
     *,
-    design_active: np.ndarray,
-    times_active: np.ndarray,
-    raw_weights: np.ndarray,
-    contributions: np.ndarray,
-    lc_flux_norm: np.ndarray,
-    lc_flux_err_rel: np.ndarray,
-    act_idx: np.ndarray,
-    n_halo_pixels: int,
-    halo_med_flux_sum_e_per_s: float,
-    optim_config: OptimConfig,
-    pos_corr1: np.ndarray | None = None,
-    pos_corr2: np.ndarray | None = None,
+    design: np.ndarray,
+    times: np.ndarray,
+    weights: np.ndarray,
+    shares: np.ndarray,
+    flux: np.ndarray,
+    flux_err: np.ndarray,
+    config: OptimConfig,
+    pos_corr: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
     dt_days: float = 120.0 / 86400.0,
 ) -> SuperpixelReport:
-    """Attach solver weights, flux shares, scatter factor, pointing correlations, and OOS scatter."""
-    offered_cols = [u.col for u in sorted(report.units, key=lambda item: item.col) if u.offered]
-    k_units = len(offered_cols)
-    col_to_k = {col: idx for idx, col in enumerate(offered_cols)}
+    """Add what the fit found to the ``report``.
 
-    w_arr = np.asarray(raw_weights, dtype=np.float64)
-    c_arr = np.asarray(contributions, dtype=np.float64)
-
-    updated_units: list[SuperpixelUnit] = []
-    for unit in sorted(report.units, key=lambda item: item.col):
-        if unit.offered and unit.col in col_to_k:
-            k_idx = col_to_k[unit.col]
-            updated_units.append(
-                dataclasses.replace(
-                    unit,
-                    raw_weight=float(w_arr[k_idx]),
-                    flux_contribution=float(c_arr[k_idx]),
-                )
+    Args:
+        design: The fitted series: the offered columns, then the halo pixels.
+        times: Times of the fitted cadences, as for ``flux``, ``flux_err`` and ``pos_corr``.
+        weights, shares: Weight, and share of the flux, of each row of ``design``.
+        flux, flux_err: The light curve and its predicted error, divided by the mean flux.
+        config: Solver options, for two more fits to half the light curve each.
+        pos_corr: Pointing offsets.
+        dt_days: Time between cadences.
+    """
+    units, n_offered = [], 0
+    for unit in report.units:
+        if unit.offered:
+            unit = dataclasses.replace(
+                unit,
+                raw_weight=float(weights[n_offered]),
+                flux_contribution=float(shares[n_offered]),
             )
-        else:
-            updated_units.append(dataclasses.replace(unit, raw_weight=0.0, flux_contribution=0.0))
+            n_offered += 1
+        units.append(unit)
 
-    halo_flux_fraction = (
-        float(halo_med_flux_sum_e_per_s) / max(report.stamp_flux_e_per_s, 1e-30)
-        if report.stamp_flux_e_per_s > 0.0
-        else 0.0
-    )
-    contained_weight_contribution = float(np.sum(c_arr[:k_units])) if k_units > 0 else 0.0
-    halo_weight_contribution = float(np.sum(c_arr[k_units:])) if c_arr.size > k_units else 0.0
-
-    idx_arr = np.asarray(act_idx, dtype=np.intp)
-    t_act = np.asarray(times_active, dtype=np.float64)
-    y_act = np.asarray(lc_flux_norm, dtype=np.float64)[idx_arr]
-    err_act = np.asarray(lc_flux_err_rel, dtype=np.float64)[idx_arr]
-
-    step_ok_act = _contiguous_step_mask(t_act, gap_tol=0.25)
-    lc_sigma_hf_rel = _lag1_mad_sigma(y_act, step_ok_act)
-    lc_model_err_rel = (
-        float(np.nanmedian(err_act)) if np.any(np.isfinite(err_act)) else float("nan")
-    )
-    scatter_factor = (
-        float(lc_sigma_hf_rel / lc_model_err_rel)
-        if (
-            np.isfinite(lc_sigma_hf_rel)
-            and np.isfinite(lc_model_err_rel)
-            and lc_model_err_rel > 0.0
-        )
-        else float("nan")
-    )
-
-    n_full = int(np.asarray(lc_flux_norm).shape[0])
-    pc1_act = (
-        np.asarray(pos_corr1, dtype=np.float64)[idx_arr]
-        if (pos_corr1 is not None and np.shape(pos_corr1) == (n_full,))
-        else None
-    )
-    pc2_act = (
-        np.asarray(pos_corr2, dtype=np.float64)[idx_arr]
-        if (pos_corr2 is not None and np.shape(pos_corr2) == (n_full,))
-        else None
-    )
-    pc1_r_raw, pc1_r_hp = _pos_corr_correlations(y_act, pc1_act, dt_days=dt_days)
-    pc2_r_raw, pc2_r_hp = _pos_corr_correlations(y_act, pc2_act, dt_days=dt_days)
-
-    oos12 = float("nan")
-    oos21 = float("nan")
-    if k_units >= 1 and t_act.size >= 20:
-        mid = t_act.size // 2
-        oos_cfg = dataclasses.replace(optim_config, compute_uncertainty=False, sigclip=False)
-        fit1, _ = solve_in_contribution_space(design_active[:, :mid], t_act[:mid], config=oos_cfg)
-        raw2 = fit1.weights @ design_active[:, mid:]
-        m2 = float(np.mean(raw2))
-        y2 = raw2 / (m2 if (np.isfinite(m2) and abs(m2) > 1e-30) else 1.0)
-        oos12 = _lag1_mad_sigma(y2, _contiguous_step_mask(t_act[mid:], gap_tol=0.25))
-
-        fit2, _ = solve_in_contribution_space(design_active[:, mid:], t_act[mid:], config=oos_cfg)
-        raw1 = fit2.weights @ design_active[:, :mid]
-        m1 = float(np.mean(raw1))
-        y1 = raw1 / (m1 if (np.isfinite(m1) and abs(m1) > 1e-30) else 1.0)
-        oos21 = _lag1_mad_sigma(y1, _contiguous_step_mask(t_act[:mid], gap_tol=0.25))
-
+    halo = design[n_offered:]
+    halo_flux = float(np.sum(np.maximum(np.median(halo, axis=1), 0.0)))
+    scatter = _step_scatter(flux, _consecutive(times))
+    predicted = _median_or(flux_err, float("nan"))
+    (raw1, fast1), (raw2, fast2) = (_pointing_correlations(flux, p, dt_days) for p in pos_corr)
+    out_of_sample = (float("nan"), float("nan"))
+    if n_offered >= 1 and times.size >= 20:
+        out_of_sample = _out_of_sample_scatter(design, times, config)
     return dataclasses.replace(
         report,
-        units=tuple(updated_units),
-        n_halo_pixels=int(n_halo_pixels),
-        halo_flux_fraction=halo_flux_fraction,
-        contained_weight_contribution=contained_weight_contribution,
-        halo_weight_contribution=halo_weight_contribution,
-        lc_sigma_hf_rel=lc_sigma_hf_rel,
-        lc_model_err_rel=lc_model_err_rel,
-        scatter_factor=scatter_factor,
-        half1_to_half2_oos_sigma_hf_rel=oos12,
-        half2_to_half1_oos_sigma_hf_rel=oos21,
-        lc_pos_corr1_r_raw=pc1_r_raw,
-        lc_pos_corr2_r_raw=pc2_r_raw,
-        lc_pos_corr1_r_hp=pc1_r_hp,
-        lc_pos_corr2_r_hp=pc2_r_hp,
+        units=tuple(units),
+        n_halo_pixels=int(halo.shape[0]),
+        halo_flux_fraction=halo_flux / report.stamp_flux_e_per_s
+        if report.stamp_flux_e_per_s > 0.0
+        else 0.0,
+        contained_weight_contribution=float(np.sum(shares[:n_offered])),
+        halo_weight_contribution=float(np.sum(shares[n_offered:])),
+        lc_sigma_hf_rel=scatter,
+        lc_model_err_rel=predicted,
+        scatter_factor=scatter / predicted if predicted > 0.0 else float("nan"),
+        half1_to_half2_oos_sigma_hf_rel=out_of_sample[0],
+        half2_to_half1_oos_sigma_hf_rel=out_of_sample[1],
+        lc_pos_corr1_r_raw=raw1,
+        lc_pos_corr2_r_raw=raw2,
+        lc_pos_corr1_r_hp=fast1,
+        lc_pos_corr2_r_hp=fast2,
     )
+
+
+# -------------------------------------------------------------------- check on real data
 
 
 def compare_binned_fast_vs_2min_units(
@@ -1536,9 +999,9 @@ def compare_binned_fast_vs_2min_units(
     photon_noise_rel = 1.0 / np.sqrt(np.maximum(mean_flux, 1.0) * float(slow_dt_sec))
     rms_diff_over_photon_noise = rms_diff_over_mean / photon_noise_rel
 
-    step_ok = _contiguous_step_mask(t_matched, gap_tol=0.25)
+    step_ok = _consecutive(t_matched)
     sigma_hf = np.array(
-        [_lag1_mad_sigma(slow_matched[k] / denom[k], step_ok) for k in range(k_units)],
+        [_step_scatter(slow_matched[k] / denom[k], step_ok) for k in range(k_units)],
         dtype=np.float64,
     )
     rms_diff_over_sigma_hf = rms_diff_over_mean / np.where(

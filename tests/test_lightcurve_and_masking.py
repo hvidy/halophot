@@ -1962,7 +1962,8 @@ def test_v2_simplify_regressions_halo_lc_smear_nan_sub_min_snr_raw_array_and_plo
     assert dict(mpl.rcParams) == rc_before
 
     # 5b. TESS DEADC=0.792 + CRMITEN=True must use READTIME / (INT_TIME * 2058), NOT (1-DEADC)/(2048*DEADC)!
-    from halophot.lightcurve import _compute_detector_shot_var
+    from halophot.observation import Cube
+    from halophot.shot_noise import shot_noise_variance
 
     tpf_smear_path = tmp_path / "tess_deadc_smear.fits"
     flux_sm = np.full((20, 4, 4), 100.0, dtype=np.float64)
@@ -1984,14 +1985,13 @@ def test_v2_simplify_regressions_halo_lc_smear_nan_sub_min_snr_raw_array_and_plo
         h_sm[1].header["READNOIS"] = 0.0
         h_sm.flush()
     tpf_sm = lk.read(str(tpf_smear_path))
-    sv_2d = _compute_detector_shot_var(
+    sv_2d = shot_noise_variance(
         tpf_sm,
-        np.asarray(tpf_sm.flux.value, dtype=np.float32),
-        np.asarray(tpf_sm.flux_bkg.value, dtype=np.float32),
-        np.ones(20, dtype=bool),
+        Cube(np.asarray(tpf_sm.flux.value, dtype=np.float32)),
+        Cube(np.asarray(tpf_sm.flux_bkg.value, dtype=np.float32)),
+        np.arange(20),
         np.array([0], dtype=np.intp),
         np.array([0], dtype=np.intp),
-        bkgsub=True,
         dt_days=2.0 / 1440.0,
     )
     col_sum_expected = 3.0 * 1.0e6 + 100.0 + 4.0 * 20.0
