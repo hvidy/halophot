@@ -1295,13 +1295,16 @@ def test_all_on_the_command_line_and_with_split_times(tmp_path: Path) -> None:
     """``--superpixels all`` writes a file, and each part of a split observation is summed."""
     sim = _simulate_tess_bleed_tpf(n_cad=120)
     source = tmp_path / "bright_tp.fits"
+    # lightkurve only reads a file back as a TESS target pixel file if it says who made it.
+    sim["tpf"].hdu[0].header["ORIGIN"] = "NASA/Ames"
+    sim["tpf"].hdu[0].header["CREATOR"] = "TargetPixelExporterPipelineModule"
     sim["tpf"].hdu.writeto(source)
     middle = float(sim["times_btjd"][60])
 
     with pytest.warns(UserWarning, match="amplitudes are lower limits"):
         cli.main(
             [str(source), "--hlsp-fits", "--superpixels", "all", "--offline", "--quiet"]
-            + ["--do-split", "--split-times", str(middle), "--name", "bright"]
+            + ["--splits", str(middle), "--name", "bright"]
             + ["--save-dir", str(tmp_path)]
         )
 

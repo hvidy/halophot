@@ -10,9 +10,8 @@ The steps, in the order they run:
    ``lc.meta`` reports.
 
 With ``superpixels="contained"`` or ``"all"`` step 3 also makes rows that are the sum of a
-saturated column,
-step 4 scales the rows before the fit, because the sums are much brighter than the pixels, and
-step 5 adds a report on the columns.
+saturated column, step 4 scales the rows before the fit, because the sums are much brighter
+than the pixels, and step 5 adds a report on the columns.
 
 With ``split_times`` this is done for each part of the observation, and
 :mod:`halophot.segments` joins the results.
