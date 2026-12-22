@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 import numpy as np
 from scipy import optimize
@@ -440,6 +441,46 @@ def _photon_noise(halo: TargetHalo, config: MaskConfig, exposure_s: float) -> tu
     return sigma, "estimated: 1/sqrt(t * summed flux of the usable halo pixels)"
 
 
+def _place_stars(
+    halo: TargetHalo,
+    stars: Stars,
+    saturated: np.ndarray,
+    detector: Detector,
+    config: MaskConfig,
+) -> tuple[Stars, dict[str, Any]]:
+    """Move the stars to where the image shows them, and measure the width of their cores.
+
+    Stars on top of the target are left out: they are the target, or blended with it.
+    Returns the stars, and the ``registration``, ``core_sigma_pix`` and ``flux_scale`` used.
+    """
+    fixed_sigma = config.prf_sigma_pix
+    core_sigma = DEFAULT_CORE_SIGMA_PIX if fixed_sigma is None else float(fixed_sigma)
+    flux_scale = 1.0
+    registration, measured = CatalogueRegistration(), np.empty((0, 4))
+    if config.register_catalogue:
+        registration, measured = register_catalogue(
+            stars.col,
+            stars.row,
+            detector.count_rate(stars.mag),
+            halo.image,
+            saturated | ~np.isfinite(halo.image),
+            sigma_pix=core_sigma,
+            sat_rate=detector.saturation_rate,
+        )
+        if registration.from_wcs:
+            warn_user(
+                "Fewer than three catalogue stars were usable to register the catalogue to "
+                "the image; keeping the WCS positions (they can be off by a pixel or more "
+                "on a long stamp)."
+            )
+    if fixed_sigma is None:
+        core_sigma, flux_scale = fit_core_width(halo.image, measured, sigma0=core_sigma)
+    col, row = registration.apply(stars.col, stars.row, halo.image.shape)
+    beside_target = np.hypot(row - halo.centre[0], col - halo.centre[1]) > _BLEND_RADIUS_PIX
+    stars = replace(stars, col=col, row=row).select(beside_target)
+    return stars, dict(registration=registration, core_sigma_pix=core_sigma, flux_scale=flux_scale)
+
+
 def cut_contaminants(
     halo: TargetHalo,
     stars: Stars,
@@ -470,56 +511,21 @@ def cut_contaminants(
             "magnitude; no contaminant cut was applied."
         )
         return None
-    image, profile, shape = halo.image, halo.profile, halo.image.shape
+    image, profile = halo.image, halo.profile
     stars = stars.select(np.isfinite(stars.col) & np.isfinite(stars.row) & np.isfinite(stars.mag))
-    rate = 10.0 ** (-0.4 * (stars.mag - detector.zero_point))
-    target_rate = 10.0 ** (-0.4 * (float(target_mag) - detector.zero_point))
-
-    core_sigma = (
-        DEFAULT_CORE_SIGMA_PIX if config.prf_sigma_pix is None else float(config.prf_sigma_pix)
-    )
-    flux_scale = 1.0
-    registration, measured = CatalogueRegistration(), np.empty((0, 4))
-    if config.register_catalogue:
-        registration, measured = register_catalogue(
-            stars.col,
-            stars.row,
-            rate,
-            image,
-            saturated | ~np.isfinite(image),
-            sigma_pix=core_sigma,
-            sat_rate=detector.saturation_rate,
-        )
-        if registration.from_wcs:
-            warn_user(
-                "Fewer than three catalogue stars were usable to register the catalogue to "
-                "the image; keeping the WCS positions (they can be off by a pixel or more "
-                "on a long stamp)."
-            )
-    if config.prf_sigma_pix is None:
-        core_sigma, flux_scale = fit_core_width(image, measured, sigma0=core_sigma)
-
-    col, row = registration.apply(stars.col, stars.row, shape)
-    # A catalogue star on top of the target is the target (or an unresolvable blend).
-    field_star = np.hypot(row - halo.centre[0], col - halo.centre[1]) > _BLEND_RADIUS_PIX
-    col, row, rate, stars = (
-        col[field_star],
-        row[field_star],
-        rate[field_star],
-        stars.select(field_star),
-    )
-
+    stars, core = _place_stars(halo, stars, saturated, detector, config)
+    rate = detector.count_rate(stars.mag)
     per_star = config.contaminant_rule == "per_star"
     for step in range(3):
         flux, variable_flux_sq = predict_contaminant_terms(
-            col,
-            row,
+            stars.col,
+            stars.row,
             rate,
-            shape=shape,
+            shape=image.shape,
             profile=profile,
-            target_rate=target_rate,
-            sigma_pix=core_sigma,
-            flux_scale=flux_scale,
+            target_rate=detector.count_rate(float(target_mag)),
+            sigma_pix=core["core_sigma_pix"],
+            flux_scale=core["flux_scale"],
             variability=stars.variability if per_star else None,
         )
         target_halo = image if profile is None else profile.wing(halo.radius)
@@ -542,10 +548,8 @@ def cut_contaminants(
         phi=phi,
         target_halo=target_halo,
         profile=profile,
-        registration=registration,
-        n_stars=int(col.size),
-        core_sigma_pix=core_sigma,
-        flux_scale=flux_scale,
+        n_stars=int(stars.col.size),
+        **core,
     )
     if not per_star:
         limit = float(config.contaminant_tolerance)

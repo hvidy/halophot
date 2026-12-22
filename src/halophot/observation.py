@@ -31,6 +31,10 @@ class Detector:
     saturation_rate: float
     zero_point: float
 
+    def count_rate(self, mag: float | np.ndarray) -> float | np.ndarray:
+        """Flux (e-/s) of a star of magnitude ``mag``."""
+        return 10.0 ** (-0.4 * (mag - self.zero_point))
+
 
 #: 1.5e5 e- per 2 s (Vanderspek et al. 2018).
 TESS = Detector(saturation_rate=1.5e5 / 2.0, zero_point=20.44)
