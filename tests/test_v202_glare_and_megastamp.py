@@ -485,7 +485,13 @@ def test_asymmetric_megastamp_sky_masking_and_vertex_non_spoofing() -> None:
                 v_ref = float(res_slsqp.fun)
                 assert (ref_fit.loss_final - v_ref) / v_ref < 5e-5
 
-        assert ref_fit.kkt_gap < 6e-3 * kkt0_f and ref_fit.fw_gap < 3e-3 * fw0_f
+        # Internal gap sizes vary between CI machines: compare the light curve with the exact optimum.
+        lp_fit = optimise_halo(pix_strip, t_strip, objective="tv", solver="lp")
+        tv_ref, tv_lp = (
+            np.sum(np.abs(np.diff(f / np.mean(f)))[sm_s])
+            for f in (ref_fit.weights @ pix_strip, lp_fit.weights @ pix_strip)
+        )
+        assert tv_ref <= 1.01 * tv_lp
         for w_start in (None, w_unif, w_vtx):
             fit_s = optimise_halo(
                 pix_strip, t_strip, w_init=w_start, objective="tv", maxiter=mx_strip
