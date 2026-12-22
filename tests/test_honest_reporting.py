@@ -18,11 +18,11 @@ from astropy.io import fits
 
 import halophot.lbfgs as lbfgs
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
+from halophot.cosmic_rays import repair_cosmic_rays
 from halophot.lightcurve import (
     HaloQuality,
     PixelRepairs,
     _halo_quality_flags,
-    _repair_fast_cosmic_ray_pixels,
     compute_coherent_flux_err,
 )
 from halophot.optimise import EXIT_REASONS, optimise_halo
@@ -341,7 +341,7 @@ def test_repair_record_describes_the_repair_exactly() -> None:
     pixels[7, 120:122] += 700.0  # hit split over two cadences
     times = 3000.0 + np.arange(n_cad) * DT_20S
 
-    rep = _repair_fast_cosmic_ray_pixels(pixels, times, DT_20S)
+    rep = repair_cosmic_rays(pixels, times, DT_20S)
     assert rep.count == 3
     hits = {(int(p), int(c)) for p, c in zip(rep.pixel, rep.cadence, strict=True)}
     assert hits == {(3, 50), (7, 120), (7, 121)}

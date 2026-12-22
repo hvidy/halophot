@@ -1,14 +1,18 @@
 """Find cosmic-ray hits in fast cadences, where the spacecraft does not remove them.
 
 A cosmic ray brightens a few pixels in one cadence (sometimes two); a flare or an eclipse
-changes all of them together. :func:`cosmic_ray_cadences` picks the few cadences where a hit
-dominates the whole stamp, which are dropped. Smaller hits are repaired pixel by pixel in
-:func:`~halophot.lightcurve.extract_halo_lightcurve`.
+changes all of them together. In a large stamp nearly every 20-s frame has a hit somewhere, so
+hits are treated in two ways:
+
+* :func:`cosmic_ray_cadences` picks the few cadences where a hit dominates the whole stamp.
+  The masking drops them.
+* :func:`repair_cosmic_rays` mends the other hits pixel by pixel, just before the fit.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, fields
 
 import numpy as np
 
@@ -48,13 +52,13 @@ def noise_pairs(contiguous: np.ndarray) -> np.ndarray:
     return pairs
 
 
-def _impulse_hits(
+def _struck_pixels(
     before: np.ndarray, now: np.ndarray, after: np.ndarray, noise: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Which cadences (rows) have a hit, and how much flux (e-/s) it added.
+    """``(cadence, pixel)`` samples hit by a cosmic ray, and how far every sample rises (e-/s).
 
-    A hit has at least one pixel above the mean of its neighbours in time by 10 sigma,
-    120 e-/s and 25%, while fewer than 25% of the pixels rise by 4 sigma.
+    A hit rises above the mean of its neighbours in time by 10 sigma, 120 e-/s and 25%, while
+    fewer than 25% of the pixels rise by 4 sigma. So a flare or an eclipse is never a hit.
     """
     rise = now - 0.5 * (before + after)
     neighbours = np.maximum(np.abs(before), np.abs(after))
@@ -63,8 +67,24 @@ def _impulse_hits(
         rising = rise > 4.0 * noise
     n_finite = np.sum(np.isfinite(rise), axis=1)
     localized = np.sum(rising, axis=1) / np.maximum(n_finite, 1) < 0.25
-    hit = np.any(struck, axis=1) & localized
-    return hit, np.where(hit, np.sum(np.where(struck, rise, 0.0), axis=1), 0.0)
+    return struck & localized[:, None], rise
+
+
+def _impulse_hits(
+    before: np.ndarray, now: np.ndarray, after: np.ndarray, noise: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which cadences (rows) have a hit, and how much flux (e-/s) it added."""
+    struck, rise = _struck_pixels(before, now, after, noise)
+    return np.any(struck, axis=1), np.sum(np.where(struck, rise, 0.0), axis=1)
+
+
+def _single_and_split(contiguous: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cadences ``t`` that can be tested for a single hit, and for a hit on ``t`` and ``t + 1``."""
+    n = contiguous.size + 1
+    single, split = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    single[1:-1] = contiguous[:-1] & contiguous[1:]
+    split[1:-2] = contiguous[:-2] & contiguous[1:-1] & contiguous[2:]
+    return single, split
 
 
 def _scan_for_hits(
@@ -91,9 +111,7 @@ def _scan_for_hits(
             noise[start : start + size] = noise_from_steps(steps)
         noise = np.nan_to_num(noise, nan=0.0)
 
-    single, split = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
-    single[1:-1] = contiguous[:-1] & contiguous[1:]
-    split[1:-2] = contiguous[:-2] & contiguous[1:-1] & contiguous[2:]
+    single, split = _single_and_split(contiguous)
     size = int(np.clip(BLOCK_VALUES // rows.size, 16, BLOCK_CADENCES))
     for start in range(0, n, size):
         stop = min(start + size, n)
@@ -120,8 +138,7 @@ def cosmic_ray_cadences(
 ) -> np.ndarray:
     """Which of ``cadences`` are dominated by a cosmic ray in the pixels ``(rows, cols)``.
 
-    In a large 20-s stamp nearly every frame has a hit somewhere, so dropping them all would
-    lose up to 60% of the data. Only hits that add more than 1% of the median stamp flux
+    Dropping every hit could lose up to 60% of the data, so only hits that add more than 1% of the median stamp flux
     count, and at most the strongest 3% of the cadences.
     """
     hit, impulse, stamp_flux = _scan_for_hits(obs, cadences, rows, cols)
@@ -136,3 +153,117 @@ def cosmic_ray_cadences(
         strong = strong[np.argsort(-impulse[strong], kind="stable")[:n_max]]
     dominated[strong] = True
     return dominated
+
+
+# ------------------------------------------------------------------------------- repairs
+
+
+@dataclass(frozen=True)
+class PixelRepairs:
+    """The pixel samples that were replaced by a straight line between two cadences.
+
+    Entry ``k`` says that pixel ``pixel[k]`` at cadence ``cadence[k]`` was set to
+    ``coef_a[k] * x[src_a[k]] + coef_b[k] * x[src_b[k]]``, where ``x`` is the same pixel. The
+    numbers refer to the array that was repaired, or to the full cube after :meth:`in_cube`
+    (pixel number ``row * n_columns + column``).
+    """
+
+    pixel: np.ndarray
+    cadence: np.ndarray
+    src_a: np.ndarray
+    src_b: np.ndarray
+    coef_a: np.ndarray
+    coef_b: np.ndarray
+
+    @property
+    def count(self) -> int:
+        """Number of repaired pixel samples."""
+        return int(self.pixel.size)
+
+    def in_cube(
+        self, rows: np.ndarray, cols: np.ndarray, cadence_index: np.ndarray, nx: int
+    ) -> PixelRepairs:
+        """The same repairs, numbered as in the full cube.
+
+        ``rows`` and ``cols`` give the position of each pixel on the stamp, and
+        ``cadence_index`` the number of each cadence in the cube.
+        """
+        return PixelRepairs(
+            pixel=rows[self.pixel] * int(nx) + cols[self.pixel],
+            cadence=cadence_index[self.cadence],
+            src_a=cadence_index[self.src_a],
+            src_b=cadence_index[self.src_b],
+            coef_a=self.coef_a,
+            coef_b=self.coef_b,
+        )
+
+    def on_pixels(
+        self, rows: np.ndarray, cols: np.ndarray, shape: tuple[int, int]
+    ) -> PixelRepairs | None:
+        """From full-cube numbers back to positions in ``(rows, cols)``; ``None`` if none is left."""
+        position = np.full(shape, -1, dtype=np.int64)
+        position[rows, cols] = np.arange(rows.size)
+        pixel = position.ravel()[np.asarray(self.pixel, dtype=np.int64)]
+        keep = pixel >= 0
+        if not np.any(keep):
+            return None
+        others = (self.cadence, self.src_a, self.src_b, self.coef_a, self.coef_b)
+        return PixelRepairs(pixel[keep], *(np.asarray(values)[keep] for values in others))
+
+
+def _join_repairs(parts: list[PixelRepairs]) -> PixelRepairs:
+    """One record out of several (or an empty one)."""
+    names = [f.name for f in fields(PixelRepairs)]
+    if not parts:
+        whole, real = np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        return PixelRepairs(whole, whole, whole, whole, real, real)
+    return PixelRepairs(*(np.concatenate([getattr(p, name) for p in parts]) for name in names))
+
+
+def repair_cosmic_rays(pixels: np.ndarray, times: np.ndarray, dt_days: float) -> PixelRepairs:
+    """Replace the hits in ``(pixel, cadence)`` fluxes, in place; return what was replaced.
+
+    In a large 20-s stamp a cosmic ray hits some pixel in most frames, so only the pixel that
+    was hit is mended, with the straight line between its neighbours in time. The errors and
+    centroids of the light curve then use the same :class:`PixelRepairs`.
+    """
+    n_pixels, n = pixels.shape
+    if n < 4 or n_pixels == 0:
+        return _join_repairs([])
+    contiguous = contiguous_steps(np.arange(n), times, dt_days)
+    pairs = noise_pairs(contiguous)
+    if pairs.size == 0:
+        return _join_repairs([])
+    noise = noise_from_steps((pixels[:, pairs + 1] - pixels[:, pairs]).T)
+    noise = np.nan_to_num(noise, nan=0.0)
+    single, split = _single_and_split(contiguous)
+    size = int(np.clip(BLOCK_VALUES // n_pixels, 16, 2 * BLOCK_CADENCES))
+    found: list[PixelRepairs] = []
+
+    def mend(candidates: np.ndarray, width: int) -> None:
+        """Mend hits that last ``width`` cadences, starting at any of ``candidates``."""
+        for start in range(0, n, size):
+            t = start + np.flatnonzero(candidates[start : start + size])
+            if t.size == 0:
+                continue
+            before, after = pixels[:, t - 1], pixels[:, t + width]
+            now = np.minimum(pixels[:, t], pixels[:, t + width - 1])
+            struck = _struck_pixels(before.T, now.T, after.T, noise)[0].T
+            pixel, column = np.nonzero(struck)
+            if pixel.size == 0:
+                continue
+            first, one = t[column], np.ones(pixel.size)
+            for k in range(width):
+                if width == 1:
+                    line = 0.5 * (before + after)
+                else:
+                    line = before + (k + 1.0) * ((after - before) / 3.0)
+                pixels[:, t + k] = np.where(struck, line, pixels[:, t + k])
+                near, far = (width - k) / (width + 1.0), (k + 1.0) / (width + 1.0)
+                found.append(
+                    PixelRepairs(pixel, first + k, first - 1, first + width, near * one, far * one)
+                )
+
+    mend(split, 2)  # first, so that half of a split hit is never used to mend the other half
+    mend(single, 1)
+    return _join_repairs(found)

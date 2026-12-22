@@ -66,15 +66,20 @@ class Cube:
         return self.data.shape
 
     def read(
-        self, cadences: np.ndarray, rows: np.ndarray | None = None, cols: np.ndarray | None = None
+        self,
+        cadences: np.ndarray | slice,
+        rows: np.ndarray | None = None,
+        cols: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Copy the chosen cadences as ``float64`` e-/s.
+        """Copy the chosen cadences (numbers, or a slice) as ``float64`` e-/s.
 
         Without ``rows`` and ``cols`` the result is whole frames, ``(cadence, row, column)``;
         with them it is ``(cadence, pixel)`` for the pixels ``(rows[k], cols[k])``.
         """
         if rows is None or cols is None:
             values = self.data[cadences]
+        elif isinstance(cadences, slice):
+            values = self.data[cadences, rows, cols]
         else:
             values = self.data[cadences[:, None], rows[None, :], cols[None, :]]
         values = np.asarray(values, dtype=np.float64)

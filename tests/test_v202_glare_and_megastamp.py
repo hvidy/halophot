@@ -32,7 +32,6 @@ from halophot.lbfgs import (
     _strong_wolfe_line_search,
 )
 from halophot.lightcurve import (
-    _compute_bg_irls_weights,
     _load_tpf_auxiliary_views,
     compute_coherent_flux_err,
 )
@@ -40,6 +39,7 @@ from halophot.masking import (
     LEGACY_EXCLUDE_QUALITY,
     MaskConfig,
 )
+from halophot.noise import _compute_bg_irls_weights
 from halophot.objectives import compute_step_mask, normalized_flux, resolve_objective
 from halophot.optimise import (
     OptimConfig,
