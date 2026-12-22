@@ -1,6 +1,6 @@
 # Installation
 
-Use **Python 3.12**. Make a fresh environment and install all four packages in one go:
+Use **Python 3.12** or later: `sippy` needs it (the other three packages also run on 3.11). Make a fresh environment and install all four packages in one go:
 
 ```bash
 python3.12 -m venv halo-env

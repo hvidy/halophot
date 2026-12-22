@@ -8,6 +8,9 @@ In version 1 you made a `halo_tpf` (*K2*) or `halo_tpf_tess` (*TESS*) object and
 | returns `(weightmap, lc)`, where `weightmap` is a dictionary | returns `lc`; `lc.meta["WEIGHTMAP"]` is the weight map itself, an array with rows and columns in the same order as the image (not a dictionary) |
 | uses the pipeline aperture | uses the whole stamp; pass `aperture_mask="pipeline"` for the old aperture (with `halo_fraction=None`, because a small aperture leaves too little halo to model) |
 | `deathstar=True` | `remove_contaminants=True` |
+| `splits=(first, last)` in older versions of `tpf.halo()`: the cadence numbers of one stretch to fit | cut the file first, `tpf[first:last]`. To fit the parts of the whole observation separately, use `split_times=[t]` (days) |
+| `analytic=True` | leave it out: exact gradients are always used |
+| `halo ... --do-plot` (command line) | unchanged. In Python, call `halophot.plot_diagnostics(lc, tpf)` |
 
 Before, with a *K2* file from the repository's `data/` folder:
 
@@ -30,6 +33,8 @@ tpf = lk.read("ktwo205897543-c03_lpd-targ.fits.gz")
 lc = halophot.extract_halo_lightcurve(tpf, aperture_mask="pipeline", halo_fraction=None)
 weights = lc.meta["WEIGHTMAP"]
 ```
+
+If you keep the old two names, `weightmap, lc = halophot.extract_halo_lightcurve(tpf)` stops with `ValueError: too many values to unpack (expected 2)`. Write `lc = halophot.extract_halo_lightcurve(tpf)` and take the weight map from `lc.meta["WEIGHTMAP"]`.
 
 The two light curves are not identical: the pixels are also chosen differently now (next paragraph). The old classes still work, with a `DeprecationWarning`.
 

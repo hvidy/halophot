@@ -21,7 +21,7 @@ print("dropped cadences (NaN flux):", int(np.sum(~np.isfinite(lc.flux.value))))
 | `halo_quality` | What `halophot` itself did to each cadence (next section) |
 | `cadenceno`, `quality` | Only for a target pixel file: its cadence numbers and quality flags (`CADENCENO` and `QUALITY` in the saved file) |
 | `pos_corr1`, `pos_corr2` | Only for a target pixel file that has them: the pointing offsets |
-| `flux_err_empirical` | Only in [contained-column mode](superpixels.md): an empirically scaled uncertainty |
+| `flux_err_empirical` | Only with [saturated columns](superpixels.md) (`superpixels="contained"` or `"all"`): an empirically scaled uncertainty. If you read the saved file back with `lightkurve`, this column is called `flux_err_emp` |
 
 A cadence that `halophot` dropped has `flux = NaN` and a nonzero `halo_quality`. The input's own `QUALITY` column, if any, is passed through unchanged.
 

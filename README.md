@@ -64,7 +64,7 @@ print(len(lc), lc.colnames)
 
 `maxiter` is the limit on solver steps; with the default, 500, this example stops at the limit and warns. If a real light curve gives that warning, run again with `maxiter=2000` and compare the two.
 
-Start with the default options. [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
+Start with the default options. But for a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](docs/bright-tess-star.md). [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
 
 ## Documentation
 

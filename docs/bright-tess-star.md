@@ -73,9 +73,9 @@ Some scattered light is always present, and it is subtracted with the sky. Only 
 
 ## 3. Make the light curve
 
-**For a star so bright that several columns are saturated, use `superpixels="contained"`,** as below. It also uses the total light of each saturated column that fits inside the stamp. The default (`superpixels="none"`, halo pixels only) is considerably noisier for such stars.
+**For a star so bright that several columns are saturated, use `superpixels="contained"`,** as below. It also uses the total light of each saturated column that fits inside the stamp. The default (`superpixels="none"`, halo pixels only) is considerably noisier for such stars, and may show no oscillations at all.
 
-If `"contained"` shows no clear oscillations, [`superpixels="all"`](superpixels.md#columns-that-lose-charge-at-the-edge) also uses the columns that run off the stamp; its amplitudes are only lower limits.
+If `"contained"` shows [no clear oscillations](#are-there-oscillations), [`superpixels="all"`](superpixels.md#columns-that-lose-charge-at-the-edge) also uses the columns that run off the stamp; its amplitudes are only lower limits.
 
 <!-- notest -->
 ```python
@@ -149,6 +149,40 @@ plt.show()
 **Warning:** these 6-hour splines remove signal below about 60 µHz, and sensitivity below about 25 µHz is lost. For slower stars, see sippy's [Choosing a basis](https://github.com/benjaminpope/sippy/blob/main/docs/choosing-a-basis.md). Do not high-pass filter the light curve first. If `spline_basis` says that a stretch of data is too short, drop those points.
 
 Before you trust a peak, go through [What to check](choosing-options.md#what-to-check-before-you-trust-a-light-curve).
+
+### Are there oscillations?
+
+Solar-like oscillations are many short-lived modes close together. Look for a broad hump of power, not for single peaks. Smooth the power and use logarithmic axes, so that the hump stands out from the background, which falls towards higher frequencies. Continue in the same session:
+
+<!-- notest -->
+```python
+from scipy.ndimage import gaussian_filter1d
+
+power = pg.amplitude**2
+width = 100.0                  # full width at half maximum of the smoothing, in µHz
+step = f_uhz[1] - f_uhz[0]
+smooth = gaussian_filter1d(power, width / 2.355 / step)    # 2.355: full width to sigma
+
+plt.loglog(f_uhz, power, lw=0.5, color="0.7")
+plt.loglog(f_uhz, smooth, color="k")
+plt.ylim(bottom=0.1 * smooth.min())                        # do not show the deep dips
+plt.xlabel("frequency [µHz]")
+plt.ylabel("power [ppm$^2$]")
+plt.show()
+```
+
+A width of about 100 µHz suits a hump near 1000 µHz. Use a wider one at higher frequencies and a narrower one at lower frequencies.
+
+`sippy.calibrate_null` gives the level that **white** noise exceeds (a level for `pg.z`, not for the power). Granulation (from convection at the star's surface) and leftover trends also exceed it, especially at low frequencies. So a peak above that level is not by itself a detection. And a real but weak hump may have no single peak above it.
+
+To decide:
+
+1. Fit the background of the spectrum with and without a Gaussian hump, and compare the two fits.
+2. For the false-alarm probability, simulate spectra from the fit without the hump, and compare the two fits on each of them in the same way.
+3. Check that the hump is near the frequency that you expect for this star.
+4. Check that it appears in more than one sector, or in another reduction of the data.
+
+Neither `halophot` nor `sippy` does this fit for you.
 
 ## If something goes wrong
 

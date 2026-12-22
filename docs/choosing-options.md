@@ -1,6 +1,6 @@
 # Which options should I use?
 
-Start with the defaults. The examples continue from the [Quickstart](index.md#quickstart).
+Start with the defaults. But for a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](bright-tess-star.md). The examples continue from the [Quickstart](index.md#quickstart).
 
 <!-- notest -->
 ```python
