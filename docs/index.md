@@ -2,7 +2,7 @@
 
 Total-variation halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars, written in JAX.
 
-A saturated star spills charge along the CCD columns, so its core pixels are unusable. Its point-spread-function halo, though, is still measured in the unsaturated pixels around it, and every pixel in the halo sees the same stellar variability but a different mix of pointing jitter and scattered light. `halophot` forms the light curve as a **non-negative weighted sum of the unsaturated halo pixels** ($w_i \ge 0$, $\sum_i w_i = 1$) and chooses the weights that make that light curve smoothest, by minimising its total variation (by default a smoothed first-order version, the Charbonnier total variation). Systematics that the pixels do not share are suppressed; variability that they all share survives. This works for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
+A very bright star saturates the detector, so its central pixels cannot be used. `halophot` adds up the unsaturated pixels of the halo around it, with weights chosen to make the light curve as smooth as possible. The star's own changes appear in every pixel and survive; the effects of pointing jitter and scattered light differ from pixel to pixel and are suppressed. It is meant for *Kepler* and *K2* stars brighter than about $K_p = 6$, and *TESS* stars brighter than about $T = 4$.
 
 ## Contributors
 
@@ -11,15 +11,11 @@ A saturated star spills charge along the CCD columns, so its core pixels are unu
 ## Where to go next
 
 - [Installation](install.md): read this first. `pip install halophot` gives the old v1 package.
-- [Tutorial](notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data, in five steps.
-- [A very bright TESS star](bright-tess-star.md): which steps to run in `mundey`, `tessbkgd` and `halophot`.
-- [Which options should I use?](choosing-options.md): the default path, and when to consider contained-column mode or the exact solver.
-- [Solvers and diagnostics](solvers.md): the two solvers, what the convergence flag means and does not mean, and the measured accuracy.
-- [Contained-column superpixel mode](superpixels.md)
-- [Pixel eligibility and masking](eligibility.md)
-- [Outputs](outputs.md): light-curve columns, quality flags and FITS header cards.
-- [Command line](cli.md), [custom objectives](objectives.md), [HPC](hpc.md), [migrating from v1](migrating.md), [API reference](api.md).
-- [How halophot works inside](how-it-works.md): where to look to change something.
+- [Tutorial](notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data.
+- [A very bright TESS star](bright-tess-star.md): from the target pixel file to the power spectrum.
+- [Which options should I use?](choosing-options.md), and what to check before you trust a light curve.
+- [Command line](cli.md) and [migrating from v1](migrating.md).
+- Details are in the API and technical reference, starting from the [API reference](api.md).
 
 ## Quickstart
 
@@ -38,13 +34,11 @@ star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want
 cube = halo[None] * star[:, None, None]
 cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
 
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, maxiter=2000)
 print(len(lc), lc.colnames)
 ```
 
-A raw 3D array needs `times=` (days) and either `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`; without one of them the call raises a `ValueError`, because the halo-bearing pixel floor is defined relative to the sky (see [Pixel eligibility](eligibility.md)). With a `lightkurve` target pixel file the sky is read from its `FLUX_BKG` column and neither is needed.
-
-On this example you will see a warning that the solver "did not converge" after 500 steps. That is common and is not an error: [Solvers and diagnostics](solvers.md#the-default-solver-and-its-convergence-flag) says what it means and what to do.
+A plain array has no times or sky level of its own, so you give `times=` (days) and `sky_level=`. A `lightkurve` target pixel file already has both. `maxiter` is the limit on solver steps; with the default, 500, this example stops at the limit and warns. If a real light curve gives that warning, run again with `maxiter=2000` and compare the two.
 
 ```python
 print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")
@@ -53,7 +47,7 @@ print("weights sum to", float(np.sum(lc.meta["WEIGHTMAP"])))
 print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
 ```
 
-`lc` is a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Its `flux` is normalised to unit mean, `lc.meta["WEIGHTMAP"]` is the `(ny, nx)` map of pixel weights, and the solver outcome is in `lc.meta` under the same names as the FITS header cards (see [Outputs](outputs.md)).
+`lc` is a `lightkurve` light curve. Its `flux` is normalised to unit mean, and `lc.meta["WEIGHTMAP"]` is the map of pixel weights (see [Outputs](outputs.md)).
 
 Save it as a FITS file and read it back:
 
@@ -70,7 +64,7 @@ wmap = halophot.read_weightmap("synthetic_halo_lc.fits")
 print(wmap.shape)
 ```
 
-For a light curve made from a real target pixel file, `lightkurve.read("file.fits")` also reads the file back (a synthetic cube has no time reference in its header, so `lightkurve` cannot read this one; use `astropy.io.fits`, as above).
+Saving this example prints "Value for MISSION is None." (and the same for `TELESCOP`): a made-up array belongs to no telescope, and the messages can be ignored. For the same reason, read this file with `astropy.io.fits`; a light curve from a real target pixel file can be read with `lightkurve.read("file.fits")`.
 
 Finally, the diagnostic figure: the stamp (when you pass the target pixel file), the weight map, the light curve and its Lomb–Scargle power spectrum.
 
@@ -96,7 +90,7 @@ fig = halophot.plot_diagnostics(lc, tpf)      # includes the median stamp
 lc.to_fits("target_halo_lc.fits", overwrite=True)
 ```
 
-`extract_halo_lightcurve` takes a `lightkurve.TargetPixelFile`, a path to a target pixel file, or a raw 3D `(N_cad, ny, nx)` array. For array-only workflows with no `lightkurve` or `matplotlib` involvement, call [`halophot.optimise_halo(pixels, times)`](solvers.md#the-fit-result) directly on a 2D `(M, N)` pixel array and get the weights and normalised light curve back.
+`extract_halo_lightcurve` takes a `lightkurve` target pixel file, the path to one, or a 3D `(cadences, rows, columns)` array.
 
 ## Licence and citation
 

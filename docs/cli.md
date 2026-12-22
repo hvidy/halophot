@@ -60,17 +60,17 @@ See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
 | `--catalog-table FILE` | Pre-cached catalogue table (for `--deathstar` or `--offline`) |
 | `--superpixels {none,contained}` | [Contained-column mode](superpixels.md) (*TESS* 20-s and 2-min only) |
 
-The finer settings are in Python only, as fields of `MaskConfig`: `contaminant_tolerance`, `sigma_phot`, `variability_floor`, `variability_class` and `full_well_rate` (see [Pixel eligibility](eligibility.md) and [Contained-column mode](superpixels.md)).
+Finer settings are available only in Python: see `MaskConfig` in the [API reference](api.md).
 
-## Network and cache
+## Computers without internet
 
 | Option | Meaning |
 |---|---|
-| `--offline` | No live catalogue queries (for compute nodes without internet) |
-| `--cache-dir DIR` | Cache directory (default `$SCRATCH/.cache/tess_bright`) |
-| `--strict-hpc` / `--no-strict-hpc` | Reject cache paths under `/fred/` to protect HPC file-count quotas (on by default) |
+| `--offline` | Do not query catalogues online |
+| `--cache-dir DIR` | Where to keep downloaded files (default `$SCRATCH/.cache/tess_bright`) |
+| `--strict-hpc` / `--no-strict-hpc` | Refuse a cache under `/fred/`, to protect cluster file quotas (on by default) |
 
-`--legacy-tv` is a deprecated no-op.
+`--legacy-tv` does nothing and is kept for old scripts.
 
 ## Examples
 
