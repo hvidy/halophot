@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -37,7 +36,6 @@ from halophot.superpixels import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURE_TS5_PATH = REPO_ROOT / "tests" / "data" / "superpixel_ts5_fixtures.json"
 K2_TPF_FIXTURE_PATH = REPO_ROOT / "data" / "ktwo200128910-c111_lpd-targ.fits.gz"
 
 
@@ -367,9 +365,9 @@ def test_ts1_low_jitter_smoke_gain_recovery_and_five_percent_validity_rule() -> 
     """T-S1 low-jitter smoke test (NOT a realistic-jitter test).
 
     The synthetic stamp uses far smaller pointing jitter than a real TESS sector, so the
-    unit gain of 1 checked here is only a smoke test of the arithmetic. The real-data
-    unit-gain check is T-S2 on Pollux S20 (``HALOPHOT_POLLUX_S20_DIR``). Checks: contained
-    gain=1, EDGE marginal gain, <5% amplitude recovery, and the 5% validity rule.
+    unit gain of 1 checked here is only a smoke test of the arithmetic, not evidence about
+    real data. Checks: contained gain=1, EDGE marginal gain, <5% amplitude recovery, and
+    the 5% validity rule.
     """
     sim = _simulate_tess_bleed_tpf()
     tpf = sim["tpf"]
@@ -664,7 +662,7 @@ def compare_binned_fast_vs_2min_units(
     }
 
 
-def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
+def test_ts4_binned_fast_vs_2min_with_trim_jitter() -> None:
     """T-S4: Synthetic verification of the 20-s vs 2-min comparison helper."""
     rng = np.random.default_rng(404)
     n_slow = 100
@@ -693,50 +691,87 @@ def test_ts4_alphacen_s99_cosmic_ray_trimming() -> None:
 
 
 # ---------------------------------------------------------------------------
-# T-S5: Package solver matches exact HiGHS LP on Procyon S7 & Pollux S20
+# T-S5: Package solver matches exact HiGHS LP on column units and halo pixels
 # ---------------------------------------------------------------------------
 
 
-def test_ts5_package_solver_matches_exact_lp_on_procyon_and_pollux_fixtures() -> None:
+def _simulate_units_and_halo_design(
+    *,
+    n_units: int = 8,
+    n_halo: int = 6,
+    n_cad: int = 150,
+    seed: int = 505,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(design, times_btjd, sigma_e)`` for the solver check, all rates in e-/s.
+
+    The first ``n_units`` rows of ``design`` stand for contained column sums and the other
+    ``n_halo`` rows for halo pixels. All rows see the same star and the same pointing
+    motion, each with its own brightness, sensitivity to motion and noise.
+    """
+    rng = np.random.default_rng(seed)
+    dt_sec = 120.0
+    times_btjd = 1800.0 + np.arange(n_cad) * dt_sec / 86400.0
+    t_sec = np.arange(n_cad) * dt_sec
+
+    # A smooth stellar signal shared by every row: two sinusoids, of order 100 ppm.
+    star = 1.0 + 3e-4 * np.sin(2 * np.pi * t_sec / 5400.0)
+    star += 1e-4 * np.sin(2 * np.pi * t_sec / 2300.0)
+
+    # Pointing motion in pixels: a periodic wobble, a slow drift and random jitter.
+    wobble = 2 * np.pi * t_sec / 4000.0
+    motion = np.array([np.sin(wobble), np.cos(wobble) + t_sec / t_sec[-1]])
+    motion = 0.02 * motion + 0.005 * rng.standard_normal((2, n_cad))
+
+    # Column sums are bright and barely react to motion; halo pixels are faint and react a lot.
+    mean_rate = 10.0 ** np.concatenate(
+        [rng.uniform(5.3, 6.2, n_units), rng.uniform(2.7, 3.9, n_halo)]
+    )
+    per_pixel_moved = np.concatenate(  # fractional flux change per pixel of motion
+        [rng.uniform(-0.02, 0.02, (n_units, 2)), rng.uniform(-0.2, 0.2, (n_halo, 2))]
+    )
+
+    # Photon noise of one cadence, raised by a different factor in each row.
+    sigma_e = rng.uniform(1.0, 2.0, n_units + n_halo) * np.sqrt(mean_rate / dt_sec)
+
+    design = mean_rate[:, None] * star * (1.0 + per_pixel_moved @ motion)
+    design += sigma_e[:, None] * rng.standard_normal(design.shape)
+    return design, times_btjd, sigma_e
+
+
+def test_ts5_package_solver_matches_exact_lp_on_column_units_and_halo_pixels() -> None:
     """T-S5: Contribution-space L-BFGS matches exact HiGHS LP within 1% TV and 1-cadence noise."""
-    fixtures = json.loads(FIXTURE_TS5_PATH.read_text(encoding="utf-8"))
+    n_units = 8
+    p_mat, times, sigma_e = _simulate_units_and_halo_design(n_units=n_units)
     cfg = OptimConfig(objective="tv", lag=1, sigclip=False)
+    step_mask = compute_step_mask(times, lag=1, gap_tol=0.25)
 
-    for key in ("procyon_s07", "pollux_s20"):
-        fx = fixtures[key]
-        p_mat = np.asarray(fx["design_e_per_s"], dtype=np.float64)
-        times = np.asarray(fx["times_btjd"], dtype=np.float64)
-        sigma_e = np.asarray(fx["sigma_e_per_s"], dtype=np.float64)
-        n_units = int(fx["n_units"])
-        step_mask = compute_step_mask(times, lag=1, gap_tol=0.25)
+    _, lc_lp, tv_lp = _solve_exact_tv_lp_charnes_cooper(p_mat, times)
 
-        _, lc_lp, tv_lp = _solve_exact_tv_lp_charnes_cooper(p_mat, times)
+    fit, contrib = solve_in_contribution_space(p_mat, times, config=cfg)
+    lc_fit = fit.raw_flux / float(np.mean(fit.raw_flux))
+    tv_fit = float(np.mean(np.abs(np.diff(lc_fit)[step_mask])))
+    sigma_phot_rel = float(
+        np.sqrt(np.sum(np.square(fit.weights * sigma_e))) / float(np.mean(fit.raw_flux))
+    )
 
-        fit, contrib = solve_in_contribution_space(p_mat, times, config=cfg)
-        lc_fit = fit.raw_flux / float(np.mean(fit.raw_flux))
-        tv_fit = float(np.mean(np.abs(np.diff(lc_fit)[step_mask])))
-        sigma_phot_rel = float(
-            np.sqrt(np.sum(np.square(fit.weights * sigma_e))) / float(np.mean(fit.raw_flux))
-        )
+    # 1. TV within 1% of exact global LP minimum.
+    assert (tv_fit - tv_lp) / tv_lp <= 0.01
+    assert tv_fit >= tv_lp * (1.0 - 1e-6)
 
-        # 1. TV within 1% of exact global LP minimum.
-        assert (tv_fit - tv_lp) / tv_lp <= 0.01
-        assert tv_fit >= tv_lp * (1.0 - 1e-6)
+    # 2. Light curve agreement below 1-cadence propagated photon noise.
+    assert float(np.std(lc_fit - lc_lp)) <= 1.0 * sigma_phot_rel
+    assert math.isclose(float(np.sum(contrib)), 1.0, rel_tol=1e-9, abs_tol=1e-9)
 
-        # 2. Light curve agreement below 1-cadence propagated photon noise.
-        assert float(np.std(lc_fit - lc_lp)) <= 1.0 * sigma_phot_rel
-        assert math.isclose(float(np.sum(contrib)), 1.0, rel_tol=1e-9, abs_tol=1e-9)
-
-        # 3. Halo-only equivalence against direct optimise_halo.
-        p_halo = p_mat[n_units:]
-        _, _, tv_lp_halo = _solve_exact_tv_lp_charnes_cooper(p_halo, times)
-        fit_cs_h, _ = solve_in_contribution_space(p_halo, times, config=cfg)
-        fit_raw_h = optimise_halo(p_halo, times, config=cfg)
-        lc_cs_h = fit_cs_h.raw_flux / float(np.mean(fit_cs_h.raw_flux))
-        lc_raw_h = fit_raw_h.raw_flux / float(np.mean(fit_raw_h.raw_flux))
-        tv_cs_h = float(np.mean(np.abs(np.diff(lc_cs_h)[step_mask])))
-        tv_raw_h = float(np.mean(np.abs(np.diff(lc_raw_h)[step_mask])))
-        assert abs(tv_cs_h - tv_raw_h) / tv_lp_halo <= 0.005
+    # 3. Halo-only equivalence against direct optimise_halo.
+    p_halo = p_mat[n_units:]
+    _, _, tv_lp_halo = _solve_exact_tv_lp_charnes_cooper(p_halo, times)
+    fit_cs_h, _ = solve_in_contribution_space(p_halo, times, config=cfg)
+    fit_raw_h = optimise_halo(p_halo, times, config=cfg)
+    lc_cs_h = fit_cs_h.raw_flux / float(np.mean(fit_cs_h.raw_flux))
+    lc_raw_h = fit_raw_h.raw_flux / float(np.mean(fit_raw_h.raw_flux))
+    tv_cs_h = float(np.mean(np.abs(np.diff(lc_cs_h)[step_mask])))
+    tv_raw_h = float(np.mean(np.abs(np.diff(lc_raw_h)[step_mask])))
+    assert abs(tv_cs_h - tv_raw_h) / tv_lp_halo <= 0.005
 
 
 # ---------------------------------------------------------------------------

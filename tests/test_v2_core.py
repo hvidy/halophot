@@ -240,7 +240,7 @@ def test_custom_student_objectives_and_register_objective() -> None:
 
 
 def test_real_k2_tpf_and_sirius_scale_lbfgs_convergence() -> None:
-    """Regression test for B1: zero step-0 false convergence on K2 C03 and <200 steps on Sirius M=1808."""
+    """Regression test for B1: zero step-0 false convergence on K2 C03 and <200 steps on a synthetic M=1808 stamp."""
     assert K2_TPF_FITS.exists()
     with fits.open(K2_TPF_FITS) as hdul:
         data = hdul[1].data

@@ -473,11 +473,11 @@ def test_target_is_centred_on_the_saturated_core_not_a_lopsided_bleed_trail() ->
     assert col == pytest.approx(12.0, abs=0.3)
 
 
-# ---------------------------------------------------------------- real-stamp faults (Pollux S20)
+# ---------------------------------------------------------------- faults seen on real stamps
 
 
 def _stamp_with_bleed_and_uncollected_columns(shift_row: float, scale: float, seed: int = 3):
-    """A 471x25 median image shaped like the Pollux stamp, and the catalogue that goes with it.
+    """A 471x25 median image shaped like a bright star's stamp, and the catalogue that goes with it.
 
     Columns 0-6 and 18-24 were never downlinked (NaN) except near the target rows; a
     saturated bleed trail at columns 11-13 runs the whole length; the field stars sit
@@ -510,8 +510,8 @@ def _stamp_with_bleed_and_uncollected_columns(shift_row: float, scale: float, se
 def test_registration_uses_stars_beside_uncollected_columns_and_the_bleed_trail() -> None:
     """Stars whose window reaches NaN pixels or a saturated trail still register the catalogue.
 
-    The earlier rule rejected any star with a NaN pixel in its 7x7 window, which on the
-    real stamp (a bleed-shaped aperture, so 70% of the outer columns are NaN) left no star.
+    The earlier rule rejected any star with a NaN pixel in its 7x7 window, which on a real
+    stamp with a bleed-shaped aperture (most of the outer columns NaN) left no star.
     """
     img, cat_row, cat_col, rate = _stamp_with_bleed_and_uncollected_columns(1.1, -0.006)
     blocked = ~np.isfinite(img)
@@ -526,7 +526,7 @@ def test_registration_uses_stars_beside_uncollected_columns_and_the_bleed_trail(
 
 
 def test_core_width_fit_is_not_pulled_to_its_bound_by_a_free_background() -> None:
-    """The Gaussian core width and flux scale of the real stamp came out at 2.5 px and 6."""
+    """With a free background, the Gaussian core width and flux scale ran far too high."""
     from halophot.contaminants import fit_core_width
 
     img, cat_row, cat_col, rate = _stamp_with_bleed_and_uncollected_columns(0.4, 0.001)

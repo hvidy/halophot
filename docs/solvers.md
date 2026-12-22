@@ -36,7 +36,7 @@ What matters in the end is the distance from the exact optimum, and that has bee
 
 ### Measured accuracy
 
-At full-sector length (about 15,000 cadences), the default L-BFGS solver in [contained-column mode](superpixels.md) with the default 500 steps is **48 to 103 ppm rms** away, in light-curve space, from the exact optimum of the same total-variation problem. This was measured on two real full-sector *TESS* light curves against an exact linear-programming solution (the figures are those recorded in the [changelog](https://github.com/hvidy/halophot/blob/dev/CHANGELOG.md)). That is of the same order as the amplitude of solar-like oscillations, so for asteroseismology inspect the power spectrum, and compare against `solver="lp"` where it applies, before drawing conclusions. We have not published an equivalent figure for other configurations; do not assume it is smaller.
+At full-sector length (about 15,000 cadences), the default L-BFGS solver in [contained-column mode](superpixels.md) with the default 500 steps can stop short of the exact optimum of the same total-variation problem. In comparisons on real full-sector *TESS* data with an exact linear-programming solution, the difference in the light curve was of the same order as the amplitude of solar-like oscillations, so for asteroseismology inspect the power spectrum, and compare against `solver="lp"` where it applies, before drawing conclusions. We have not measured other configurations this way; do not assume the difference is smaller.
 
 You can measure the difference on your own data in the cases where both solvers apply. On the synthetic quickstart cube:
 
