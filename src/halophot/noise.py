@@ -417,98 +417,149 @@ def _columns_with_smear_err(smear_err: np.ndarray) -> np.ndarray:
     return np.any(finite, axis=0)
 
 
-def _smear_term(
-    noise: NoiseData, weightmap: np.ndarray, fit: _BackgroundFit | None
-) -> np.ndarray:
+def _unabsorbed_smear_weights(noise: NoiseData, weight: np.ndarray) -> np.ndarray:
+    """The ``weight`` per column, less the smooth part that a polynomial background takes out."""
+    assert noise.smear_err is not None
+    return column_orthogonal_smear_weights(
+        weight, noise.background_order, valid_cols=_columns_with_smear_err(noise.smear_err)
+    )
+
+
+def _smear_without_fit(noise: NoiseData, weightmap: np.ndarray) -> np.ndarray:
     """Variance from the smear correction: one error per column, times the weight in it.
 
-    The background fit absorbs part of a smear error. That part follows from ``fit`` if there
-    is one, else it is estimated with :func:`column_orthogonal_smear_weights`.
+    For when there is no background fit to say how much of a smear error it absorbs. That part
+    is then estimated with :func:`column_orthogonal_smear_weights`.
     """
     smear_err = noise.smear_err
     assert smear_err is not None
-    weight = np.sum(weightmap, axis=0)
-    unabsorbed = column_orthogonal_smear_weights(
-        weight, noise.background_order, valid_cols=_columns_with_smear_err(smear_err)
-    )
-    if fit is None:
-        used = np.abs(unabsorbed) > 0.0
-        term = np.square(smear_err[:, used]) @ np.square(unabsorbed[used])
-        term[np.any(~np.isfinite(smear_err[:, used]), axis=1)] = np.nan
-        return term
+    unabsorbed = _unabsorbed_smear_weights(noise, np.sum(weightmap, axis=0))
+    used = np.abs(unabsorbed) > 0.0
+    term = np.square(smear_err[:, used]) @ np.square(unabsorbed[used])
+    term[np.any(~np.isfinite(smear_err[:, used]), axis=1)] = np.nan
+    return term
 
-    in_column = np.zeros((fit.cols.size, weight.size))  # 1 where pixel m lies in the column
-    in_column[np.arange(fit.cols.size), fit.cols] = 1.0
-    if fit.unweighted is not None:
-        unabsorbed = weight - fit.unweighted @ (fit.basis @ in_column)
-    term = np.zeros(noise.n_cadences)
-    for where in blocks(noise.n_cadences):
-        err = smear_err[where]
-        if noise.flux_err is None:
-            sensitivity = np.broadcast_to(unabsorbed[None, :], err.shape)
-            missing = _no_fit(fit.chol[where])
+
+class _SmearWithFit:
+    """The smear term when the background is fitted, which absorbs part of each smear error."""
+
+    def __init__(self, noise: NoiseData, weightmap: np.ndarray, fit: _BackgroundFit) -> None:
+        assert noise.smear_err is not None
+        self.smear_err, self.fit = noise.smear_err, fit
+        self.weight = np.sum(weightmap, axis=0)  # per column
+        # (m, column): 1 where fitted pixel m lies in the column.
+        self.in_column = np.zeros((fit.cols.size, self.weight.size))
+        self.in_column[np.arange(fit.cols.size), fit.cols] = 1.0
+        # What the fit leaves of the weights, estimated without the outlier rejection. It is
+        # used where the fit of a cadence cannot be repeated.
+        if fit.unweighted is None:
+            self.unabsorbed = _unabsorbed_smear_weights(noise, self.weight)
         else:
-            at = fit.block(where)
+            self.unabsorbed = self.weight - fit.unweighted @ (fit.basis @ self.in_column)
+
+    def block(self, where: slice, at: _FitBlock | None) -> np.ndarray:
+        """Variance in the cadences ``where``; ``at`` is ``None`` without ``FLUX_ERR``."""
+        err = self.smear_err[where]
+        if at is None:
+            sensitivity = np.broadcast_to(self.unabsorbed[None, :], err.shape)
+            missing = _no_fit(self.fit.chol[where])
+        else:
             missing = at.missing
             # An error in one column reaches the light curve through the weight in that column, less
             # what the background fit absorbs.
-            data = np.einsum("pm,tm,mc->tpc", fit.basis, at.weights, in_column)
-            sensitivity = weight[None, :] - np.einsum("tp,tpc->tc", at.response, data)
-            sensitivity = np.where(at.solved[:, None], sensitivity, unabsorbed[None, :])
+            data = np.einsum("pm,tm,mc->tpc", self.fit.basis, at.weights, self.in_column)
+            sensitivity = self.weight[None, :] - np.einsum("tp,tpc->tc", at.response, data)
+            sensitivity = np.where(at.solved[:, None], sensitivity, self.unabsorbed[None, :])
         used, known = np.abs(sensitivity) > 0.0, np.isfinite(err)
         err_sq = np.where(used & known, np.square(err), 0.0)
-        block = np.sum(np.square(sensitivity) * err_sq, axis=1)
-        block[np.any(used & ~known, axis=1) | missing] = np.nan
-        term[where] = block
-    return term
+        term = np.sum(np.square(sensitivity) * err_sq, axis=1)
+        term[np.any(used & ~known, axis=1) | missing] = np.nan
+        return term
 
 
 # ---------------------------------------------------------------------------- background
 
 
-def _overlap_term(
-    noise: NoiseData,
-    fit: _BackgroundFit,
-    rows: np.ndarray,
-    cols: np.ndarray,
-    weights: np.ndarray,
-) -> np.ndarray:
+class _Overlap:
     """Twice the covariance between pixel noise and background, for pixels that are in both.
 
     A pixel that has weight and was also used in the background fit is partly subtracted
     from itself.
     """
-    assert noise.background_cov is not None and noise.background_pixels is not None
-    number = np.full(noise.background_pixels.shape, -1, dtype=np.intp)
-    number[fit.rows, fit.cols] = np.arange(fit.rows.size, dtype=np.intp)
-    in_both = number[rows, cols] >= 0
-    m, weights = number[rows, cols][in_both], weights[in_both]
-    basis = noise.background_cov.basis[:, rows, cols][:, in_both]
-    rows, cols = rows[in_both], cols[in_both]
-    unweighted = None if fit.unweighted is None else fit.unweighted @ basis
 
-    # Cov = sum_m w_m sigma_m^2 W_m (phi_m . G^-1 phi_w), over the pixels m that are in both.
-    term = np.zeros(noise.n_cadences)
-    for where in blocks(noise.n_cadences):
-        at = fit.block(where)
+    def __init__(
+        self,
+        noise: NoiseData,
+        fit: _BackgroundFit,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        weights: np.ndarray,
+    ) -> None:
+        assert noise.background_cov is not None and noise.background_pixels is not None
+        number = np.full(noise.background_pixels.shape, -1, dtype=np.intp)
+        number[fit.rows, fit.cols] = np.arange(fit.rows.size, dtype=np.intp)
+        in_both = number[rows, cols] >= 0
+        self.noise = noise
+        # m: where these pixels come among the fitted ones.
+        self.m, self.weights = number[rows, cols][in_both], weights[in_both]
+        self.rows, self.cols = rows[in_both], cols[in_both]
+        self.basis = noise.background_cov.basis[:, rows, cols][:, in_both]
+        self.unweighted = None if fit.unweighted is None else fit.unweighted @ self.basis
+
+    def block(self, where: slice, at: _FitBlock) -> np.ndarray:
+        """The term in the cadences ``where``."""
+        # Cov = sum_m w_m sigma_m^2 W_m (phi_m . G^-1 phi_w), over the pixels m that are in both.
+        m, weights = self.m, self.weights[None, :]
         variance = _random_variance(
             np.square(at.flux_err[:, m]),
             at.background_sq[:, m],
             at.smear_sq[:, m],
-            noise.shot_var_at(where, rows, cols),
+            self.noise.shot_var_at(where, self.rows, self.cols),
         )
-        block = np.sum(
-            weights[None, :] * variance * at.weights[:, m] * (at.response @ basis), axis=1
-        )
-        fallback = np.zeros(block.size)
-        if unweighted is not None:
-            fallback = np.sum(
-                weights[None, :] * variance * at.robust[:, m] * unweighted[None, :], axis=1
-            )
-        block = np.where(at.solved, block, fallback)
-        block[at.missing] = 0.0
-        term[where] = 2.0 * block
-    return term
+        term = np.sum(weights * variance * at.weights[:, m] * (at.response @ self.basis), axis=1)
+        fallback = np.zeros(term.size)
+        if self.unweighted is not None:
+            unweighted = self.unweighted[None, :]
+            fallback = np.sum(weights * variance * at.robust[:, m] * unweighted, axis=1)
+        term = np.where(at.solved, term, fallback)
+        term[at.missing] = 0.0
+        return 2.0 * term
+
+
+def _smear_and_overlap(
+    noise: NoiseData,
+    weightmap: np.ndarray,
+    fit: _BackgroundFit | None,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """The smear term and the overlap term (``None``: the error has no such term).
+
+    With a fitted background both need the last step of the fit repeated, which is slow. So one
+    loop repeats it once per block of cadences and hands the result to both.
+    """
+    if fit is None:
+        smear_var = None if noise.smear_err is None else _smear_without_fit(noise, weightmap)
+        return smear_var, None
+    assert noise.background_pixels is not None
+    smear = None if noise.smear_err is None else _SmearWithFit(noise, weightmap, fit)
+    overlap = None
+    if noise.flux_err is not None and np.any(noise.background_pixels[rows, cols]):
+        overlap = _Overlap(noise, fit, rows, cols, weights)
+    if smear is None and overlap is None:
+        return None, None
+
+    smear_var = None if smear is None else np.zeros(noise.n_cadences)
+    overlap_var = None if overlap is None else np.zeros(noise.n_cadences)
+    for where in blocks(noise.n_cadences):
+        # Without FLUX_ERR the weights of the fit are unknown, so there is nothing to repeat.
+        at = None if noise.flux_err is None else fit.block(where)
+        if smear is not None:
+            smear_var[where] = smear.block(where, at)
+        if overlap is not None:
+            overlap_var[where] = overlap.block(where, at)
+    return smear_var, overlap_var
 
 
 # --------------------------------------------------------------------------------- total
@@ -547,16 +598,16 @@ def light_curve_error(
             repairs = repairs.on_pixels(rows, cols, weightmap.shape)
         pixel_noise = _pixel_term(noise, rows, cols, weights, repairs)
         variance = variance + pixel_noise
-    if noise.smear_err is not None:
-        variance = variance + _smear_term(noise, weightmap, fit)
+    smear_var, overlap = _smear_and_overlap(noise, weightmap, fit, rows, cols, weights)
+    if smear_var is not None:
+        variance = variance + smear_var
     if cov is not None:
         # The error of a coefficient has the same sign in all pixels, so add the pixels (phi_w)
         # before squaring.
         background = np.sum(np.square(np.einsum("tqp,q->tp", cov.chol, phi_w)), axis=1)
         background[_no_fit(cov.chol)] = np.nan
         variance = variance + background
-        if fit is not None and noise.flux_err is not None and np.any(fitted[rows, cols]):
-            overlap = _overlap_term(noise, fit, rows, cols, weights)
+        if overlap is not None:
             # No covariance can exceed the product of the two standard deviations.
             limit = 2.0 * np.sqrt(np.maximum(pixel_noise, 0.0) * np.maximum(background, 0.0))
             bounded = np.clip(overlap, -limit, limit)

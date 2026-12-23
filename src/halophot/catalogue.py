@@ -807,7 +807,10 @@ def remove_stars(
 
     if target_mag is None:
         target_mag = estimate_target_mag(
-            tpf=tpf if is_tpf else None, flux=flux.data, mission=mission, flux_scale=flux.scale
+            tpf=tpf if is_tpf else None,
+            flux=flux.data,
+            detector=detector_for(mission, pixel_scale_arcsec(wcs)),
+            flux_scale=flux.scale,
         )
     mask = mask_background_stars(
         wcs,

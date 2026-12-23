@@ -48,6 +48,7 @@ from .observation import (
     MAX_POINTING_OFFSET_PIX,
     TESS_SAT_RATE_E_PER_S,
     Cube,
+    Detector,
     Observation,
     PixelStats,
     detector_for,
@@ -143,6 +144,11 @@ class _Selection:
         return self.obs.flux.shape[1:]
 
     @property
+    def detector(self) -> Detector:
+        """The telescope's detector: by ``mission``, else by the pixel size of the WCS."""
+        return detector_for(self.obs.mission, pixel_scale_arcsec(self.obs.wcs))
+
+    @property
     def cadences(self) -> np.ndarray:
         """Indices of the cadences still kept."""
         return np.flatnonzero(self.kept)
@@ -217,7 +223,8 @@ def build_halo_masks(
         cadence_quality_mask: Cadences that may be used at all.
         pos_corr1, pos_corr2: Pointing offsets in pixels.
         wcs, target_coord, target_mag, obs_time: Needed to place catalogue stars.
-        mission, dt_days: Set the saturation level, zero point and exposure time.
+        mission, dt_days: Set the saturation level, zero point and exposure time. Without
+            ``mission``, a ``wcs`` with pixels under 10 arcsec means *Kepler*, else *TESS*.
         times: Time of every cadence in days; finds data gaps.
         crmiten: The FITS keyword ``CRMITEN``. Cosmic rays are looked for when it is
             ``False`` or the cadence is 45 s or faster.
@@ -382,7 +389,7 @@ def _load_stars(s: _Selection) -> Stars | None:
         )
     if obs.target_mag is None:
         mag = estimate_target_mag(
-            flux=obs.flux.data, mission=obs.mission, flux_scale=obs.flux.scale
+            flux=obs.flux.data, detector=s.detector, flux_scale=obs.flux.scale
         )
         obs = s.obs = dataclasses.replace(obs, target_mag=mag)
     target = dict(target=obs.target_coord, obs_time=obs.obs_time)
@@ -414,7 +421,7 @@ def _find_saturation(s: _Selection) -> None:
     obs, config = s.obs, s.config
     core = np.zeros(s.shape, dtype=bool)
     level = config.auto_sat_level
-    level = detector_for(obs.mission).saturation_rate if level is None else float(level)
+    level = s.detector.saturation_rate if level is None else float(level)
     if config.thresh is not None and config.thresh >= 0.0:
         if config.thresh < 1.0:
             brightest = float(np.max(s.stats.maximum[s.stats.has_data]))
@@ -478,7 +485,7 @@ def _remove_contaminated(s: _Selection, stars: Stars) -> None:
         stars,
         s.obs.target_mag,
         s.removed["saturated"],
-        detector_for(s.obs.mission, pixel_scale_arcsec(s.obs.wcs)),
+        s.detector,
         s.config,
         exposure_seconds(s.obs.dt_days, default=120.0),
     )
@@ -554,7 +561,7 @@ def _remove_sky_pixels(s: _Selection) -> None:
     """Remove pixels that hold only background-subtracted sky, if at least two others remain."""
     if not (s.obs.background_subtracted and s.config.exclude_zero_mean_sky):
         return
-    default = 1800.0 if detector_for(s.obs.mission) is KEPLER else 120.0
+    default = 1800.0 if s.detector is KEPLER else 120.0
     exposure = exposure_seconds(s.obs.dt_days, default)
     only_sky = sky_only_pixels(s.obs.flux, s.cadences, s.offered, exposure)
     if np.any(only_sky) and np.sum(s.offered & ~only_sky) >= 2:

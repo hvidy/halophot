@@ -20,7 +20,7 @@ from erfa import ErfaWarning
 
 import halophot
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
-from halophot import cli
+from halophot import catalogue, cli, noise
 from halophot._contract import (
     HALOCVER,
     BkgCovariance,
@@ -30,6 +30,7 @@ from halophot._contract import (
     read_split_times,
     write_lightcurve_fits,
 )
+from halophot.config import MaskConfig
 from halophot.lightcurve import (
     column_orthogonal_smear_weights,
     compute_coherent_flux_err,
@@ -41,6 +42,8 @@ from halophot.masking import (
     mask_background_stars,
     remove_stars,
 )
+from halophot.segments import _saturation_level
+from halophot.stamp import read_stamp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EPIC_FITS = REPO_ROOT / "EPIC_211309989_mast.fits"
@@ -449,6 +452,118 @@ def test_monte_carlo_unified_coherent_flux_err_with_smear_projection(bkg_order: 
     assert abs(naive_quad - emp_std_sub) / emp_std_sub > 0.15
 
 
+def test_flux_err_repeats_the_background_fit_once_per_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The smear and overlap terms share one repeat of the background fit in each block."""
+    n_cad, n_rows, n_cols = 10, 4, 5
+    monkeypatch.setattr(noise, "BLOCK", 4)  # so 10 cadences make three blocks
+    repeated: list[slice] = []
+    original = noise._BackgroundFit.block
+
+    def counting(fit: noise._BackgroundFit, where: slice):
+        repeated.append(where)
+        return original(fit, where)
+
+    monkeypatch.setattr(noise._BackgroundFit, "block", counting)
+    weightmap = np.zeros((n_rows, n_cols))
+    weightmap[1:3, 1:3] = 1.0
+    inputs = {
+        "flux_err": np.ones((n_cad, n_rows, n_cols)),
+        "smear_err": np.full((n_cad, n_cols), 0.1),
+        "bkg_cov": BkgCovariance(np.full((n_cad, 1, 1), 0.1), np.ones((1, n_rows, n_cols))),
+        "bg_mask": np.ones((n_rows, n_cols), dtype=bool),  # the weighted pixels were fitted
+    }
+
+    compute_coherent_flux_err(weightmap, **inputs)
+    assert repeated == [slice(0, 4), slice(4, 8), slice(8, 10)]
+
+    # Nothing needs the fit: no smear error, and no weighted pixel among the fitted ones.
+    repeated.clear()
+    compute_coherent_flux_err(
+        weightmap, **{**inputs, "smear_err": None, "bg_mask": weightmap == 0.0}
+    )
+    # Without FLUX_ERR the weights of the fit are unknown, so it cannot be repeated.
+    compute_coherent_flux_err(weightmap, **{**inputs, "flux_err": None})
+    assert repeated == []
+
+
+@pytest.mark.parametrize(
+    "arcsec, mission, other", [(3.98, "Kepler", "TESS"), (21.0, "TESS", "Kepler")]
+)
+def test_without_a_mission_name_the_pixel_scale_picks_the_detector(
+    arcsec: float, mission: str, other: str
+) -> None:
+    """Kepler pixels are 3.98 arcsec and TESS ones 21: the whole selection must follow."""
+    n_cad, ny, nx = 200, 15, 15
+    rng = np.random.default_rng(3)
+    y, x = np.mgrid[:ny, :nx]
+    # The core is above the TESS full well (75 000 e-/s) and below Kepler's (166 000 e-/s).
+    star = 1.2e5 * np.exp(-((x - 7) ** 2 + (y - 7) ** 2) / (2 * 1.5**2))
+    flux = star + rng.normal(0.0, 5.0, (n_cad, ny, nx))
+    # So faint that it counts as sky in 30-minute exposures (Kepler) but not in 2-minute ones.
+    faint = rng.normal(0.0, 5.0, n_cad)
+    flux[:, 0, 0] = faint - np.median(faint) + 2.2
+    wcs = _make_celestial_wcs(ny, nx)
+    wcs.wcs.cdelt = [-arcsec / 3600.0, arcsec / 3600.0]
+    neighbour = wcs.pixel_to_world(12.0, 7.0)
+    catalog = Table({"ra": [neighbour.ra.deg], "dec": [neighbour.dec.deg], "Tmag": [14.0]})
+
+    def pixels(name: str | None) -> np.ndarray:
+        return build_halo_masks(
+            flux,
+            wcs=wcs,
+            target_coord=wcs.pixel_to_world(7.0, 7.0),
+            mission=name,
+            catalog_table=catalog,
+            offline=True,
+            sky_level=100.0,
+        ).pixel_mask
+
+    named = pixels(mission)
+    assert not np.array_equal(named, pixels(other))  # or the test would show nothing
+    np.testing.assert_array_equal(pixels(None), named)
+
+
+def test_file_without_a_mission_name_takes_its_detector_from_the_pixel_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file with Kepler's pixel size and no MISSION is read like one marked Kepler."""
+    flux = np.full((12, 5, 5), 4000.0)  # 1e5 e-/s in all: Kp = 12.8, but it would be T = 7.9
+    removal_mags: list[float] = []  # the magnitude that remove_stars works with
+
+    def no_stars(wcs: WCS, shape: tuple[int, int], *, target_mag: float, **options) -> np.ndarray:
+        removal_mags.append(target_mag)
+        return np.zeros(shape, dtype=bool)
+
+    monkeypatch.setattr(catalogue, "mask_background_stars", no_stars)
+
+    def read(mission: str | None) -> tuple[float | None, float]:
+        """Magnitude and saturation level of the file marked with ``mission``."""
+        path = tmp_path / f"{mission}.fits"
+        _build_synthetic_halocver_tpf_file(
+            path, flux=flux, flux_err=np.ones_like(flux), flux_bkg=np.zeros_like(flux)
+        )
+        with fits.open(path, mode="update") as hdus:
+            hdus[0].header["TELESCOP"] = "Kepler"
+            del hdus[0].header["MISSION"]
+            if mission is not None:
+                hdus[0].header["MISSION"] = mission
+            hdus["APERTURE"].header["CDELT1"] = -3.98 / 3600.0
+            hdus["APERTURE"].header["CDELT2"] = 3.98 / 3600.0
+        tpf = lk.KeplerTargetPixelFile(str(path))
+        stamp = read_stamp(tpf)
+        assert stamp.mission == mission
+        remove_stars(tpf)
+        config = MaskConfig()
+        return stamp.target_mag(config), _saturation_level(stamp, np.arange(12), config)
+
+    kepler = (pytest.approx(12.8, abs=0.05), KEPLER_SAT_RATE_E_PER_S)
+    assert read("Kepler") == kepler
+    assert read(None) == kepler
+    assert removal_mags == [kepler[0]] * 2
+
+
 def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     """Verify WCS contaminant masking with pre-cached catalog_table, target exclusion, and --offline."""
     n_cad, ny, nx = 24, 8, 9
@@ -560,6 +675,30 @@ def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     # Bright T=9.5 neighbour at (row=2, col=6) IS masked with a compact TESS PRF disc
     assert bool(pm_mask[2, 6]) is True
     assert int(np.sum(pm_mask)) <= 16
+
+
+def test_split_light_curve_takes_thresh_none_as_the_full_well() -> None:
+    """``thresh=None`` means the detector's full well, as a negative value does."""
+    n_cad = 120
+    times = np.arange(n_cad, dtype=np.float64) * (2.0 / 1440.0)
+    jitter = 0.05 * np.sin(2.0 * np.pi * times / 0.013)
+    side = np.array([[1.0, 1.0, -1.0, -1.0]] * 2)  # the star moves from one half to the other
+    cube = 900.0 * (1.0 + side * jitter[:, None, None])
+    cube += np.random.default_rng(7).normal(0.0, 1.0, cube.shape)
+
+    def extract(thresh: float | None):
+        return extract_halo_lightcurve(
+            cube,
+            times=times,
+            split_times=[float(times[60]) - 1e-4],
+            normalize=False,  # puts the parts on one flux scale, which needs the level
+            thresh=thresh,
+            maxiter=151,
+        )
+
+    none, negative = extract(None), extract(-1.0)
+    np.testing.assert_array_equal(none.flux.value, negative.flux.value)
+    np.testing.assert_array_equal(none.meta["WEIGHTMAP"], negative.meta["WEIGHTMAP"])
 
 
 def test_rectangular_weightmap_splits_centroids_and_bounds(tmp_path: Path) -> None:

@@ -48,8 +48,8 @@ class MaskConfig:
 
     **Saturation**
 
-    * ``thresh``: negative (the default) compares each pixel with the full well of the detector;
-      from 0 to 1 it is a fraction of the brightest pixel.
+    * ``thresh``: negative (the default) or ``None`` compares each pixel with the full well of
+      the detector; from 0 to 1 it is a fraction of the brightest pixel.
     * ``auto_sat_level``: the full-well rate to use instead of the detector's, in e-/s.
     * ``bleed_dilation``: how far to widen the saturated region, in rows and columns.
 
@@ -102,7 +102,7 @@ class MaskConfig:
     aperture_mask: str | np.ndarray = "all"
     rr: tuple[float, float] | None = None
     sub: int = 1
-    thresh: float = -1.0
+    thresh: float | None = -1.0
     auto_sat_level: float | None = None
     bleed_dilation: tuple[int, int] = (3, 3)
     minflux: float | None = None
