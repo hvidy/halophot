@@ -76,6 +76,7 @@ Everything else is as in `"contained"` mode, and if no column is `EDGE` the two 
 - Requires background-subtracted flux (`BKGSUB = True`; use `tessbkgd`, or the SPOC background).
 - **It does not work with the exact solver.** `superpixels="contained"` (or `"all"`) together with `solver="lp"` raises a `ValueError` (the command line `--superpixels contained --solver lp` exits with a usage error, code 2). The default L-BFGS solver is therefore the only option in this mode (see [Solvers and diagnostics](solvers.md)).
 - The signal gain of a contained column is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property. With `"all"`, `SPGAINER` adds its approximate (one sigma) error when a column is summed from the star's row ([above](#columns-that-lose-charge-at-the-edge)).
+- **Treat amplitudes from saturated columns as good to about 10 %.** On two eclipsing binaries, the saturated columns changed by 4–10 % less than unsaturated pixels away from the trail. The cause is not known, and halophot does not correct for it. It applies to `"contained"` and `"all"` alike.
 
 ## Solver accuracy in this mode
 
