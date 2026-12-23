@@ -19,7 +19,7 @@ All are given to `extract_halo_lightcurve` by name.
 |---|---|
 | `sigclip=True` | Leave outliers out when the weights are chosen |
 | `split_times` | Fit parts of the observation separately, for example on each side of a gap |
-| `remove_contaminants=True` | Leave out the pixels of other stars, using a catalogue |
+| `remove_contaminants=True` | Leave out the pixels of other stars, using a catalogue. Use it when you need amplitudes and another star is on the stamp |
 | `superpixels="contained"` | Also use saturated columns: for very bright stars ([below](#contained-column-mode)) |
 | `superpixels="all"` | Also use columns that run off the stamp: for the very brightest stars ([below](#contained-column-mode)) |
 | `solver="lp"` | The exact solver ([below](#the-exact-solver)) |

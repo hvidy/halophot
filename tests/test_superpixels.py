@@ -32,13 +32,18 @@ from halophot.optimise import OptimConfig, _compute_charbonnier_eps_eff, optimis
 from halophot.segments import join_segments
 from halophot.superpixels import (
     DEFAULT_TESS_FULL_WELL_RATE_E_PER_S,
+    ENVELOPE_PERCENTILE,
     GAIN_ERROR_PER_SHARE,
+    SAT_WELL_FRACTION,
+    TRAIL_LOW_WELL_FRACTION,
     SuperpixelReport,
     _Column,
     _consecutive,
     _Envelope,
+    _envelope,
     _from_star_row,
     _half_responses,
+    _Levels,
     _response,
     _star_row,
     _step_scatter,
@@ -1211,7 +1216,8 @@ def test_all_uses_the_column_that_loses_charge(
     """Column 7 bleeds past the lowest row of the stamp.
 
     If that row is the first of the CCD (``ccd_row0`` is 1), columns 6 and 8, whose sums start
-    there, count as reaching the edge too.
+    there, count as reaching the edge for "contained". Their trails end above it, so "all"
+    sums them whole.
     """
     sim = _simulate_tess_bleed_tpf(n_cad=120)
     cube = sim["sub_noisy"]
@@ -1227,14 +1233,18 @@ def test_all_uses_the_column_that_loses_charge(
     for col, unit in used.items():
         before = left_out[col]
         assert unit.classification == before.classification
-        assert unit.from_star_row == (col in edge_cols)
-        if col in edge_cols:  # summed from the star's row (29) up, not from the end of the stamp
+        assert unit.from_star_row == (col == 7)
+        if col == 7:  # summed from the star's row (29) up, not from the end of the stamp
             assert unit.row_hi == before.row_hi and abs(unit.row_lo - 29) <= 2
         else:
             assert (unit.row_lo, unit.row_hi) == (before.row_lo, before.row_hi)
         assert unit.classification == ("EDGE" if col in edge_cols else "CONTAINED")
         assert (unit.offered, unit.drop_reason) == (True, "")
         assert before.offered is (col not in edge_cols)
+    # Why 6, 7 and 8 differ: the trail of 7 has not ended when the stamp does.
+    high = np.percentile(cube, ENVELOPE_PERCENTILE, axis=0)
+    levels = _Levels(SAT_WELL_FRACTION * 1.0e5, TRAIL_LOW_WELL_FRACTION * 1.0e5)
+    assert [_envelope(high[:, col], levels).lost_below for col in (6, 7, 8)] == [False, True, False]
     assert left_out[7].drop_reason == reason_if_contained
     assert used[7].reaches_ccd_edge == (ccd_row0 == 1)
     # Its lowest rows summed are full of bled charge, and no cadence is dropped for that.
@@ -1274,6 +1284,58 @@ def test_all_leaves_out_a_column_it_cannot_sum(top: int, noise: float, reason: s
     assert (unit.sigma_hf_over_photon < 1.0) == (noise == 0.0)
     assert np.all(halo[:, 7])  # as for any column that is left out
     assert report.n_edge_cols == 1 and report.n_contained_dropped == 0
+
+
+def _trail(centre: float, half: float, signal: np.ndarray, ny: int = 80) -> np.ndarray:
+    """A bled trail about ``centre`` whose length follows ``signal``, ``(time, row)``."""
+    rows = np.arange(ny)
+    lo, hi = centre - half * signal[:, None], centre + half * signal[:, None]
+    filled = np.minimum(rows + 0.5, hi) - np.maximum(rows - 0.5, lo)
+    return 1.0e5 * np.clip(filled, 0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    "centre, half, ccd_rows, cut",
+    [
+        (52.0, 22.0, None, False),  # ends 5 rows inside the top of the stamp
+        (39.5, 34.5, None, False),  # ends 5 rows inside the top and the bottom
+        (55.0, 30.0, None, True),  # runs off the top of the stamp
+        (55.0, 30.0, 70, True),  # reaches the last row of the CCD; the stamp goes on
+    ],
+    ids=["near_top", "near_both", "off_the_stamp", "off_the_ccd"],
+)
+def test_all_cuts_only_a_trail_that_has_not_ended(
+    centre: float, half: float, ccd_rows: int | None, cut: bool
+) -> None:
+    """Column 7 holds the trail; short contained columns 6 and 8 mark the star's row."""
+    days = 1800.0 + np.arange(100) * 120.0 / 86400.0
+    phase = 2.0 * np.pi * np.arange(100) / 20.0
+    signal = 1.0 + 5.0e-3 * np.sin(phase)
+    cube = np.random.default_rng(704).normal(100.0, 4.0, size=(100, 80, 15))
+    for col, reach in ((6, 7.0), (7, half), (8, 7.0)):
+        cube[:, :, col] += _trail(centre, reach, signal)
+    ccd_row0 = None
+    if ccd_rows is not None:  # the rows of the stamp past CCD row 2048 hold only sky
+        cube[:, ccd_rows:] = 100.0
+        ccd_row0 = 2048 - ccd_rows + 1
+    given = {"tpf_obj": _make_tess_tpf(cube, days, ccd_row0=ccd_row0)}
+
+    report = _build_units(cube, use_edge_columns=True, **given)[0]
+    unit = {u.col: u for u in report.units}[7]
+    left_out = {u.col: u for u in _build_units(cube, use_edge_columns=False, **given)[0].units}[7]
+
+    # "contained" leaves all four out; "all" sums each of them.
+    assert not left_out.offered
+    assert (unit.classification, unit.offered, unit.drop_reason) == ("EDGE", True, "")
+    assert unit.from_star_row is cut
+    assert report.gain_method == ("assumed_star_row" if cut else "assumed_contained_1")
+    if cut:  # the sum stops near the star's row
+        assert unit.row_lo <= centre - half and abs(unit.row_hi - centre) <= 2
+    else:  # the whole trail, so the sum changes just as the star does
+        assert unit.row_lo <= centre - half and unit.row_hi >= centre + half
+        total = np.sum(cube[:, unit.row_lo : unit.row_hi + 1, 7], axis=1)
+        amplitude = _fit_sinusoid_amplitude(phase, total / np.mean(total), 1.0 / (2.0 * np.pi))
+        assert amplitude / 5.0e-3 == pytest.approx(1.0, abs=2e-3)
 
 
 def test_all_is_the_same_as_contained_when_every_column_is_contained() -> None:
@@ -1462,7 +1524,8 @@ def test_all_corrects_for_halves_that_respond_unequally(cut_below: bool) -> None
     units, star_row = _units_by_column(sim), 64 if cut_below else 92
     cube, full = sim["sub_noisy"], units[6]
 
-    envelope = _Envelope(full.row_lo, full.row_hi, full.core_lo, full.core_hi, 1, False, False)
+    ends = (full.row_lo, full.row_hi, full.core_lo, full.core_hi)
+    envelope = _Envelope(*ends, 1, False, False, False, False)
     whole = np.sum(cube[:, full.row_lo : full.row_hi + 1, 6], axis=1)
     cadences = np.arange(cube.shape[0])
     lower, upper = _half_responses(Cube(cube), cadences, 6, envelope, star_row, whole, sim["dy"])
@@ -1501,11 +1564,11 @@ def test_all_gives_the_amplitude_of_contained(cut_below: bool) -> None:
 
 
 def test_the_star_row_is_the_middle_of_the_shortest_contained_columns() -> None:
-    def column(core_lo: int, core_hi: int, *, at_edge: bool = False) -> _Column:
-        envelope = _Envelope(core_lo, core_hi, core_lo, core_hi, 1, at_edge, False)
-        return _Column(envelope, (envelope, envelope), at_edge, False, False, at_edge)
+    def column(core_lo: int, core_hi: int, *, lost: bool = False) -> _Column:
+        envelope = _Envelope(core_lo, core_hi, core_lo, core_hi, 1, lost, False, lost, False)
+        return _Column(envelope, (envelope, envelope), lost, False, False, lost, lost, False)
 
-    edge = column(0, 8, at_edge=True)  # its middle tells nothing
+    edge = column(0, 8, lost=True)  # its middle tells nothing
     long = [column(10, 200), column(40, 180)]  # middles 105 and 110: they have drifted
     short = [column(85, 95), column(86, 96), column(88, 92)]  # middles 90, 91 and 90
     assert _star_row([edge, *long, *short]) == 90
@@ -1529,10 +1592,10 @@ def test_the_start_of_the_sum_applies_the_response_as_a_factor(
 ) -> None:
     """The half that is summed is 100 rows long, from the star on row 50 (or 120)."""
     if open_below:  # the upper half is summed, from row 50 to row 150
-        envelope, star_row = _Envelope(0, 160, 0, 150, 1, True, False), 50
+        envelope, star_row = _Envelope(0, 160, 0, 150, 1, True, False, True, False), 50
         pair = (9.0, response)  # (lower, upper): only the upper one matters
     else:  # the lower half is summed, from row 20 to row 120
-        envelope, star_row = _Envelope(10, 199, 20, 199, 1, False, True), 120
+        envelope, star_row = _Envelope(10, 199, 20, 199, 1, False, True, False, True), 120
         pair = (response, 9.0)
 
     summed = _from_star_row(envelope, open_below, star_row, [pair])
