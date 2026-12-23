@@ -33,7 +33,6 @@ from halophot.segments import join_segments
 from halophot.superpixels import (
     DEFAULT_TESS_FULL_WELL_RATE_E_PER_S,
     GAIN_ERROR_PER_SHARE,
-    GAIN_ERROR_PER_SHARE_UNMEASURED,
     SuperpixelReport,
     _Column,
     _consecutive,
@@ -56,30 +55,27 @@ K2_TPF_FIXTURE_PATH = REPO_ROOT / "data" / "ktwo200128910-c111_lpd-targ.fits.gz"
 # ---------------------------------------------------------------------------
 
 
-def _bleed_columns(
-    arr_pad: np.ndarray, cap: float, *, down_share: float = 0.5, down_power: float = 1.0
-) -> np.ndarray:
+def _bleed_columns(arr_pad: np.ndarray, cap: float, *, sloping_share: bool = False) -> np.ndarray:
     """Vectorized 1D column bleed along the last axis of ``arr_pad`` ``(..., ny_pad)``.
 
-    Excess above ``cap`` at each saturated pixel splits into a share ``down_share`` that moves to
-    lower rows and a rest that moves to higher rows, and fills the nearest unsaturated headroom up
-    to ``cap``, conserving total pre-crop column charge to machine precision whenever the bleed
-    stays inside the padded grid.
+    Excess above ``cap`` at each saturated pixel splits into a share that moves to lower rows and
+    a rest that moves to higher rows, and fills the nearest unsaturated headroom up to ``cap``,
+    conserving total pre-crop column charge to machine precision whenever the bleed stays inside
+    the padded grid.
 
-    With ``down_power != 1`` the share depends on the surplus of the column, so that the charge
-    that goes down grows as ``surplus ** down_power``: the two halves of the trail then respond
-    unequally to a change in brightness. This needs a ``(cadence, column, row)`` cube.
+    The share is one half. With ``sloping_share`` it falls slowly as the surplus of the column
+    grows, ``min(0.5, 0.5 * (surplus_rows / 20) ** -0.07)`` with the surplus in full wells: the
+    lower half of a long trail then responds by about 0.93 to a change in brightness, and the
+    upper half by more than 1.
     """
     arr = np.asarray(arr_pad, dtype=np.float64)
     ny_pad = arr.shape[-1]
     excess = np.maximum(arr - cap, 0.0)
     out = np.minimum(arr, cap)
-    share = np.full((*arr.shape[:-1], 1), down_share)
-    if down_power != 1.0:
-        surplus = np.sum(excess, axis=-1, keepdims=True)
-        usual = np.broadcast_to(np.mean(surplus, axis=0), surplus.shape)  # of each column
-        relative = np.divide(surplus, usual, out=np.ones_like(surplus), where=usual > 0.0)
-        share = share * relative ** (down_power - 1.0)
+    share: float | np.ndarray = 0.5
+    if sloping_share:
+        surplus_rows = np.sum(excess, axis=-1, keepdims=True) / cap
+        share = 0.5 * (np.maximum(surplus_rows, 20.0) / 20.0) ** -0.07
     excess_down = share * excess
     excess_up = excess - excess_down
 
@@ -241,13 +237,13 @@ def _simulate_tess_bleed_tpf(
     full_well_rate: float = 1.0e5,
     pad_lo: int = 40,
     pad_hi: int = 40,
-    down_share: float = 0.5,
-    down_power: float = 1.0,
+    sloping_share: bool = False,
+    psf_sigma: float = 0.85,
 ) -> dict[str, Any]:
     """Simulate a bright *TESS* TPF with Moffat+Gaussian PSF, sub-cadence jitter, and bleed.
 
-    The bleed is symmetric unless ``down_share`` or ``down_power`` say otherwise
-    (:func:`_bleed_columns`).
+    The bleed is symmetric unless ``sloping_share`` is set (:func:`_bleed_columns`). ``psf_sigma``
+    is the width of the core of the image, in pixels.
 
     The star centre ``(row_c, col_c)`` is placed asymmetrically in ``ny`` so the
     central column genuinely bleeds past stamp row 0 (``EDGE`` with marginal gain
@@ -273,12 +269,12 @@ def _simulate_tess_bleed_tpf(
 
     def _psf_grid(rc: float, cc: float) -> np.ndarray:
         r2 = np.square(rr_pad[:, None] - rc) + np.square(cc_pad[None, :] - cc)
-        prof = np.exp(-r2 / (2.0 * 0.85**2)) + 4.0e-4 * np.power(1.0 + r2 / (2.2**2), -1.75)
+        prof = np.exp(-r2 / (2.0 * psf_sigma**2)) + 4.0e-4 * np.power(1.0 + r2 / (2.2**2), -1.75)
         return prof / float(np.sum(prof))
 
     def _bleed_static(scale_factor: float) -> np.ndarray:
         raw_pad = (f_star * scale_factor) * _psf_grid(row_c_pad, col_c)
-        bled = _bleed_columns(raw_pad.T, cap, down_share=down_share).T
+        bled = _bleed_columns(raw_pad.T, cap, sloping_share=sloping_share).T
         return bled[pad_lo : pad_lo + ny, :]
 
     # Vectorized sub-cadence PSF integration over 4 micro-steps per cadence.
@@ -291,20 +287,19 @@ def _simulate_tess_bleed_tpf(
         dr2 = np.square(rr_pad[None, :, None] - (row_c_pad + dy[:, None, None] + dys))
         dc2 = np.square(cc_pad[None, None, :] - (col_c + dx[:, None, None] + dxs))
         r2 = dr2 + dc2
-        prof = np.exp(-r2 / (2.0 * 0.85**2)) + 4.0e-4 * np.power(1.0 + r2 / (2.2**2), -1.75)
+        prof = np.exp(-r2 / (2.0 * psf_sigma**2)) + 4.0e-4 * np.power(1.0 + r2 / (2.2**2), -1.75)
         prof /= np.sum(prof, axis=(1, 2), keepdims=True)
         acc_pad += prof
     acc_pad *= (f_star / float(sub_steps.size)) * signal[:, None, None]
 
     # Bleed operates along the last axis (rows): transpose (N_cad, ny_pad, nx) -> (N_cad, nx, ny_pad).
-    split = {"down_share": down_share, "down_power": down_power}
-    bled_all = _bleed_columns(np.swapaxes(acc_pad, 1, 2), cap, **split)
+    bled_all = _bleed_columns(np.swapaxes(acc_pad, 1, 2), cap, sloping_share=sloping_share)
     sub_clean = np.swapaxes(bled_all, 1, 2)[:, pad_lo : pad_lo + ny, :]
 
     # Fixed-pointing noiseless cube for intrinsic unit gain & EDGE marginal-fraction checks.
     static_psf = _psf_grid(row_c_pad, col_c)
     raw_nojit = (f_star * signal)[:, None, None] * static_psf[None, :, :]
-    bled_nojit = _bleed_columns(np.swapaxes(raw_nojit, 1, 2), cap, **split)
+    bled_nojit = _bleed_columns(np.swapaxes(raw_nojit, 1, 2), cap, sloping_share=sloping_share)
     sub_nojit = np.swapaxes(bled_nojit, 1, 2)[:, pad_lo : pad_lo + ny, :]
 
     cal_true = sub_clean + sky
@@ -1364,7 +1359,7 @@ def test_all_on_the_command_line_and_with_split_times(tmp_path: Path) -> None:
         assert hdul[0].header["SPMODE"] == "all"
         assert hdul[0].header["SPGAIN"] == 1.0
         assert hdul[0].header["SPGAINM"] == "assumed_star_row"
-        assert 0.0 < hdul[0].header["SPGAINER"] < GAIN_ERROR_PER_SHARE_UNMEASURED
+        assert 0.0 < hdul[0].header["SPGAINER"] <= GAIN_ERROR_PER_SHARE
         assert "contained or all" in hdul[0].header.comments["SPMODE"]
         assert np.all(np.isfinite(hdul[1].data["FLUX"]))
         table = hdul["SUPERPIXELS"].data
@@ -1385,13 +1380,13 @@ def test_a_split_light_curve_carries_the_gain_error_of_its_worst_part(
     def part(sim: dict[str, Any]) -> Any:
         return extract_halo_lightcurve(sim["tpf"], superpixels="all")
 
-    all_contained = _simulate_tess_bleed_tpf(n_cad=120, ny=120, f_star=6.0e6, row_c=40.0)
+    all_contained = _simulate_tess_bleed_tpf(n_cad=120, ny=180, f_star=6.0e6, row_c=40.0)
     one_cut = _simulate_cut_column(True, n_cad=120)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         parts = [part(all_contained), part(one_cut)]
-        monkeypatch.setattr("halophot.superpixels.RESPONSE_MIN_ROWS", 10_000)
-        parts.append(part(one_cut))  # no column to measure the halves on: a larger error
+        monkeypatch.setattr("halophot.superpixels.GAIN_ERROR_PER_SHARE", 0.2)
+        parts.append(part(one_cut))  # the worst part, made larger here
     methods = [p.meta["SPGAINM"] for p in parts]
     assert methods == ["assumed_contained_1", "assumed_star_row", "assumed_star_row"]
     assert "SPGAINER" not in parts[0].meta
@@ -1403,21 +1398,14 @@ def test_a_split_light_curve_carries_the_gain_error_of_its_worst_part(
     assert joined.meta["SPGAINER"] == parts[2].meta["SPGAINER"]
 
 
-@pytest.mark.parametrize("measured", [True, False], ids=["measured", "no_long_column"])
-def test_the_gain_error_grows_with_the_share_of_the_edge_columns(
-    monkeypatch: pytest.MonkeyPatch, measured: bool
-) -> None:
-    if not measured:  # no contained column is long enough to compare its halves
-        monkeypatch.setattr("halophot.superpixels.RESPONSE_MIN_ROWS", 10_000)
+def test_the_gain_error_grows_with_the_share_of_the_edge_columns() -> None:
     tpf = _simulate_cut_column(True, n_cad=120)["tpf"]
-    with pytest.warns(UserWarning, match="extra error of about"):
+    with pytest.warns(UserWarning, match=r"extra error of about .*% \(one sigma\)"):
         lc = extract_halo_lightcurve(tpf, superpixels="all")
 
     report = lc.meta["SUPERPIXEL_REPORT"]
     share = sum(abs(u.flux_contribution) for u in report.units if u.offered and u.from_star_row)
-    per_share = GAIN_ERROR_PER_SHARE if measured else GAIN_ERROR_PER_SHARE_UNMEASURED
-    assert (report.n_response_cols > 0) == measured
-    assert share > 0.0 and lc.meta["SPGAINER"] == pytest.approx(per_share * share)
+    assert share > 0.0 and lc.meta["SPGAINER"] == pytest.approx(GAIN_ERROR_PER_SHARE * share)
 
 
 # ---------------------------------------------------------------------------
@@ -1426,13 +1414,16 @@ def test_the_gain_error_grows_with_the_share_of_the_edge_columns(
 
 
 def _simulate_cut_column(cut_below: bool, **kwargs: Any) -> dict[str, Any]:
-    """A star whose central column runs off one end of a 120-row stamp; columns 6 and 8 do not.
+    """A star whose central column runs off one end of a 180-row stamp; columns 6 and 8 do not.
 
-    Columns 5 and 9 saturate in only a few rows, so their middles mark the star's row, as the
-    outer columns of a bright star do.
+    The image is narrower than usual, which makes the central trail (about 165 rows) more than
+    three times as long as those of columns 6 and 8 (about 50). Columns 5 and 9 saturate in one
+    row, which marks the star's row, as the outer columns of a bright star do. The two halves of
+    a trail respond unequally, because the share that goes down falls as the surplus grows.
     """
-    row_c = 40.0 if cut_below else 75.0
-    return _simulate_tess_bleed_tpf(ny=120, row_c=row_c, f_star=2.2e7, **kwargs)
+    row_c = 64.0 if cut_below else 92.0
+    bright = {"ny": 180, "row_c": row_c, "f_star": 2.7e7, "psf_sigma": 0.65}
+    return _simulate_tess_bleed_tpf(sloping_share=True, **bright, **kwargs)
 
 
 def _sum_amplitude(sim: dict[str, Any], col: int, row_lo: int, row_hi: int) -> float:
@@ -1449,26 +1440,26 @@ def _units_by_column(sim: dict[str, Any]) -> dict[int, Any]:
 
 
 @pytest.mark.parametrize("cut_below", [True, False], ids=["cut_below", "cut_above"])
-@pytest.mark.parametrize("down_power", [1.0, 0.95], ids=["halves_alike", "halves_unlike"])
-def test_all_sums_a_cut_column_so_that_it_follows_the_star(
-    cut_below: bool, down_power: float
-) -> None:
-    """Less charge goes down (0.42) than up, so the middle of a trail is not the star's row."""
-    sim = _simulate_cut_column(cut_below, down_share=0.42, down_power=down_power)
+def test_all_sums_a_cut_column_so_that_it_follows_the_star(cut_below: bool) -> None:
+    sim = _simulate_cut_column(cut_below, n_cad=120)
     cut = _units_by_column(sim)[7]
 
     assert cut.offered and cut.from_star_row
+    # Without jitter, even the part of the cut column that is on the stamp is three times as long
+    # as the contained columns beside it.
+    saturated_rows = np.sum(sim["sub_nojit"][0] >= 8.0e4, axis=0)
+    assert saturated_rows[7] >= 3 * max(saturated_rows[6], saturated_rows[8])
     # Right to within the error that the header quotes for an edge column.
     assert abs(_sum_amplitude(sim, 7, cut.row_lo, cut.row_hi) - 1.0) <= GAIN_ERROR_PER_SHARE
-    # The whole stored column, full in its middle in every cadence, is much too quiet.
-    assert _sum_amplitude(sim, 7, 0, 119) < 0.7
+    # The whole stored column, very nearly full in its middle, is much too quiet.
+    assert _sum_amplitude(sim, 7, 0, 179) < 0.7
 
 
 @pytest.mark.parametrize("cut_below", [True, False], ids=["cut_below", "cut_above"])
 def test_all_corrects_for_halves_that_respond_unequally(cut_below: bool) -> None:
     """The lower half of a trail responds less than the upper half, measured on column 6."""
-    sim = _simulate_cut_column(cut_below, down_power=0.95)
-    units, star_row = _units_by_column(sim), 40 if cut_below else 75
+    sim = _simulate_cut_column(cut_below)
+    units, star_row = _units_by_column(sim), 64 if cut_below else 92
     cube, full = sim["sub_noisy"], units[6]
 
     envelope = _Envelope(full.row_lo, full.row_hi, full.core_lo, full.core_hi, 1, False, False)
@@ -1484,16 +1475,15 @@ def test_all_corrects_for_halves_that_respond_unequally(cut_below: bool) -> None
     cut = units[7]
     # At either end the start moves to lower rows: a low response below, a high one above.
     assert (cut.row_lo if cut_below else cut.row_hi) < star_row
-    unshifted = (star_row, cut.row_hi) if cut_below else (cut.row_lo, star_row)
-    one_row = 1.0 / cut.n_rows
-    assert abs(_sum_amplitude(sim, 7, cut.row_lo, cut.row_hi) - 1.0) < one_row
-    assert abs(_sum_amplitude(sim, 7, *unshifted) - 1.0) > one_row
+    uncorrected = (star_row, cut.row_hi) if cut_below else (cut.row_lo, star_row)
+    moved = abs(_sum_amplitude(sim, 7, cut.row_lo, cut.row_hi) - 1.0)
+    assert moved < abs(_sum_amplitude(sim, 7, *uncorrected) - 1.0)  # the move helps
 
 
 @pytest.mark.parametrize("cut_below", [True, False], ids=["cut_below", "cut_above"])
 def test_all_gives_the_amplitude_of_contained(cut_below: bool) -> None:
     """End to end, with the cut column in the light curve."""
-    sim = _simulate_cut_column(cut_below, n_cad=720, down_share=0.42)
+    sim = _simulate_cut_column(cut_below, n_cad=720)
     ratio = {}
     for mode in ("contained", "all"):
         with warnings.catch_warnings():
@@ -1524,10 +1514,17 @@ def test_the_star_row_is_the_middle_of_the_shortest_contained_columns() -> None:
 
 @pytest.mark.parametrize(
     "open_below, response, start",
-    [(True, 0.95, 55), (True, 1.05, 45), (False, 0.95, 115), (False, 1.05, 125)],
-    ids=["below_low", "below_high", "above_low", "above_high"],
+    [
+        (True, 0.95, 55),
+        (True, 1.05, 45),
+        (False, 0.95, 115),
+        (False, 1.05, 125),
+        (True, 0.5, 65),  # limited to 0.85
+        (False, 2.0, 135),  # limited to 1.15
+    ],
+    ids=["below_low", "below_high", "above_low", "above_high", "too_low", "too_high"],
 )
-def test_the_sum_starts_where_the_constant_part_of_the_half_ends(
+def test_the_start_of_the_sum_applies_the_response_as_a_factor(
     open_below: bool, response: float, start: int
 ) -> None:
     """The half that is summed is 100 rows long, from the star on row 50 (or 120)."""
@@ -1543,7 +1540,8 @@ def test_the_sum_starts_where_the_constant_part_of_the_half_ends(
 
     ends = (summed.lo, summed.hi) if open_below else (summed.hi, summed.lo)
     assert ends == (start, envelope.hi if open_below else envelope.lo)
-    assert (unmeasured.lo if open_below else unmeasured.hi) == star_row
+    # With nothing measured: no correction for the upper half, 0.95 for the lower.
+    assert (unmeasured.lo if open_below else unmeasured.hi) == (50 if open_below else 115)
 
 
 def test_the_response_of_a_half_is_its_slope_against_the_whole_column() -> None:

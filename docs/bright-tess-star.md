@@ -75,7 +75,7 @@ Some scattered light is always present, and it is subtracted with the sky. Only 
 
 **For a star so bright that several columns are saturated, use `superpixels="contained"`,** as below. It also uses the total light of each saturated column that fits inside the stamp. The default (`superpixels="none"`, halo pixels only) is considerably noisier for such stars, and may show no oscillations at all.
 
-If `"contained"` shows [no clear oscillations](#are-there-oscillations), [`superpixels="all"`](superpixels.md#columns-that-lose-charge-at-the-edge) also uses the columns that run off the stamp. Its amplitudes have an extra error of a few per cent.
+If `"contained"` shows [no clear oscillations](#are-there-oscillations), [`superpixels="all"`](superpixels.md#columns-that-lose-charge-at-the-edge) also uses the columns that run off the stamp. Its amplitudes have an extra error of a few per cent (one sigma).
 
 <!-- notest -->
 ```python

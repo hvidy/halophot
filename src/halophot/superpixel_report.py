@@ -142,8 +142,6 @@ class SuperpixelReport:
         "SPERRMOD", "Model used for FLUX_ERR column", default="photon_sky_read_coh"
     )
     gain_error: float = _card("SPGAINER", "Approx. error of SPGAIN from edge columns", default=_NAN)
-    #: Contained columns that the start of the columns summed from the star's row came from.
-    n_response_cols: int = 0
 
     def header_cards(self) -> dict[str, tuple[Any, str]]:
         """``{key: (value, comment)}`` for the primary header, without NaN and infinity."""

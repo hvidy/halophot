@@ -37,7 +37,7 @@ Apart from that, no option is better for every star. Change one at a time and co
 
 `superpixels="contained"` adds up each saturated column that fits inside the stamp and uses these totals together with the halo. Use it for a star so bright that several columns are saturated: the halo alone is then considerably noisier. It works only on *TESS* 20-second and 2-minute data. If no column fits inside the stamp, you get the same light curve as without it. See [Saturated columns](superpixels.md).
 
-For the very brightest stars, try `superpixels="all"` if `"contained"` shows no clear oscillations. It also uses the columns that run off the stamp or the detector. Its amplitudes have an extra error of a few per cent, which the header gives as `SPGAINER`. Compare with `"contained"`: where both show a signal, the amplitudes should agree. See [Columns that lose charge at the edge](superpixels.md#columns-that-lose-charge-at-the-edge).
+For the very brightest stars, try `superpixels="all"` if `"contained"` shows no clear oscillations. It also uses the columns that run off the stamp or the detector. Its amplitudes have an extra error of a few per cent (one sigma), which the header gives as `SPGAINER`. Compare with `"contained"`: where both show a signal, the amplitudes should agree. See [Columns that lose charge at the edge](superpixels.md#columns-that-lose-charge-at-the-edge).
 
 ## The exact solver
 
