@@ -635,6 +635,30 @@ def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     assert int(np.sum(pm_mask)) <= 16
 
 
+def test_split_light_curve_takes_thresh_none_as_the_full_well() -> None:
+    """``thresh=None`` means the detector's full well, as a negative value does."""
+    n_cad = 120
+    times = np.arange(n_cad, dtype=np.float64) * (2.0 / 1440.0)
+    jitter = 0.05 * np.sin(2.0 * np.pi * times / 0.013)
+    side = np.array([[1.0, 1.0, -1.0, -1.0]] * 2)  # the star moves from one half to the other
+    cube = 900.0 * (1.0 + side * jitter[:, None, None])
+    cube += np.random.default_rng(7).normal(0.0, 1.0, cube.shape)
+
+    def extract(thresh: float | None):
+        return extract_halo_lightcurve(
+            cube,
+            times=times,
+            split_times=[float(times[60]) - 1e-4],
+            normalize=False,  # puts the parts on one flux scale, which needs the level
+            thresh=thresh,
+            maxiter=151,
+        )
+
+    none, negative = extract(None), extract(-1.0)
+    np.testing.assert_array_equal(none.flux.value, negative.flux.value)
+    np.testing.assert_array_equal(none.meta["WEIGHTMAP"], negative.meta["WEIGHTMAP"])
+
+
 def test_rectangular_weightmap_splits_centroids_and_bounds(tmp_path: Path) -> None:
     """Verify non-transposed (ny, nx) and (n_splits, ny, nx) WEIGHTMAP, centroids, and split bounds."""
     rng = np.random.default_rng(5150)

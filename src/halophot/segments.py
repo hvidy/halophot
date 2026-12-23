@@ -75,7 +75,7 @@ def _saturation_level(stamp: Stamp, cadences: np.ndarray, config: MaskConfig) ->
     if config.auto_sat_level is not None:
         level = float(config.auto_sat_level)
         return level if level > 0.0 else np.inf
-    if config.thresh < 0.0:
+    if config.thresh is None or config.thresh < 0.0:
         return detector_for(stamp.mission).saturation_rate
     maximum = -np.inf
     for _, frames in stamp.flux.blocks(cadences, size=BLOCK):
