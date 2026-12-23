@@ -485,6 +485,43 @@ def test_flux_err_repeats_the_background_fit_once_per_block(
     assert repeated == []
 
 
+@pytest.mark.parametrize(
+    "arcsec, mission, other", [(3.98, "Kepler", "TESS"), (21.0, "TESS", "Kepler")]
+)
+def test_without_a_mission_name_the_pixel_scale_picks_the_detector(
+    arcsec: float, mission: str, other: str
+) -> None:
+    """Kepler pixels are 3.98 arcsec and TESS ones 21: the whole selection must follow."""
+    n_cad, ny, nx = 200, 15, 15
+    rng = np.random.default_rng(3)
+    y, x = np.mgrid[:ny, :nx]
+    # The core is above the TESS full well (75 000 e-/s) and below Kepler's (166 000 e-/s).
+    star = 1.2e5 * np.exp(-((x - 7) ** 2 + (y - 7) ** 2) / (2 * 1.5**2))
+    flux = star + rng.normal(0.0, 5.0, (n_cad, ny, nx))
+    # So faint that it counts as sky in 30-minute exposures (Kepler) but not in 2-minute ones.
+    faint = rng.normal(0.0, 5.0, n_cad)
+    flux[:, 0, 0] = faint - np.median(faint) + 2.2
+    wcs = _make_celestial_wcs(ny, nx)
+    wcs.wcs.cdelt = [-arcsec / 3600.0, arcsec / 3600.0]
+    neighbour = wcs.pixel_to_world(12.0, 7.0)
+    catalog = Table({"ra": [neighbour.ra.deg], "dec": [neighbour.dec.deg], "Tmag": [14.0]})
+
+    def pixels(name: str | None) -> np.ndarray:
+        return build_halo_masks(
+            flux,
+            wcs=wcs,
+            target_coord=wcs.pixel_to_world(7.0, 7.0),
+            mission=name,
+            catalog_table=catalog,
+            offline=True,
+            sky_level=100.0,
+        ).pixel_mask
+
+    named = pixels(mission)
+    assert not np.array_equal(named, pixels(other))  # or the test would show nothing
+    np.testing.assert_array_equal(pixels(None), named)
+
+
 def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     """Verify WCS contaminant masking with pre-cached catalog_table, target exclusion, and --offline."""
     n_cad, ny, nx = 24, 8, 9

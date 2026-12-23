@@ -17,7 +17,7 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
 
-from .observation import Cube, detector_for, nan_reduce
+from .observation import Cube, Detector, detector_for, nan_reduce
 
 #: Header entries that may hold the magnitude of the target, best first.
 TARGET_MAG_KEYS: tuple[str, ...] = ("TESSMAG", "TMAG", "KEPMAG", "GMAG", "VMAG")
@@ -201,8 +201,12 @@ def estimate_target_mag(
     flux: np.ndarray | None = None,
     mission: str | None = None,
     flux_scale: float = 1.0,
+    detector: Detector | None = None,
 ) -> float | None:
-    """Target magnitude from the file's header, else from the summed flux of the median stamp."""
+    """Target magnitude from the file's header, else from the summed flux of the median stamp.
+
+    The flux is turned into a magnitude with ``detector``, or else that of ``mission``.
+    """
     for header in _headers(tpf, 0):
         for value in header_numbers(header, *TARGET_MAG_KEYS):
             return value
@@ -215,5 +219,6 @@ def estimate_target_mag(
     total = float(np.sum(np.maximum(np.nan_to_num(image, nan=0.0), 0.0)))
     if not (math.isfinite(total) and total > 0.0):
         return None
-    detector = detector_for(mission if mission is not None else tpf_attribute(tpf, "mission"))
+    if detector is None:
+        detector = detector_for(mission if mission is not None else tpf_attribute(tpf, "mission"))
     return float(detector.zero_point - 2.5 * math.log10(total))
