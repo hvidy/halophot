@@ -2,17 +2,20 @@
 
 The main changes in each version. The commit history has the details.
 
-## [2.1.0] - 2026-12-22
+## [2.1.0] - 2026-12-23
 
-This version is better at finding small signals in very bright *TESS* stars. New since 2.0.1:
+This version is better at finding small signals in very bright *TESS* stars. It also fixes amplitudes that could come out much too small in 2.0. New since 2.0.1:
 
 - **Saturated columns can be used.** Most of the light of a very bright star falls in saturated columns, which `halophot` leaves out by default. With `superpixels="contained"` it adds up each saturated column that fits inside the stamp, and uses these totals together with the halo. More light means less noise, so try this when you look for small oscillations. See [the guide](docs/superpixels.md).
-- **For the very brightest stars, `superpixels="all"`** also uses the columns that run off the stamp or the detector. Try it if `"contained"` shows no clear oscillations. Amplitudes then have an extra error of a few per cent, which the file header gives as `SPGAINER`.
-- **Halo pixels are chosen by comparing them with the sky.** A pixel is used where the star's halo is brighter than a tenth of the sky. Before, the same fixed limit applied to every star.
-- **Cadences spoiled by strong scattered light are left out.** There is always some scattered light, and it is subtracted with the sky. But when the Earth or Moon shines into the camera, it can rise too fast and too high to be subtracted cleanly. Only those cadences are dropped. The column `halo_quality` says why each cadence was dropped.
+- **For the very brightest stars, `superpixels="all"`** also uses columns that run off one end of the stamp or the detector. Try it if `"contained"` shows no clear oscillations. It adds up only the part from the star to the end that is still on the stamp. This gives amplitudes an extra error of a few per cent, which the file header gives as `SPGAINER`.
+- **Amplitudes from saturated columns are good to about 10 %.** In tests on two eclipsing binaries, these columns changed by 4–10 % less than unsaturated pixels of the same star. We do not know why, and `halophot` does not correct for it. More stars are needed to find out. The frequencies of oscillations are not affected.
+- **Faint pixels far from the star are left out.** A pixel is now used only where the star's halo is brighter than a tenth of the sky. Version 2.0.1 had no such limit. In the same two binaries it took 67 % and 40 % of its light from another star or from faraway pixels, and the eclipses had only a quarter and two thirds of the depth seen in the saturated columns. Now they are 3–7 % shallower than in those columns. **If you measured amplitudes with 2.0, make those light curves again.** If another star is on the stamp, also use `remove_contaminants=True`.
+- **Cadences spoiled by strong scattered light are left out.** There is always some scattered light, and it is subtracted with the sky. But when the Earth or Moon shines into the camera, it can rise too fast and too high to be subtracted cleanly. The column `halo_quality` says why each cadence was dropped.
+- **Cosmic rays are removed from 20-second data.** *TESS* removes them on board from 2-minute data, but not from 20-second data.
+- **There is a slower, exact fit, `solver="lp"`,** to check the usual one, which can stop a little short of the best answer. It does not work with `superpixels`; there, compare with a larger `maxiter`. See [Solvers](docs/solvers.md).
 - **There is a tutorial for these stars:** [A very bright TESS star, start to finish](docs/bright-tess-star.md). It also uses `mundey` and `tessbkgd`, so update those to 2.1.0 too.
 
-Code written for 2.0.1 still runs, unless it passes a plain array of fluxes: then add `sky_level=`. Light curves will differ from those of 2.0.1, because different pixels are used. [Migrating](docs/migrating.md) says how to get the old choice back.
+Light curves will differ from those of 2.0.1. Code written for 2.0.1 still runs, but a plain array of fluxes, or a file without sky values, now needs the sky level: add `sky_level=`. See [Migrating](docs/migrating.md).
 
 ## [2.0.1] - 2026-11-20
 
