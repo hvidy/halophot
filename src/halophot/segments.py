@@ -15,7 +15,7 @@ import numpy as np
 from ._contract import read_bkgsub_state
 from .config import MaskConfig
 from .noise import BLOCK
-from .observation import MAX_POINTING_OFFSET_PIX, Cube, detector_for, nan_reduce
+from .observation import MAX_POINTING_OFFSET_PIX, Cube, nan_reduce
 from .output import SOLVER_CARDS, HaloLightCurve
 from .stamp import Stamp
 from .superpixel_report import SUPERPIXEL_CARDS
@@ -76,7 +76,7 @@ def _saturation_level(stamp: Stamp, cadences: np.ndarray, config: MaskConfig) ->
         level = float(config.auto_sat_level)
         return level if level > 0.0 else np.inf
     if config.thresh is None or config.thresh < 0.0:
-        return detector_for(stamp.mission).saturation_rate
+        return stamp.detector.saturation_rate
     maximum = -np.inf
     for _, frames in stamp.flux.blocks(cadences, size=BLOCK):
         maximum = max(maximum, float(np.max(frames, where=np.isfinite(frames), initial=-np.inf)))

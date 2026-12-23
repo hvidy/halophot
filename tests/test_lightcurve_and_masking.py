@@ -20,7 +20,7 @@ from erfa import ErfaWarning
 
 import halophot
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
-from halophot import cli, noise
+from halophot import catalogue, cli, noise
 from halophot._contract import (
     HALOCVER,
     BkgCovariance,
@@ -30,6 +30,7 @@ from halophot._contract import (
     read_split_times,
     write_lightcurve_fits,
 )
+from halophot.config import MaskConfig
 from halophot.lightcurve import (
     column_orthogonal_smear_weights,
     compute_coherent_flux_err,
@@ -41,6 +42,8 @@ from halophot.masking import (
     mask_background_stars,
     remove_stars,
 )
+from halophot.segments import _saturation_level
+from halophot.stamp import read_stamp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EPIC_FITS = REPO_ROOT / "EPIC_211309989_mast.fits"
@@ -520,6 +523,45 @@ def test_without_a_mission_name_the_pixel_scale_picks_the_detector(
     named = pixels(mission)
     assert not np.array_equal(named, pixels(other))  # or the test would show nothing
     np.testing.assert_array_equal(pixels(None), named)
+
+
+def test_file_without_a_mission_name_takes_its_detector_from_the_pixel_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file with Kepler's pixel size and no MISSION is read like one marked Kepler."""
+    flux = np.full((12, 5, 5), 4000.0)  # 1e5 e-/s in all: Kp = 12.8, but it would be T = 7.9
+    removal_mags: list[float] = []  # the magnitude that remove_stars works with
+
+    def no_stars(wcs: WCS, shape: tuple[int, int], *, target_mag: float, **options) -> np.ndarray:
+        removal_mags.append(target_mag)
+        return np.zeros(shape, dtype=bool)
+
+    monkeypatch.setattr(catalogue, "mask_background_stars", no_stars)
+
+    def read(mission: str | None) -> tuple[float | None, float]:
+        """Magnitude and saturation level of the file marked with ``mission``."""
+        path = tmp_path / f"{mission}.fits"
+        _build_synthetic_halocver_tpf_file(
+            path, flux=flux, flux_err=np.ones_like(flux), flux_bkg=np.zeros_like(flux)
+        )
+        with fits.open(path, mode="update") as hdus:
+            hdus[0].header["TELESCOP"] = "Kepler"
+            del hdus[0].header["MISSION"]
+            if mission is not None:
+                hdus[0].header["MISSION"] = mission
+            hdus["APERTURE"].header["CDELT1"] = -3.98 / 3600.0
+            hdus["APERTURE"].header["CDELT2"] = 3.98 / 3600.0
+        tpf = lk.KeplerTargetPixelFile(str(path))
+        stamp = read_stamp(tpf)
+        assert stamp.mission == mission
+        remove_stars(tpf)
+        config = MaskConfig()
+        return stamp.target_mag(config), _saturation_level(stamp, np.arange(12), config)
+
+    kepler = (pytest.approx(12.8, abs=0.05), KEPLER_SAT_RATE_E_PER_S)
+    assert read("Kepler") == kepler
+    assert read(None) == kepler
+    assert removal_mags == [kepler[0]] * 2
 
 
 def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:

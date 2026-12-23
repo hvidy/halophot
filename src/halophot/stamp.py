@@ -29,9 +29,10 @@ from ._contract import (
     read_smear_err,
 )
 from ._warn import warn_user
+from .catalogue import pixel_scale_arcsec
 from .config import MaskConfig
 from .noise import NoiseData, noise_data
-from .observation import DEFAULT_SPACING_DAYS, Cube, typical_step
+from .observation import DEFAULT_SPACING_DAYS, Cube, Detector, detector_for, typical_step
 from .tpf import (
     bare_array,
     column_unit,
@@ -41,6 +42,7 @@ from .tpf import (
     is_integrated_unit,
     rate_unit,
     tpf_attribute,
+    tpf_wcs,
 )
 
 # Names that lightkurve knows for ``aperture_mask``.
@@ -80,6 +82,11 @@ class Stamp:
     def mission(self) -> str | None:
         """``"TESS"``, ``"Kepler"``, ``"K2"``, or ``None``."""
         return tpf_attribute(self.tpf, "mission")
+
+    @cached_property
+    def detector(self) -> Detector:
+        """The telescope's detector: by ``mission``, else by the pixel size of the WCS."""
+        return detector_for(self.mission, pixel_scale_arcsec(tpf_wcs(self.tpf)))
 
     # ------------------------------------------------------------------ other cubes
 
@@ -228,7 +235,7 @@ class Stamp:
         if config.target_mag is not None or self.tpf is None:
             return config.target_mag
         return estimate_target_mag(
-            tpf=self.tpf, flux=self.flux.data, mission=self.mission, flux_scale=self.flux.scale
+            tpf=self.tpf, flux=self.flux.data, detector=self.detector, flux_scale=self.flux.scale
         )
 
 
