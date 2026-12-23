@@ -629,8 +629,8 @@ def extract_halo_lightcurve(
     * ``remove_contaminants=True``: leave out the pixels of other stars;
     * ``halo_fraction``: how far out pixels are used, as a fraction of the sky (default 0.1);
     * ``sky_level``: the sky in e-/s per pixel, for an array;
-    * ``superpixels="contained"``: also use saturated columns (``"all"``: even those that lose
-      charge at the edge);
+    * ``superpixels="contained"``: also use saturated columns (``"all"``: even those that run
+      off the edge);
     * ``solver="lp"``: the exact solver.
 
     The rest is advanced, and is described under "Other Parameters", :class:`MaskConfig` and
@@ -664,9 +664,10 @@ def extract_halo_lightcurve(
         one block of time at a time (default ``False``; four blocks, split at long gaps).
     superpixels : {"none", "contained", "all"}, optional
         ``"contained"`` also uses the summed charge of the saturated columns that keep all of it
-        on the stamp. ``"all"`` also uses those that lose charge at the edge of the stamp or CCD,
-        so amplitudes are lower limits. Both are for *TESS* 20-s and 2-min data, and cannot be
-        combined with ``solver="lp"``.
+        on the stamp. ``"all"`` also uses those that run off one edge of the stamp or CCD, summed
+        from the star's row to the end that is on the stamp; amplitudes then have an extra error,
+        given by the header card ``SPGAINER``. Both are for *TESS* 20-s and 2-min data, and cannot
+        be combined with ``solver="lp"``.
 
     Other Parameters
     ----------------

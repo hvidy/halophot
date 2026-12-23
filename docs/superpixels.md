@@ -51,23 +51,29 @@ For the very brightest stars, the columns with much of the light can run off the
 lc = halophot.extract_halo_lightcurve(tpf, superpixels="all")
 ```
 
-**The amplitudes you then measure are lower limits.** The sum of such a column still follows the star, but some of its charge is lost, so it follows only part of each change in brightness. You do not know how much is missing: the solver looks for the smoothest light curve, a column that has lost charge looks smoother, and so it can take most of the weight. The amplitudes can then be much smaller than the true ones. halophot warns when such a column is used.
+A column that runs off one end is summed only from the star's row to the end that is still on the stamp. halophot warns when it does this, and says which columns and how large the extra error on amplitudes is; the header gives that error as `SPGAINER` (0.02 means 2 %).
 
-Try it if the other light curves show no clear oscillations, and `report.to_table()` shows bright columns left out with `DROP_REASON` `edge` or `ccd_edge`. Use it to find frequencies, not to measure amplitudes.
+Try it if the other light curves show no clear oscillations, and `report.to_table()` shows bright columns left out with `DROP_REASON` `edge` or `ccd_edge`. Compare with `"contained"`: where both show a signal, the amplitudes should agree.
 
-The columns concerned are those with `CLASS` = `EDGE` in the table (this includes a column that saturates in only one half of the light curve). For them:
+### Why only part of the column
 
-- no cadence is dropped for charge at the ends of the sum, so every finite cadence is used;
-- a column that is full from top to bottom carries no signal, and is dropped as `pinned`: every row saturated in most cadences, or less scatter from one cadence to the next than the photon noise.
+A saturated pixel holds one full well, and the surplus charge moves away from the star's row, up and down the column. A brighter star makes a longer trail, so a change in its light shows only at the two ends of the trail. If one end is off the stamp, the rows between the star's row and that edge are full in every cadence. They would add a constant to the sum, and the signal would then be too small. A column that reaches CCD row 1 or 2048 counts as running off that end.
 
-Everything else is as in `"contained"` mode, and if no column is `EDGE` the two give the same result. The header has `SPMODE = "all"`. If an `EDGE` column is used, its gain is below 1 by an unknown amount, so there is no `SPGAIN` card and `SPGAINM` is `"lower_limit"`.
+- **The star's row** is the median of the middles of the three shortest saturated runs among the columns that fit inside the stamp. The middle of a long trail drifts away from the star.
+- **The rows summed** run from there to the end that is on the stamp. `ROW_LO` and `ROW_HI` in the table show them.
+- **A small correction.** The two halves of a trail do not respond exactly alike. halophot measures this on the columns that fit inside the stamp and have at least 45 saturated rows (allowing for the star's motion, `POS_CORR2`), and moves the start of the sum by a few rows to make up for it. With no such column it does not move it, and the error is larger.
+- A column that runs off both ends is left out, with `DROP_REASON` `both_ends`. If no column that fits inside the stamp gives the star's row, a column that runs off is left out as `no_star_row`.
+
+A column can also have `CLASS` = `EDGE` because it saturates in only one half of the light curve; if it runs off neither end, all its rows are summed. For every `EDGE` column no cadence is dropped for charge at the ends of the sum, and one with no signal (less scatter from one cadence to the next than the photon noise) is left out as `pinned`.
+
+Everything else is as in `"contained"` mode, and if no column is `EDGE` the two give the same result. The header has `SPMODE = "all"`. If a column summed from the star's row is used, `SPGAIN` is 1.0, `SPGAINM` is `"assumed_star_row"`, and `SPGAINER` is 0.05 times the share of the light curve from those columns (0.08 times if there was no column to measure the correction from).
 
 ## Constraints
 
 - *TESS* 20-s and 2-min cadences only. Other missions and cadences are refused.
 - Requires background-subtracted flux (`BKGSUB = True`; use `tessbkgd`, or the SPOC background).
 - **It does not work with the exact solver.** `superpixels="contained"` (or `"all"`) together with `solver="lp"` raises a `ValueError` (the command line `--superpixels contained --solver lp` exits with a usage error, code 2). The default L-BFGS solver is therefore the only option in this mode (see [Solvers and diagnostics](solvers.md)).
-- The signal gain of a contained column is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property. No gain is given when `"all"` uses an `EDGE` column ([above](#columns-that-lose-charge-at-the-edge)).
+- The signal gain of a contained column is assumed to be 1 (`SPGAIN = 1.0`, `SPGAINM = "assumed_contained_1"`); it is an assumption, not an independently calibrated detector property. With `"all"`, `SPGAINER` adds its approximate error when a column is summed from the star's row ([above](#columns-that-lose-charge-at-the-edge)).
 
 ## Solver accuracy in this mode
 
@@ -91,7 +97,8 @@ When the mode is active:
     | `SPSIGHF`, `SPSIGPH`, `SPSCATF` | Measured lag-1 scatter; median detector-model relative `flux_err`; their ratio |
     | `SPOOS12`, `SPOOS21` | Out-of-sample relative scatter, first half to second half and back |
     | `SPPC1R`, `SPPC2R`, `SPPC1HP`, `SPPC2HP` | Correlation of the raw and the high-pass light curve with `POS_CORR1` and `POS_CORR2` |
-    | `SPGAIN`, `SPGAINM` | Assumed signal gain (1.0, uncalibrated) and how it was determined. If `"all"` uses an `EDGE` column: no `SPGAIN`, and `SPGAINM` is `lower_limit` |
+    | `SPGAIN`, `SPGAINM` | Assumed signal gain (1.0, uncalibrated) and how it was determined. If `"all"` sums a column from the star's row, `SPGAINM` is `assumed_star_row` |
+    | `SPGAINER` | Approximate error of `SPGAIN`; only when `"all"` sums a column from the star's row |
     | `SPERRMOD` | The model used for the `FLUX_ERR` column |
 
 - A `SUPERPIXELS` binary-table extension with per-column envelopes, leak fractions and coherent error budgets (with a `SEGMENT` column when the light curve was split).

@@ -58,7 +58,7 @@ See [Solvers and diagnostics](solvers.md) before using `--solver lp`.
 | `--oscillation-band LOW HIGH` | The target's oscillation band in µHz |
 | `--deathstar` | Remove background-star pixels using the catalogue |
 | `--catalog-table FILE` | Pre-cached catalogue table (for `--deathstar` or `--offline`) |
-| `--superpixels {none,contained,all}` | [Use saturated columns](superpixels.md); `all` also those that lose charge at the edge, so amplitudes are lower limits (*TESS* 20-s and 2-min only) |
+| `--superpixels {none,contained,all}` | [Use saturated columns](superpixels.md); `all` also those that run off one edge, so amplitudes are a little less certain (*TESS* 20-s and 2-min only) |
 
 Finer settings are available only in Python: see `MaskConfig` in the [API reference](api.md).
 

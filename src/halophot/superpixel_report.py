@@ -79,6 +79,8 @@ class SuperpixelUnit:
     #: Weight in the light curve, and share of its flux.
     raw_weight: float = _column("RAW_WEIGHT", default=0.0)
     flux_contribution: float = _column("CONTRIBUTION", default=0.0)
+    #: The column runs off one end, so only the rows from the star's row on are summed.
+    from_star_row: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,9 @@ class SuperpixelReport:
     error_model: str = _card(
         "SPERRMOD", "Model used for FLUX_ERR column", default="photon_sky_read_coh"
     )
+    gain_error: float = _card("SPGAINER", "Approx. error of SPGAIN from edge columns", default=_NAN)
+    #: Contained columns that the start of the columns summed from the star's row came from.
+    n_response_cols: int = 0
 
     def header_cards(self) -> dict[str, tuple[Any, str]]:
         """``{key: (value, comment)}`` for the primary header, without NaN and infinity."""
@@ -180,6 +185,7 @@ _DTYPES = {"J": "i4", "L": "?", "D": "f8", "12A": "U12", "28A": "U28"}
 _COLUMNS: tuple[tuple[str, str, str, str], ...] = tuple(
     (f.metadata["column"], f.name, f.metadata["format"], _DTYPES[f.metadata["format"]])
     for f in dataclasses.fields(SuperpixelUnit)
+    if "column" in f.metadata
 )
 
 
