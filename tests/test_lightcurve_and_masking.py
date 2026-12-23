@@ -20,7 +20,7 @@ from erfa import ErfaWarning
 
 import halophot
 from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
-from halophot import cli
+from halophot import cli, noise
 from halophot._contract import (
     HALOCVER,
     BkgCovariance,
@@ -447,6 +447,42 @@ def test_monte_carlo_unified_coherent_flux_err_with_smear_projection(bkg_order: 
     # Naive pixel-only quadrature error severely underestimates coherent smear+background scatter
     naive_quad = float(np.sqrt(np.sum((w_2d**2) * fe_sub[0] ** 2)) / norm_factor)
     assert abs(naive_quad - emp_std_sub) / emp_std_sub > 0.15
+
+
+def test_flux_err_repeats_the_background_fit_once_per_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The smear and overlap terms share one repeat of the background fit in each block."""
+    n_cad, n_rows, n_cols = 10, 4, 5
+    monkeypatch.setattr(noise, "BLOCK", 4)  # so 10 cadences make three blocks
+    repeated: list[slice] = []
+    original = noise._BackgroundFit.block
+
+    def counting(fit: noise._BackgroundFit, where: slice):
+        repeated.append(where)
+        return original(fit, where)
+
+    monkeypatch.setattr(noise._BackgroundFit, "block", counting)
+    weightmap = np.zeros((n_rows, n_cols))
+    weightmap[1:3, 1:3] = 1.0
+    inputs = {
+        "flux_err": np.ones((n_cad, n_rows, n_cols)),
+        "smear_err": np.full((n_cad, n_cols), 0.1),
+        "bkg_cov": BkgCovariance(np.full((n_cad, 1, 1), 0.1), np.ones((1, n_rows, n_cols))),
+        "bg_mask": np.ones((n_rows, n_cols), dtype=bool),  # the weighted pixels were fitted
+    }
+
+    compute_coherent_flux_err(weightmap, **inputs)
+    assert repeated == [slice(0, 4), slice(4, 8), slice(8, 10)]
+
+    # Nothing needs the fit: no smear error, and no weighted pixel among the fitted ones.
+    repeated.clear()
+    compute_coherent_flux_err(
+        weightmap, **{**inputs, "smear_err": None, "bg_mask": weightmap == 0.0}
+    )
+    # Without FLUX_ERR the weights of the fit are unknown, so it cannot be repeated.
+    compute_coherent_flux_err(weightmap, **{**inputs, "flux_err": None})
+    assert repeated == []
 
 
 def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
