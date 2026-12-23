@@ -494,21 +494,30 @@ def _half_responses(
     return _response(whole, lower, row_offset), _response(whole, upper, row_offset)
 
 
-def _from_star_row(
+def _small_shift(
     envelope: _Envelope, open_below: bool, star_row: int, responses: list[tuple[float, float]]
-) -> _Envelope:
-    """The rows to sum of a column that runs off one end: the star's row to the other end.
+) -> int:
+    """Rows to add to the star's row, to allow for the two halves of a trail responding unequally.
 
     ``responses`` are those of the lower and upper half of the long contained columns. If the
     half that is kept responds by ``r < 1``, a fraction ``1 - r`` of it is constant, so that
     fraction of its rows is left out at the star's end (with ``r > 1`` rows are added). These
     rows are full in every cadence, so only the constant in the sum changes.
     """
+    if not responses:  # no long contained column to measure the halves on
+        return 0
     kept = 1 if open_below else 0  # the half on the stamp: 0 is below the star's row, 1 above
-    response = float(np.median([pair[kept] for pair in responses])) if responses else 1.0
+    response = float(np.median([pair[kept] for pair in responses]))
     end = envelope.core_hi if open_below else envelope.core_lo
     # (end - star_row) has a sign, so r < 1 moves the start towards the end that is on the stamp.
-    start = star_row + round((1.0 - response) * (end - star_row))
+    return round((1.0 - response) * (end - star_row))
+
+
+def _from_star_row(
+    envelope: _Envelope, open_below: bool, star_row: int, responses: list[tuple[float, float]]
+) -> _Envelope:
+    """The rows to sum of a column that runs off one end: the star's row to the other end."""
+    start = star_row + _small_shift(envelope, open_below, star_row, responses)
     start = int(np.clip(start, envelope.core_lo, envelope.core_hi))
     return envelope._replace(lo=start) if open_below else envelope._replace(hi=start)
 
