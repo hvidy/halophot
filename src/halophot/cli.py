@@ -103,7 +103,7 @@ def _add_current_method_options(ap: ArgumentParser) -> None:
         choices=SUPERPIXEL_MODES,
         default="none",
         help="contained: also use the summed charge of saturated columns that end inside the "
-        "stamp; all: also of those that lose charge at its edge, so amplitudes are lower limits "
+        "stamp; all: also of those that run off one edge, so amplitudes are a little less certain "
         "(TESS 20-s and 2-min data only; default: none)",
     )
     group.add_argument(

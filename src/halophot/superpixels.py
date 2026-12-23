@@ -36,17 +36,27 @@ pixels), ``"too_few_finite_cadences"`` (``MIN_FINITE_CADENCE_FRACTION``),
 ``"invalid_cadence_fraction"`` (``MAX_INVALID_CADENCE_FRACTION``, see below) or
 ``"non_positive_flux"``.
 
-Columns that lose charge at the edge
-------------------------------------
-``superpixels="all"`` also offers the ``"EDGE"`` columns. Some of their charge may leave the
-stamp or the CCD, so their sum follows only part of a change in the light of the star:
-amplitudes measured with them are lower limits. For these columns ``"ccd_edge"``, ``"edge"``
-and ``"invalid_cadence_fraction"`` do not apply, and every cadence with a finite sum is used.
-A column that is full from top to bottom carries no signal, and is dropped as ``"pinned"``:
-either every row is saturated in most cadences, or the sum varies less from one cadence to the
-next than its photon noise. ``"CONTAINED"`` columns are treated as with ``"contained"``.
-If an ``"EDGE"`` column is used the gain is unknown: there is no ``SPGAIN``, and ``SPGAINM``
-is ``"lower_limit"``.
+Columns that run off an edge
+----------------------------
+``superpixels="all"`` also offers the ``"EDGE"`` columns. A change in the star's light shows
+almost only at the two ends of a trail; the rows in between stay very nearly full. So a column
+that runs off one end of the stamp or CCD is summed only from a reference row, the star's row, to
+the end that is on the stamp. That half of the trail brightens by a fraction ``r`` of the change
+of the whole column, close to 1, and the factor ``1/r`` is applied by moving the start of the sum
+by ``1 - r`` of its length (:func:`_star_row`, :func:`_from_star_row`; the method is explained in
+``docs/superpixels.md``).
+
+A column runs off an end if its trail has not ended when the stamp does: the walk of rule E1
+finds no end to it. CCD rows 1 and 2048 end the stamp too. A trail that ends within
+``EDGE_ZONE_ROWS`` rows of an end has all its charge on the stamp, so although its column is
+``"EDGE"``, which ``"contained"`` leaves out, ``"all"`` sums it whole.
+
+A column that runs off both ends is dropped as ``"both_ends"``, and one that runs off one end as
+``"no_star_row"`` if no column that runs off neither end gives the star's row. For ``"EDGE"``
+columns ``"ccd_edge"``, ``"edge"`` and ``"invalid_cadence_fraction"`` do not apply, every cadence
+with a finite sum is used, and a sum that varies less from one cadence to the next than its photon
+noise is dropped as ``"pinned"``. If a column summed from the star's row is used, ``SPGAINM`` is
+``"assumed_star_row"``, ``SPGAIN`` is 1.0 and ``SPGAINER`` is the approximate error of that gain.
 
 Each offered unit is one fixed superpixel, the background-subtracted column sum::
 
@@ -75,7 +85,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -113,14 +123,20 @@ __all__ = [
     "E1_MARGIN_ROWS",
     "EDGE_ZONE_ROWS",
     "ENVELOPE_PERCENTILE",
+    "GAIN_ERROR_PER_SHARE",
     "MAX_INVALID_CADENCE_FRACTION",
     "MIN_FINITE_CADENCE_FRACTION",
     "MIN_PLATEAU_PIXELS",
+    "RESPONSE_CLIP_SIGMA",
+    "RESPONSE_LIMITS",
+    "RESPONSE_MIN_ROWS",
     "SAT_WELL_FRACTION",
+    "STAR_ROW_COLUMNS",
     "SUPERPIXEL_MAX_CADENCE_SEC",
     "SUPERPIXEL_MODES",
     "TESS_CCD_ROWS",
     "TRAIL_LOW_WELL_FRACTION",
+    "TYPICAL_RESPONSES",
     "VALIDITY_END_ROWS",
     "SuperpixelReport",
     "SuperpixelUnit",
@@ -158,6 +174,19 @@ MAX_INVALID_CADENCE_FRACTION: float = 0.05
 #: ... or if fewer than this fraction are finite.
 MIN_FINITE_CADENCE_FRACTION: float = 0.85
 TESS_CCD_ROWS: int = 2048
+#: The star's row is taken from this many of the shortest contained columns.
+STAR_ROW_COLUMNS: int = 3
+#: Saturated rows that a contained column needs, to measure how its two halves respond ...
+RESPONSE_MIN_ROWS: int = 45
+#: ... leaving out cadences where the column is this many robust sigma from its median.
+RESPONSE_CLIP_SIGMA: float = 5.0
+#: Responses of the lower and upper half if no column can measure them. The upper one is not
+#: corrected: it is usually above 1, but below 1 for stars near the bottom of the CCD.
+TYPICAL_RESPONSES: tuple[float, float] = (0.95, 1.0)
+#: The response that is used stays within these limits, as a guard against a bad fit.
+RESPONSE_LIMITS: tuple[float, float] = (0.85, 1.15)
+#: Typical (one sigma) error per share of cut columns, from cutting whole ones (up to ~800 rows).
+GAIN_ERROR_PER_SHARE: float = 0.05
 
 _BAD_PIXELS = PixelQuality.SMEAR_UNRESOLVED | PixelQuality.SOURCE_MASK
 
@@ -323,6 +352,9 @@ class _Envelope(NamedTuple):
     #: Charge may reach beyond the lowest or the highest row of the stamp.
     open_below: bool
     open_above: bool
+    #: The trail has not ended when the stamp does, so charge is lost.
+    lost_below: bool
+    lost_above: bool
 
     @property
     def contained(self) -> bool:
@@ -360,26 +392,142 @@ def _envelope(high: np.ndarray, levels: _Levels) -> _Envelope | None:
         n_runs=1 + int(np.count_nonzero(np.diff(rows) > 1)),
         open_below=lo is None or bool(np.any(bright[:EDGE_ZONE_ROWS])),
         open_above=hi is None or bool(np.any(bright[-EDGE_ZONE_ROWS:])),
+        lost_below=lo is None,
+        lost_above=hi is None,
     )
 
 
-def _reaches_ccd_edge(envelope: _Envelope, first_row: int | None, ny: int) -> bool:
-    """Whether the charge may have reached the first or last row of the CCD."""
+def _reaches_ccd_edge(envelope: _Envelope, first_row: int | None, ny: int) -> tuple[bool, bool]:
+    """Whether the charge may have reached the first, and the last, row of the CCD."""
     if first_row is None:
-        return False
+        return False, False
     below = first_row <= 1 and (envelope.open_below or envelope.lo == 0)
     above = first_row + ny - 1 >= TESS_CCD_ROWS and (envelope.open_above or envelope.hi == ny - 1)
-    return below or above
+    return below, above
 
 
-def _is_pinned(median_total: np.ndarray, levels: _Levels, scatter_over_photon: float) -> bool:
-    """Whether a column that loses charge is full from top to bottom, and so has no signal.
+class _Column(NamedTuple):
+    """A saturated column: its rows, and the ends where charge may leave the stamp or CCD."""
 
-    ``median_total`` is the median flux in every row of the column. An unknown photon noise
-    (``scatter_over_photon`` is NaN) does not count against the column.
+    envelope: _Envelope
+    #: The envelopes found in the first and the second half of the light curve.
+    time_halves: tuple[_Envelope, _Envelope]
+    open_below: bool
+    open_above: bool
+    ccd_edge: bool
+    #: Class ``"EDGE"``: open at an end, or not saturated in both halves of the light curve.
+    at_edge: bool
+    #: The trail runs off that end. If it only ends near the edge, all its charge is on the stamp.
+    lost_below: bool
+    lost_above: bool
+
+
+def _look_at_column(images: _Images, col: int, levels: _Levels, first_row: int | None) -> _Column:
+    """Find the rows of a saturated column, and which of its ends are open."""
+    envelope = _envelope(images.high[:, col], levels)
+    assert envelope is not None
+    in_halves = [_envelope(high[:, col], levels) for high in images.high_halves]
+    if not in_halves:  # too few cadences to split
+        in_halves = [envelope, envelope]
+    found = [envelope, *(e for e in in_halves if e is not None)]
+    ccd_below, ccd_above = _reaches_ccd_edge(envelope, first_row, images.high.shape[0])
+    # A column that saturates in only one half is changing too much to be called contained.
+    contained = all(e is not None and e.contained for e in (envelope, *in_halves))
+    # A stamp may go on past the last CCD row; the rows there cannot show that a trail ended.
+    n_on_ccd = None if first_row is None else TESS_CCD_ROWS - first_row + 1
+    on_ccd = [_envelope(h[:n_on_ccd, col], levels) for h in (images.high, *images.high_halves)]
+    return _Column(
+        envelope=envelope,
+        time_halves=tuple(envelope if e is None else e for e in in_halves),
+        open_below=ccd_below or any(e.open_below for e in found),
+        open_above=ccd_above or any(e.open_above for e in found),
+        ccd_edge=ccd_below or ccd_above,
+        at_edge=ccd_below or ccd_above or not contained,
+        lost_below=any(e.lost_below for e in on_ccd if e is not None),
+        lost_above=any(e.lost_above for e in on_ccd if e is not None),
+    )
+
+
+# ------------------------------------------------------------ columns that run off one end
+
+
+def _star_row(columns: Iterable[_Column]) -> int | None:
+    """The reference row where the star is, or ``None`` if no column tells it.
+
+    Only columns that run off neither end can tell.
+
+    Short columns are used: the middle of a long trail drifts away from the star.
     """
-    full = bool(np.all(median_total >= levels.saturated))
-    return full or scatter_over_photon < 1.0
+    runs = [
+        c.envelope
+        for c in columns
+        if not (c.lost_below or c.lost_above) and c.envelope.n_runs == 1
+    ]
+    runs.sort(key=lambda e: e.core_hi - e.core_lo)  # shortest first
+    middles = [0.5 * (e.core_lo + e.core_hi) for e in runs[:STAR_ROW_COLUMNS]]
+    return int(round(float(np.median(middles)))) if middles else None
+
+
+def _response(whole: np.ndarray, half: np.ndarray, row_offset: np.ndarray | None) -> float:
+    """By what fraction ``half`` brightens when the ``whole`` column brightens by one.
+
+    The slope of a straight-line fit of ``half`` to ``whole``, each divided by its mean. The
+    star's motion along the column (``row_offset``) moves charge between the halves, so it is
+    fitted too. NaN if there are too few cadences.
+    """
+    if row_offset is None or not np.any(np.isfinite(row_offset)):
+        row_offset = np.zeros_like(whole)  # nothing known about the motion
+    centre, sigma = _median_and_mad(whole)
+    use = np.isfinite(half) & np.isfinite(row_offset)
+    use &= np.abs(whole - centre) <= RESPONSE_CLIP_SIGMA * sigma
+    if np.sum(use) < 4:  # one more than the number of terms fitted
+        return float("nan")
+    motion = row_offset[use] - np.median(row_offset[use])
+    terms = np.column_stack([np.ones(motion.size), whole[use] / np.mean(whole[use]), motion])
+    fitted = np.linalg.lstsq(terms, half[use] / np.mean(half[use]), rcond=None)
+    return float(fitted[0][1])
+
+
+def _half_responses(
+    flux: Cube,
+    cadences: np.ndarray,
+    col: int,
+    envelope: _Envelope,
+    star_row: int,
+    whole: np.ndarray,
+    row_offset: np.ndarray | None,
+) -> tuple[float, float] | None:
+    """:func:`_response` of the rows below and above the star's row (which is in both).
+
+    ``None`` if the column cannot tell: it is short, or does not reach the star's row.
+    """
+    rows = envelope.core_hi - envelope.core_lo + 1
+    if rows < RESPONSE_MIN_ROWS or not envelope.core_lo <= star_row <= envelope.core_hi:
+        return None
+    lower = _row_sum(flux, cadences, col, envelope.lo, star_row)
+    upper = _row_sum(flux, cadences, col, star_row, envelope.hi)
+    pair = _response(whole, lower, row_offset), _response(whole, upper, row_offset)
+    return pair if np.all(np.isfinite(pair)) else None
+
+
+def _from_star_row(
+    envelope: _Envelope, open_below: bool, star_row: int, responses: list[tuple[float, float]]
+) -> _Envelope:
+    """The rows to sum of a column that runs off one end: from the star's row to the other end.
+
+    ``responses`` are those of the lower and upper half of the long contained columns. A half
+    that responds by ``r`` times the change of its whole column needs the factor ``1/r``. It is
+    applied by leaving out ``1 - r`` of the rows at the star's end: they are full in every
+    cadence, so the mean falls by the factor ``r`` and the change stays (``r > 1`` adds rows).
+    """
+    kept = 1 if open_below else 0  # the half on the stamp: 0 is below the star's row, 1 above
+    measured = [pair[kept] for pair in responses] or [TYPICAL_RESPONSES[kept]]
+    response = float(np.clip(np.median(measured), *RESPONSE_LIMITS))
+    end = envelope.core_hi if open_below else envelope.core_lo
+    # The factor 1/r, in whole rows. (end - star_row) has a sign, so r < 1 shortens the sum.
+    start = star_row + round((1.0 - response) * (end - star_row))
+    start = int(np.clip(start, envelope.core_lo, envelope.core_hi))
+    return envelope._replace(lo=start) if open_below else envelope._replace(hi=start)
 
 
 # --------------------------------------------------------------------- the sum of a column
@@ -569,8 +717,7 @@ def build_superpixel_units(
         full_well_rate: Overrides the full-well rate of a pixel (e-/s).
         pos_corr: Pointing offsets along columns and rows.
         pixel_quality_2d: :class:`~halophot.PixelQuality` bits of every pixel.
-        use_edge_columns: Also sum the columns that lose charge at the edge
-            (``superpixels="all"``).
+        use_edge_columns: Also sum the ``"EDGE"`` columns (``superpixels="all"``).
 
     Returns:
         The report; the halo pixels without the offered columns; and two masks of cadences to
@@ -611,22 +758,25 @@ def build_superpixel_units(
     consecutive = _consecutive(_times_of(tpf_obj, good, n_cad, dt_days))
     pointing = [at_cadences(p, good, n_cad) for p in pos_corr]
 
+    columns = {
+        col: _look_at_column(images, col, levels, first_row)
+        for col in _target_columns(images.high >= levels.saturated, images.median_net).tolist()
+    }
+    star_row = _star_row(columns.values()) if use_edge_columns else None
+    responses: list[tuple[float, float]] = []  # of the halves of the long contained columns
+
     units: list[SuperpixelUnit] = []
     not_finite, not_valid = np.zeros(good.size, dtype=bool), np.zeros(good.size, dtype=bool)
-    for col in _target_columns(images.high >= levels.saturated, images.median_net).tolist():
-        envelope = _envelope(images.high[:, col], levels)
-        assert envelope is not None
-        in_halves = [_envelope(high[:, col], levels) for high in images.high_halves]
-        if not in_halves:
-            in_halves = [envelope, envelope]
-        # A column that saturates in only one half is changing too much to be offered.
-        contained = all(e is not None and e.contained for e in (envelope, *in_halves))
-        halves = tuple(envelope if e is None else e for e in in_halves)
-        ccd_edge = _reaches_ccd_edge(envelope, first_row, ny)
-        at_edge = ccd_edge or not contained
+    # Columns that run off an end come last: their rows depend on what the others show.
+    for col in sorted(columns, key=lambda c: columns[c].lost_below or columns[c].lost_above):
+        envelope, time_halves, _, _, ccd_edge, at_edge, lost_below, lost_above = columns[col]
         lossy = use_edge_columns and at_edge  # summed although some charge may be lost
+        cut = lossy and lost_below != lost_above and star_row is not None
+        if cut:
+            envelope = _from_star_row(envelope, lost_below, star_row, responses)
+            time_halves = (envelope, envelope)  # one fixed range of rows
 
-        whole, other = _column_sums(pixels, good, col, envelope, halves, levels)
+        whole, other = _column_sums(pixels, good, col, envelope, time_halves, levels)
         if lossy:  # charge may be lost in any cadence, so every finite sum is used
             whole, other = (x._replace(valid=x.finite) for x in (whole, other))
         valid = whole.valid if lossy else whole.valid & other.valid
@@ -641,8 +791,10 @@ def build_superpixel_units(
         # The first rule that applies is the one reported.
         rules = {
             "ccd_edge": ccd_edge and not lossy,
-            "edge": not contained and not lossy,
-            "pinned": lossy and _is_pinned(images.median_total[:, col], levels, over_photon),
+            "edge": at_edge and not lossy,
+            "both_ends": lossy and lost_below and lost_above,
+            "pinned": lossy and over_photon < 1.0,  # no signal
+            "no_star_row": lossy and star_row is None and (lost_below or lost_above),
             "multiple_runs": envelope.n_runs > 1,
             "pixel_quality": bool(np.any(flagged[envelope.lo : envelope.hi + 1, col])),
             "too_few_finite_cadences": np.mean(whole.finite) < MIN_FINITE_CADENCE_FRACTION,
@@ -655,6 +807,11 @@ def build_superpixel_units(
             halo[:, col] = False
             not_finite |= ~whole.finite
             not_valid |= whole.finite & ~valid
+        # A long column with all its trail shows how the two halves respond.
+        if not reason and not (lost_below or lost_above) and star_row is not None:
+            pair = _half_responses(flux, good, col, envelope, star_row, whole.flux, pointing[1])
+            if pair is not None:
+                responses.append(pair)
 
         raw, fast = zip(
             *(_pointing_correlations(series, p, dt_days) for p in pointing), strict=True
@@ -690,9 +847,11 @@ def build_superpixel_units(
                 pos_corr2_r_raw=raw[1],
                 pos_corr1_r_hp=fast[0],
                 pos_corr2_r_hp=fast[1],
+                from_star_row=cut,
                 **errors,
             )
         )
+    units.sort(key=lambda unit: unit.col)
 
     several = [unit.col for unit in units if unit.drop_reason == "multiple_runs"]
     if several:
@@ -700,11 +859,6 @@ def build_superpixel_units(
 
     offered = [unit for unit in units if unit.offered]
     n_lossy = sum(unit.classification == "EDGE" for unit in offered)
-    if n_lossy:
-        warn_user(
-            f"{n_lossy} saturated column(s) may lose charge at the edge of the stamp or CCD, "
-            "so treat amplitudes as lower limits."
-        )
 
     invalid, glitch = np.zeros(n_cad, dtype=bool), np.zeros(n_cad, dtype=bool)
     # A cadence is lost if a sum is not finite (glitch) or charge may have left it (invalid).
@@ -736,8 +890,8 @@ def build_superpixel_units(
         edge_flux_fraction=float(sum(max(u.flux_fraction, 0.0) for u in left_out)),
         halo_flux_fraction=halo_flux / stamp_flux if stamp_flux > 0.0 else 0.0,
     )
-    if n_lossy:  # a column that loses charge has a gain below 1, by an unknown amount
-        report = dataclasses.replace(report, assumed_gain=float("nan"), gain_method="lower_limit")
+    if any(unit.from_star_row for unit in offered):
+        report = dataclasses.replace(report, gain_method="assumed_star_row")
     return report, halo, invalid, glitch
 
 
@@ -763,12 +917,16 @@ def unit_series(
 ) -> Iterator[np.ndarray]:
     """The column sum of each unit in the given cadences."""
     for unit in units:
-        rows = np.arange(unit.row_lo, unit.row_hi + 1)
-        cols = np.full(rows.size, unit.col)
-        total = np.empty(cadences.size)
-        for where, values in flux.blocks(cadences, rows, cols, BLOCK):
-            total[where] = np.sum(values, axis=1)
-        yield total
+        yield _row_sum(flux, cadences, unit.col, unit.row_lo, unit.row_hi)
+
+
+def _row_sum(flux: Cube, cadences: np.ndarray, col: int, lo: int, hi: int) -> np.ndarray:
+    """The sum of the rows ``lo`` to ``hi`` (included) of one column, in the given cadences."""
+    rows = np.arange(lo, hi + 1)
+    total = np.empty(cadences.size)
+    for where, values in flux.blocks(cadences, rows, np.full(rows.size, col), BLOCK):
+        total[where] = np.sum(values, axis=1)
+    return total
 
 
 # ----------------------------------------------------------------------------- the solver
@@ -916,6 +1074,20 @@ def _out_of_sample_scatter(
     return scatter[0], scatter[1]
 
 
+def _gain_error(units: list[SuperpixelUnit]) -> float:
+    """The error of the gain from the columns summed from the star's row (NaN if none), warned."""
+    cut = [unit for unit in units if unit.offered and unit.from_star_row]
+    if not cut:
+        return float("nan")
+    error = GAIN_ERROR_PER_SHARE * sum(abs(unit.flux_contribution) for unit in cut)
+    warn_user(
+        f"Column(s) {[unit.col for unit in cut]} run off the edge of the stamp or CCD, so each is "
+        "summed from the star's row to the end that is on the stamp. Amplitudes have an extra "
+        f"error of about {100.0 * error:.2g}% (one sigma) from this (SPGAINER)."
+    )
+    return error
+
+
 def finalize_superpixel_report(
     report: SuperpixelReport,
     *,
@@ -962,6 +1134,7 @@ def finalize_superpixel_report(
     return dataclasses.replace(
         report,
         units=tuple(units),
+        gain_error=_gain_error(units),
         n_halo_pixels=int(halo.shape[0]),
         halo_flux_fraction=halo_flux / report.stamp_flux_e_per_s
         if report.stamp_flux_e_per_s > 0.0
