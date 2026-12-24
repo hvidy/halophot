@@ -28,6 +28,7 @@ lc.to_fits("star_halo_lc.fits", overwrite=True)
 - If `"contained"` shows no clear oscillations, try `"all"`. Its amplitudes have an extra error of a few per cent (header `SPGAINER`).
 - If a warning says that the step limit `maxiter` was reached, run again with a larger one than the default and compare the two light curves.
 - Report amplitudes from saturated columns with an error of about 10 %. Frequencies are not affected.
+- `sigclip=True` only marks outliers. Drop them before a power spectrum: `lc = lc[lc["inlier_mask"]]`.
 - When you report a result, name the reduction: `superpixels`, `sigclip`, solver and any other option you set.
 
 ### Do not

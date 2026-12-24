@@ -31,7 +31,7 @@ Apart from that, no option is better for every star. Change one at a time and co
 
 ## Outliers
 
-`sigclip=True` leaves isolated spikes out when the weights are chosen. The spikes stay in the light curve, and `lc["inlier_mask"]` is `False` for them. It is off by default in Python and on by default on the [command line](cli.md). It cannot be used with `solver="lp"`.
+`sigclip=True` leaves isolated spikes out when the weights are chosen. The spikes stay in the light curve, and `lc["inlier_mask"]` is `False` for them. Drop them before you compute a power spectrum: `lc = lc[lc["inlier_mask"]]`. In two tests, keeping them raised the noise power by about a third. It is off by default in Python and on by default on the [command line](cli.md). It cannot be used with `solver="lp"`.
 
 ## Contained-column mode
 
