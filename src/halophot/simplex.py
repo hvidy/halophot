@@ -1,14 +1,12 @@
-"""Direct symmetric softmax parameterization for physical simplex weights.
+"""Pixel weights that are never negative and add up to 1, written as a softmax.
 
-Physical aperture weights ``w in Delta^{M-1}`` (``w_i >= 0``, ``sum_i w_i = 1``)
-are parameterized directly via zero-mean logits::
+The solver works with free numbers, the *logits*, one for each pixel::
 
     u = logits - mean(logits)
-    w = jax.nn.softmax(u)
+    w = exp(u) / sum(exp(u))        # jax.nn.softmax(u)
 
-This removes the softmax translation gauge symmetrically, starts uniformly at
-``logits = 0``, and works seamlessly even when individual outer-halo pixels
-have negative background-subtracted mean flux.
+Whatever the logits are, the weights are positive and add up to 1, so the solver needs no
+constraints. Logits of zero give every pixel the same weight.
 """
 
 from __future__ import annotations
@@ -27,10 +25,11 @@ __all__ = [
 
 
 def logits_to_weights(logits: jax.Array | np.ndarray) -> jax.Array:
-    """Map unconstrained logits ``(..., M)`` to physical simplex weights ``w in Delta^{M-1}``."""
+    """Turn logits ``(..., M)`` into weights that are positive and add up to 1."""
     x = jnp.asarray(logits)
     if x.ndim < 1 or x.shape[-1] < 1:
         raise ValueError(f"logits must have shape (..., M) with M >= 1, got {x.shape}.")
+    # Adding a constant to all logits does not change the weights, so fix their mean at zero.
     u = x - jnp.mean(x, axis=-1, keepdims=True)
     return jax.nn.softmax(u, axis=-1)
 
@@ -38,15 +37,21 @@ def logits_to_weights(logits: jax.Array | np.ndarray) -> jax.Array:
 def weights_to_logits(
     weights: jax.Array | np.ndarray,
     *,
-    floor: float = 1e-15,
+    floor: float = 1e-300,
 ) -> jax.Array:
-    """Map physical simplex weights ``w in Delta^{M-1}`` to zero-mean logits."""
+    """The logits, with mean zero, that give these weights (the inverse of softmax)."""
     w = jnp.asarray(weights)
     if w.ndim < 1 or w.shape[-1] < 1:
         raise ValueError(f"weights must have shape (..., M) with M >= 1, got {w.shape}.")
     w_pos = jnp.maximum(w, 0.0)
-    w_norm = w_pos / jnp.maximum(jnp.sum(w_pos, axis=-1, keepdims=True), jnp.finfo(w.dtype).tiny)
-    log_w = jnp.log(jnp.maximum(w_norm, floor))
+    w_norm = w_pos / jnp.maximum(
+        jnp.sum(w_pos, axis=-1, keepdims=True), jnp.finfo(w_pos.dtype).tiny
+    )
+    # A weight of exactly zero would need a logit of minus infinity.
+    eff_floor = jnp.maximum(
+        jnp.asarray(floor, dtype=w_norm.dtype), jnp.finfo(w_norm.dtype).tiny
+    )
+    log_w = jnp.log(jnp.maximum(w_norm, eff_floor))
     return log_w - jnp.mean(log_w, axis=-1, keepdims=True)
 
 
@@ -55,11 +60,10 @@ def initial_logits(
     mean_pixel_flux: jax.Array | np.ndarray,
     w_init: jax.Array | np.ndarray | None = None,
 ) -> jax.Array:
-    """Return starting zero-mean logits (uniform ``0`` unless ``w_init`` is supplied).
+    """The logits to start from: those of ``w_init``, else the same weight for every pixel.
 
-    When ``w_init`` is omitted and mixed-sign sky pixels pull the uniform mean
-    aperture flux ``<= 0``, initializes uniformly across positive-mean pixels so
-    the starting light curve has strictly positive mean.
+    If the plain sum of all pixels has no positive mean flux (the sky was subtracted), only
+    the pixels with a positive mean share the weight.
     """
     p_bar = np.asarray(mean_pixel_flux, dtype=np.float64)
     if p_bar.ndim != 1 or p_bar.shape[0] < 1:

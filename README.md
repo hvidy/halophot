@@ -1,4 +1,5 @@
 # halophot
+
 [![CI](https://github.com/hvidy/halophot/actions/workflows/github-workflow.yml/badge.svg)](https://github.com/hvidy/halophot/actions/workflows/github-workflow.yml)
 [![Licence](https://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![arXiv](https://img.shields.io/badge/arXiv-1708.07462-blue.svg?style=flat)](https://arxiv.org/abs/1708.07462)
@@ -6,135 +7,89 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2602.22472-blue.svg?style=flat)](https://arxiv.org/abs/2602.22472)
 [![PyPI version](https://badge.fury.io/py/halophot.svg)](https://badge.fury.io/py/halophot)
 
+`halophot` makes light curves of stars so bright that they saturate the *Kepler*, *K2* or *TESS* detector. The saturated pixels at the centre are useless, so it adds up the faint halo of light around them. It chooses how much each pixel counts so that the light curve is as smooth as possible: the star's own changes survive, and the effects of the telescope moving are suppressed.
+
+![Three panels for Aldebaran: the saturated pixels, the weight halophot gives each pixel, and the resulting light curve](docs/images/aldebaran-halo.png)
+
+*Aldebaran in K2, from the [tutorial](docs/notebooks/aldebaran.ipynb): the pixels (saturated columns in pale yellow), the weight of each pixel (grey: not used; yellow: most), and the light curve.*
+
+## Do you need it?
+
+It is step 3 of four: [`mundey`](https://github.com/hvidy/mundey) (calibrate the pixels), then [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky), then **`halophot`** (light curve), then [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum).
+
+- *Kepler* and *K2* stars brighter than about *Kp* = 6, and *TESS* stars brighter than about *T* = 4: yes.
+- *K2* data: `halophot` is the only one of the first three steps that you need.
+- The brightest *TESS* stars: also run `mundey` and `tessbkgd` first ([guide](docs/bright-tess-star.md)).
+- Fainter stars: start with the ordinary light curves that `lightkurve` downloads. You probably do not need `halophot`.
+
+## Install
+
+Use Python 3.12, and install from GitHub:
+
+```bash
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
+```
+
+Do **not** run `pip install halophot`: that gets the old version 1 from PyPI (last release 0.7.6.1), which does not have the function below. [Installation](docs/install.md) covers all four packages.
+
+## Your first light curve
+
+This uses public *K2* data of Aldebaran. It downloads the pixels, makes the light curve, plots it and saves it. It takes about two minutes.
+
+<!-- notest -->
+```python
+import lightkurve as lk
+import matplotlib.pyplot as plt
+import halophot
+
+search = lk.search_targetpixelfile("EPIC 200173843", mission="K2", campaign=13)
+tpf = search.download()
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)   # ignore outliers
+halophot.plot_diagnostics(lc, tpf)
+plt.show()
+lc.to_fits("aldebaran_halo_lc.fits", overwrite=True)
+```
+
+`lc` is a `lightkurve` light curve, so everything in `lightkurve` works on it. The [five-step tutorial](docs/notebooks/aldebaran.ipynb) goes through this slowly, with every figure explained.
+
+For a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](docs/bright-tess-star.md). No data yet? Try [a made-up star in a plain array](docs/choosing-options.md#your-own-array).
+
+## Is the result good?
+
+Look at the figure from `plot_diagnostics` before you use a light curve.
+
+| | Good | Bad |
+|---|---|---|
+| Map of weights | Spread over many pixels around an empty centre | Piled on a few pixels, often at the edge |
+| Light curve | Varies smoothly, or like the star should | Jumps, ramps or a sawtooth that follows the spacecraft |
+| Power spectrum | Peaks that survive a change of options | Peaks at the telescope's own frequencies (47 µHz and its multiples in *K2*) |
+| Warnings | Read and understood | A warning that the solver "failed": do not use the light curve |
+
+`maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two. There is a longer [checklist](docs/choosing-options.md#what-to-check-before-you-trust-a-light-curve).
+
+## More
+
+- [Tutorial](docs/notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data
+- [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`, then `sippy`
+- [Which options should I use?](docs/choosing-options.md)
+- [Installation](docs/install.md), [command line](docs/cli.md) (`halo`), [migrating from v1](docs/migrating.md)
+
+API and technical reference:
+
+- [API reference](docs/api.md)
+- [Solvers and diagnostics](docs/solvers.md)
+- [Saturated columns (superpixels)](docs/superpixels.md)
+- [Pixel selection (eligibility)](docs/eligibility.md)
+- [Outputs](docs/outputs.md)
+- [Custom objectives](docs/objectives.md)
+- [HPC](docs/hpc.md)
+- [How halophot works inside](docs/how-it-works.md)
+
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
+
 ## Contributors
 
 Tim White, Benjamin Pope, Jonatan Rudrasingam
-
-## Installation
-
-Simply run
-
-```bash
-pip install halophot
-```
-
-or clone this repository, enter the directory, and run
-
-```bash
-pip install -e .
-```
-
-## K2 and TESS Halo Photometry
-
-This package implements Total Variation (TV) halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars in JAX.
-
-We minimize an objective (by default 1st-order smooth Charbonnier total variation) of a normalized light curve formed as a non-negative weighted sum of unsaturated halo pixels, $w \in \Delta^{M-1}$ ($w_i \ge 0$, $\sum_i w_i = 1$), parameterized directly via symmetric zero-mean softmax logits. This removes pointing-jitter and scattered-light systematics cleanly for *Kepler* targets brighter than $K_p \sim 6$ and saturated *TESS* targets brighter than $T \sim 4$.
-
-## Basic usage
-
-### Extracting a halo light curve
-
-`halophot.extract_halo_lightcurve` accepts a `lightkurve.TargetPixelFile`, a FITS path, or a raw 3D `(N_cad, ny, nx)` NumPy array, and returns a `HaloLightCurve` (`KeplerLightCurve` / `TessLightCurve` subclass) whose `.to_fits()` preserves all `HALOCVER = 1` extensions (`WEIGHTMAP`, `WEIGHTMAP_ERR`, `SPLIT_TIMES`, `SEGMENT_SCALES`, `POS_CORR1`/`POS_CORR2`):
-
-```python
-import lightkurve as lk
-import halophot
-
-tpf = lk.read("tess...-s_tp.fits")
-lc = halophot.extract_halo_lightcurve(
-    tpf,
-    sigclip=True,
-    compute_uncertainty=True,
-)
-
-# Inspect stamp, weightmap, light curve (with sigclip outliers), and periodogram
-fig = halophot.plot_diagnostics(lc, tpf)
-
-# Lossless HALOCVER=1 FITS serialization (both lc.to_fits and halophot.write_fits work)
-lc.to_fits("target_halo_lc.fits", overwrite=True)
-
-lc_reloaded = lk.read("target_halo_lc.fits")
-wmap = halophot.read_weightmap("target_halo_lc.fits")
-```
-
-For array-only workflows (without `lightkurve` or `matplotlib`), call `halophot.optimise_halo(pixels, times)` directly on a 2D `(M, N)` pixel array.
-
-### Writing and testing custom JAX objective functions
-
-Every built-in objective lives in [`src/halophot/objectives.py`](src/halophot/objectives.py) (`OBJECTIVES`: `"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"`, `"owl"`). You can pass **any JAX function** directly to `optimise_halo(..., objective=my_fn)` or `extract_halo_lightcurve(..., objective=my_fn)` with zero edits to `halophot` internals. Parameter names are inspected once before JIT so all three styles work out of the box:
-
-```python
-import jax.numpy as jnp
-import halophot
-
-# 1. Minimal 1-argument objective: unit-mean 1D light curve on valid cadences
-def huber_tv(flux):
-    diffs = jnp.diff(flux)
-    return jnp.mean(jnp.sqrt(diffs**2 + 1e-8))
-
-lc = halophot.extract_halo_lightcurve(tpf, objective=huber_tv)
-
-# 2. Gap-safe 2-argument objective: receives boolean step_mask of shape (N - lag,)
-def gap_safe_l2(flux, step_mask):
-    diffs = jnp.diff(flux)
-    return jnp.sum(jnp.where(step_mask, diffs**2, 0.0)) / jnp.sum(step_mask)
-
-fit = halophot.optimise_halo(pixels, times, objective=gap_safe_l2)
-
-# 3. Keyword-aware objective: request any subset of
-#    (flux, *, step_mask, weights, pixels, times, dt_nom, lag)
-def entropy_regularized_tv(flux, *, step_mask, weights):
-    diffs = jnp.diff(flux)
-    tv = jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-    entropy_pen = 1e-4 * jnp.sum(weights * jnp.log(jnp.maximum(weights, 1e-12)))
-    return tv + entropy_pen
-
-fit = halophot.optimise_halo(pixels, times, objective=entropy_regularized_tv)
-
-# 4. Register globally by name so it can be reused across scripts
-@halophot.register_objective("my_tv")
-def my_tv(flux, step_mask):
-    diffs = jnp.diff(flux)
-    return jnp.sum(jnp.where(step_mask, jnp.sqrt(diffs**2 + 1e-10), 0.0)) / jnp.sum(step_mask)
-
-lc = halophot.extract_halo_lightcurve(tpf, objective="my_tv")
-```
-
-### Key features
-
-- **Direct Physical Simplex Core**: Zero-mean softmax logits (`w = softmax(u - mean(u))`) optimized in locally scoped `float64` via `optax.lbfgs` + zoom line search without mutating global `jax_enable_x64`.
-- **Scale-Invariant Smooth L1 & $\mathcal{O}(N)$ `tv_exp`**: Cancellation-free Charbonnier smoothing scales dynamically to `eps_eff = epsilon * median(|df_init|)` across `0.1 ppm` to `10%` targets, strictly masks spacecraft downlink gaps, and evaluates multi-lag `tv_exp` via `jax.lax.scan` in `< 10 MB` RAM.
-- **Unified Coherent `flux_err` & Low-RAM 20-s Processing**: Keeps 3D TPF arrays as `float32` views (`< 2 GiB` host RAM on 20-s *TESS* sectors), excludes `PIXEL_QUALITY` bad pixels, flags `sigclip` outliers in `lc["inlier_mask"]` without discarding astrophysical eclipses, and propagates uncorrelated pixel noise, exact WLS oblique `SMEAR_ERR`, and `BKG_CHOL` / `BKG_BASIS` covariance without double-counting.
-- **HPC Templates**: Root-mapped Apptainer (`halo.sif` via `hpc/virgil_halophot.def` and `hpc/build_halo_sif.sbatch`) and CPU/A100 Slurm templates (`hpc/halophot_survey_cpu.sbatch`, `hpc/halophot_survey_gpu.sbatch`) for Swinburne Ngarrgu Tindebeek (`tooarrana` / `trevor`) are provided in `hpc/`.
-
-### Command-line usage
-
-Call `halo` from the command line as, e.g.
-
-```bash
-halo ktwo200007768-c04_lpd-targ.fits --data-dir /path/to/data/directory/ --name Atlas -c 4 --do-plot
-```
-
-Add `--hlsp-fits` (and `--offline --cache-dir "$SCRATCH/.cache/tess_bright"` on HPC clusters; `--strict-hpc` is enabled by default in the CLI and can be relaxed with `--no-strict-hpc`) to emit `HALOCVER = 1` FITS files with `WEIGHTMAP` extensions.
-
-### Swinburne NT / OzSTAR HPC usage
-
-1. **Build the single-inode `halo.sif` container on `trevor`** (internet access required):
-   ```bash
-   mkdir -p "$SCRATCH/logs"
-   sbatch hpc/build_halo_sif.sbatch
-   # For pre-tag branch or commit builds:
-   # MUNDEY_REF=dev TESSBKGD_REF=dev HALOPHOT_REF=dev sbatch hpc/build_halo_sif.sbatch
-   ```
-2. **Run CPU array or A100 GPU survey jobs on `tooarrana`**:
-   ```bash
-   mkdir -p "$SCRATCH/logs"
-   sbatch hpc/halophot_survey_cpu.sbatch
-   sbatch hpc/halophot_survey_gpu.sbatch
-   # Full 3-package pass (mundey -> tessbkgd -> halophot) after Stage-1 `mundey prefetch`:
-   sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_cpu.sbatch
-   sbatch --export=ALL,PIPELINE_MODE=full_e2e hpc/halophot_survey_gpu.sbatch
-   ```
 
 ## Licence
 

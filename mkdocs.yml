@@ -1,16 +1,56 @@
 site_name: halophot
 nav:
-    - Home: index.md
-    - 'Examples':
-        - aldebaran: notebooks/aldebaran.ipynb
+    - Guide:
+        - Home: index.md
+        - Installation: install.md
+        - 'Tutorial: Aldebaran': notebooks/aldebaran.ipynb
+        - 'Very bright TESS stars':
+            - 'Start to finish': bright-tess-star.md
+            - 'Details and troubleshooting': bright-tess-star-details.md
+        - 'Which options should I use?': choosing-options.md
+        - 'Command line': cli.md
+        - 'Migrating from v1': migrating.md
+    - 'API and technical reference':
+        - 'API reference': api.md
+        - 'Solvers and diagnostics': solvers.md
+        - 'Saturated columns (superpixels)': superpixels.md
+        - 'Pixel selection (eligibility)': eligibility.md
+        - Outputs: outputs.md
+        - 'Custom objectives': objectives.md
+        - HPC: hpc.md
+        - 'How halophot works inside': how-it-works.md
 
 theme:
   name: material
+  icon:
+    logo: material/white-balance-sunny
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: amber
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.footer
+    - navigation.top
+    - toc.follow
 
 repo_url: https://github.com/hvidy/halophot
 plugins:
   - search
-  - mkdocs-jupyter
+  - mkdocs-jupyter:
+      markdown_cell_processor: mkdocs
   - mkdocstrings:
       default_handler: python
       handlers:
@@ -18,3 +58,24 @@ plugins:
           options:
             docstring_style: "numpy"
             show_source: false
+            force_inspection: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.arithmatex:
+      generic: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js

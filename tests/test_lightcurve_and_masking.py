@@ -16,9 +16,11 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
 from astropy.wcs import WCS
+from erfa import ErfaWarning
 
 import halophot
-from halophot import cli
+from _no_halo_floor import build_halo_masks, extract_halo_lightcurve
+from halophot import catalogue, cli, noise
 from halophot._contract import (
     HALOCVER,
     BkgCovariance,
@@ -28,18 +30,20 @@ from halophot._contract import (
     read_split_times,
     write_lightcurve_fits,
 )
+from halophot.config import MaskConfig
 from halophot.lightcurve import (
     column_orthogonal_smear_weights,
     compute_coherent_flux_err,
-    extract_halo_lightcurve,
 )
 from halophot.masking import (
     KEPLER_SAT_RATE_E_PER_S,
+    LEGACY_EXCLUDE_QUALITY,
     TESS_SAT_RATE_E_PER_S,
-    build_halo_masks,
     mask_background_stars,
     remove_stars,
 )
+from halophot.segments import _saturation_level
+from halophot.stamp import read_stamp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EPIC_FITS = REPO_ROOT / "EPIC_211309989_mast.fits"
@@ -274,6 +278,7 @@ def test_2d_bleed_dilation_and_pixel_quality_disjointness() -> None:
         thresh=0.8,
         bleed_dilation=(3, 3),
         min_snr=5.0,
+        exclude_quality=LEGACY_EXCLUDE_QUALITY,  # STRAP_COL is fatal only when asked for
     )
     # Full 3x3 block around (3, 3) must be masked (both vertical bleed AND horizontal undershoot!)
     assert int(np.sum(res.saturated_mask)) == 9
@@ -287,6 +292,19 @@ def test_2d_bleed_dilation_and_pixel_quality_disjointness() -> None:
     assert not res.pixel_mask[6, 6]
     assert not res.pixel_mask[6, 1]
     assert not res.pixel_mask[5, 5]
+
+    # By default STRAP_COL is no longer fatal: the strap column is eligible again, the rest unchanged.
+    res_default = build_halo_masks(
+        flux,
+        flux_err=flux_err,
+        pixel_quality=pq,
+        thresh=0.8,
+        bleed_dilation=(3, 3),
+        min_snr=5.0,
+    )
+    assert np.all(res_default.pixel_mask[1:, 0] | res_default.saturated_mask[1:, 0])
+    assert np.any(res_default.pixel_mask[:, 0])
+    assert not np.any(res_default.pixel_mask & bkg_used_pixels)
 
     # Verify physical TESS full-well saturation rate (7.5e4 e-/s < 9.0e4 < 1.5e5) when thresh < 0
     assert TESS_SAT_RATE_E_PER_S == pytest.approx(7.5e4)
@@ -434,6 +452,118 @@ def test_monte_carlo_unified_coherent_flux_err_with_smear_projection(bkg_order: 
     assert abs(naive_quad - emp_std_sub) / emp_std_sub > 0.15
 
 
+def test_flux_err_repeats_the_background_fit_once_per_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The smear and overlap terms share one repeat of the background fit in each block."""
+    n_cad, n_rows, n_cols = 10, 4, 5
+    monkeypatch.setattr(noise, "BLOCK", 4)  # so 10 cadences make three blocks
+    repeated: list[slice] = []
+    original = noise._BackgroundFit.block
+
+    def counting(fit: noise._BackgroundFit, where: slice):
+        repeated.append(where)
+        return original(fit, where)
+
+    monkeypatch.setattr(noise._BackgroundFit, "block", counting)
+    weightmap = np.zeros((n_rows, n_cols))
+    weightmap[1:3, 1:3] = 1.0
+    inputs = {
+        "flux_err": np.ones((n_cad, n_rows, n_cols)),
+        "smear_err": np.full((n_cad, n_cols), 0.1),
+        "bkg_cov": BkgCovariance(np.full((n_cad, 1, 1), 0.1), np.ones((1, n_rows, n_cols))),
+        "bg_mask": np.ones((n_rows, n_cols), dtype=bool),  # the weighted pixels were fitted
+    }
+
+    compute_coherent_flux_err(weightmap, **inputs)
+    assert repeated == [slice(0, 4), slice(4, 8), slice(8, 10)]
+
+    # Nothing needs the fit: no smear error, and no weighted pixel among the fitted ones.
+    repeated.clear()
+    compute_coherent_flux_err(
+        weightmap, **{**inputs, "smear_err": None, "bg_mask": weightmap == 0.0}
+    )
+    # Without FLUX_ERR the weights of the fit are unknown, so it cannot be repeated.
+    compute_coherent_flux_err(weightmap, **{**inputs, "flux_err": None})
+    assert repeated == []
+
+
+@pytest.mark.parametrize(
+    "arcsec, mission, other", [(3.98, "Kepler", "TESS"), (21.0, "TESS", "Kepler")]
+)
+def test_without_a_mission_name_the_pixel_scale_picks_the_detector(
+    arcsec: float, mission: str, other: str
+) -> None:
+    """Kepler pixels are 3.98 arcsec and TESS ones 21: the whole selection must follow."""
+    n_cad, ny, nx = 200, 15, 15
+    rng = np.random.default_rng(3)
+    y, x = np.mgrid[:ny, :nx]
+    # The core is above the TESS full well (75 000 e-/s) and below Kepler's (166 000 e-/s).
+    star = 1.2e5 * np.exp(-((x - 7) ** 2 + (y - 7) ** 2) / (2 * 1.5**2))
+    flux = star + rng.normal(0.0, 5.0, (n_cad, ny, nx))
+    # So faint that it counts as sky in 30-minute exposures (Kepler) but not in 2-minute ones.
+    faint = rng.normal(0.0, 5.0, n_cad)
+    flux[:, 0, 0] = faint - np.median(faint) + 2.2
+    wcs = _make_celestial_wcs(ny, nx)
+    wcs.wcs.cdelt = [-arcsec / 3600.0, arcsec / 3600.0]
+    neighbour = wcs.pixel_to_world(12.0, 7.0)
+    catalog = Table({"ra": [neighbour.ra.deg], "dec": [neighbour.dec.deg], "Tmag": [14.0]})
+
+    def pixels(name: str | None) -> np.ndarray:
+        return build_halo_masks(
+            flux,
+            wcs=wcs,
+            target_coord=wcs.pixel_to_world(7.0, 7.0),
+            mission=name,
+            catalog_table=catalog,
+            offline=True,
+            sky_level=100.0,
+        ).pixel_mask
+
+    named = pixels(mission)
+    assert not np.array_equal(named, pixels(other))  # or the test would show nothing
+    np.testing.assert_array_equal(pixels(None), named)
+
+
+def test_file_without_a_mission_name_takes_its_detector_from_the_pixel_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file with Kepler's pixel size and no MISSION is read like one marked Kepler."""
+    flux = np.full((12, 5, 5), 4000.0)  # 1e5 e-/s in all: Kp = 12.8, but it would be T = 7.9
+    removal_mags: list[float] = []  # the magnitude that remove_stars works with
+
+    def no_stars(wcs: WCS, shape: tuple[int, int], *, target_mag: float, **options) -> np.ndarray:
+        removal_mags.append(target_mag)
+        return np.zeros(shape, dtype=bool)
+
+    monkeypatch.setattr(catalogue, "mask_background_stars", no_stars)
+
+    def read(mission: str | None) -> tuple[float | None, float]:
+        """Magnitude and saturation level of the file marked with ``mission``."""
+        path = tmp_path / f"{mission}.fits"
+        _build_synthetic_halocver_tpf_file(
+            path, flux=flux, flux_err=np.ones_like(flux), flux_bkg=np.zeros_like(flux)
+        )
+        with fits.open(path, mode="update") as hdus:
+            hdus[0].header["TELESCOP"] = "Kepler"
+            del hdus[0].header["MISSION"]
+            if mission is not None:
+                hdus[0].header["MISSION"] = mission
+            hdus["APERTURE"].header["CDELT1"] = -3.98 / 3600.0
+            hdus["APERTURE"].header["CDELT2"] = 3.98 / 3600.0
+        tpf = lk.KeplerTargetPixelFile(str(path))
+        stamp = read_stamp(tpf)
+        assert stamp.mission == mission
+        remove_stars(tpf)
+        config = MaskConfig()
+        return stamp.target_mag(config), _saturation_level(stamp, np.arange(12), config)
+
+    kepler = (pytest.approx(12.8, abs=0.05), KEPLER_SAT_RATE_E_PER_S)
+    assert read("Kepler") == kepler
+    assert read(None) == kepler
+    assert removal_mags == [kepler[0]] * 2
+
+
 def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     """Verify WCS contaminant masking with pre-cached catalog_table, target exclusion, and --offline."""
     n_cad, ny, nx = 24, 8, 9
@@ -545,6 +675,30 @@ def test_wcs_star_masking_offline_and_remove_stars(tmp_path: Path) -> None:
     # Bright T=9.5 neighbour at (row=2, col=6) IS masked with a compact TESS PRF disc
     assert bool(pm_mask[2, 6]) is True
     assert int(np.sum(pm_mask)) <= 16
+
+
+def test_split_light_curve_takes_thresh_none_as_the_full_well() -> None:
+    """``thresh=None`` means the detector's full well, as a negative value does."""
+    n_cad = 120
+    times = np.arange(n_cad, dtype=np.float64) * (2.0 / 1440.0)
+    jitter = 0.05 * np.sin(2.0 * np.pi * times / 0.013)
+    side = np.array([[1.0, 1.0, -1.0, -1.0]] * 2)  # the star moves from one half to the other
+    cube = 900.0 * (1.0 + side * jitter[:, None, None])
+    cube += np.random.default_rng(7).normal(0.0, 1.0, cube.shape)
+
+    def extract(thresh: float | None):
+        return extract_halo_lightcurve(
+            cube,
+            times=times,
+            split_times=[float(times[60]) - 1e-4],
+            normalize=False,  # puts the parts on one flux scale, which needs the level
+            thresh=thresh,
+            maxiter=151,
+        )
+
+    none, negative = extract(None), extract(-1.0)
+    np.testing.assert_array_equal(none.flux.value, negative.flux.value)
+    np.testing.assert_array_equal(none.meta["WEIGHTMAP"], negative.meta["WEIGHTMAP"])
 
 
 def test_rectangular_weightmap_splits_centroids_and_bounds(tmp_path: Path) -> None:
@@ -897,7 +1051,7 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
         )
 
     # Default strict_hpc=False warns (never raises) on live query with /fred/ cache path
-    import halophot.masking as hm_mod
+    import halophot.catalogue as hm_mod
 
     orig_resolve = hm_mod.resolve_cache_dir
     monkeypatch.setattr(
@@ -919,12 +1073,20 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
     real_cat = aq_mast.CatalogsClass()
     assert real_cat._cache_location is None
     observed_caches: list[Path] = []
+    observed_criteria: list[dict[str, object]] = []
 
     def _fake_real_query(center: object, *, radius: object, catalog: str = "TIC") -> Table:
         observed_caches.append(Path(real_cat.cache_location))
         return cat
 
+    def _fake_real_criteria(*, coordinates: object, radius: object, catalog: str, **crit: object) -> Table:
+        # Live TIC cones push the sky-limited magnitude cut server-side (never millions of G=20 stars)
+        observed_caches.append(Path(real_cat.cache_location))
+        observed_criteria.append({"catalog": catalog, **crit})
+        return cat
+
     monkeypatch.setattr(real_cat, "query_region", _fake_real_query)
+    monkeypatch.setattr(real_cat, "query_criteria", _fake_real_criteria)
     monkeypatch.setattr(aq_mast, "Catalogs", real_cat)
 
     custom_cache = tmp_path / "aphid_scratch" / "mast_cache"
@@ -940,11 +1102,19 @@ def test_mask_background_stars_cache_dir_forwarding_and_fred_guard(
     assert observed_caches == [custom_cache.resolve()]
     assert real_cat._cache_location is None
     assert bool(live_mask[1, 4]) is True
+    assert len(observed_criteria) == 1 and observed_criteria[0]["catalog"] == "TIC"
+    t_lo, t_hi = observed_criteria[0]["Tmag"]
+    assert t_lo == -5.0 and t_hi == pytest.approx(14.64, abs=0.05)  # TESS 21" zodiacal sky limit
 
     def _boom_query(*args: object, **kwargs: object) -> Table:
         assert Path(real_cat.cache_location) == custom_cache.resolve()
         raise RuntimeError("simulated MAST outage")
 
+    def _criteria_unsupported(**kwargs: object) -> Table:
+        raise ValueError("criteria query not available for this catalogue")
+
+    # query_criteria failures fall back to query_region, whose own errors still propagate
+    monkeypatch.setattr(real_cat, "query_criteria", _criteria_unsupported)
     monkeypatch.setattr(real_cat, "query_region", _boom_query)
     with pytest.raises(RuntimeError, match="simulated MAST outage"):
         mask_background_stars(wcs_2d, (ny, nx), catalog_table=None, offline=False, cache_dir=custom_cache)
@@ -1292,7 +1462,7 @@ def test_fp32_cancellation_floor_and_algol_eclipse_sigclip_preservation(tmp_path
 
 def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path) -> None:
     """Verify [HALO-IO-03], [HALO-IO-04], [HALO-IO-14] on Gaia+Tmag PM, visual binaries, and missing G<3."""
-    from halophot.masking import _propagate_catalogue_coords
+    from halophot.catalogue import _propagate_catalogue_coords
 
     ra_acen, dec_acen = 219.8738, -60.8322
     obs_2023 = Time(2023.3, format="jyear", scale="tdb")
@@ -1339,7 +1509,7 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
                 obs_time=obs_2023,
             )
         assert float(c_obs[0].separation(c_true).arcsec) < 1e-3
-        assert len(caught) == 0
+        assert not any(issubclass(w.category, ErfaWarning) for w in caught)
 
     # TIC table with ID + Tmag + posflag (no Gaia source_id) infers J2000.0
     tbl_tic = Table(
@@ -1396,7 +1566,11 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
             "phot_g_mean_mag": [13.5, 12.5, 13.8],
         }
     )
-    # Integrated flux ~ 2.7e7 e-/s -> estimated Tmag ~ 1.86 -> eff_mag_limit ~ 11.86 (< 12.5, 13.5, 13.8)
+    # Integrated flux ~ 2.7e7 e-/s -> estimated Tmag ~ 1.86, but the faint limit no longer tracks
+    # target_mag + 10: it is set locally from the median e-/s image (5 mag below the local wing,
+    # capped at the 14.64 mag zodiacal sky limit), so the G=13.5 neighbour is never adopted as the
+    # primary. Under this flat 1.2e5 e-/s wing the local limit is 20.44 - 12.70 + 5 = 12.74 mag:
+    # the G=12.5 field star is masked, while the G=13.8 star (0.4% of a pixel) is hidden by the wing.
     flux_sir = np.full((24, ny, nx), 1.2e5, dtype=np.float64)
     sir_path = tmp_path / "sirius_missing_gaia.fits"
     tpf_sir = _build_synthetic_halocver_tpf_file(
@@ -1408,8 +1582,8 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
         dec0=star_a.dec.deg,
     )
     tpf_cleaned = remove_stars(tpf_sir, catalog_table=gaia_no_prim, offline=True)
-    # Neither faint field star (G=12.5/13.8) should be falsely masked against bright primary!
-    assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 2, 2]))
+    assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 7, 7]))  # Target core never self-masked
+    assert np.all(np.isnan(tpf_cleaned.flux.value[:, 2, 2]))
     assert np.all(np.isfinite(tpf_cleaned.flux.value[:, 11, 12]))
     # VizieR TIC (IV/39/tic82: TIC, RAJ2000, DEJ2000, Tmag, Gmag, pmRA, pmDE) must use J2000.0
     tbl_viz_tic = Table(
@@ -1490,13 +1664,13 @@ def test_wcs_epoch_inference_visual_binaries_and_missing_primary(tmp_path: Path)
     assert not np.any(m_mgiant)
 
     # remove_stars on raw 3D K2 array with mission="K2" uses zp=25.3 (not TESS 20.44)
-    from halophot.masking import _estimate_target_mag
+    from halophot.tpf import estimate_target_mag
 
     k2_arr = np.full((10, 5, 5), 4000.0, dtype=np.float64)  # sum = 1e5 -> Kp = 25.3 - 12.5 = 12.8
-    assert _estimate_target_mag(flux=k2_arr, mission="K2") == pytest.approx(12.8, abs=0.05)
-    assert _estimate_target_mag(flux=k2_arr, mission="TESS") == pytest.approx(7.94, abs=0.05)
+    assert estimate_target_mag(flux=k2_arr, mission="K2") == pytest.approx(12.8, abs=0.05)
+    assert estimate_target_mag(flux=k2_arr, mission="TESS") == pytest.approx(7.94, abs=0.05)
 
-    # Integrated count TPF passed to remove_stars converts to e-/s before _estimate_target_mag
+    # Integrated count TPF passed to remove_stars converts to e-/s before estimate_target_mag
     sir_cnt_path = tmp_path / "sirius_counts_remove_stars.fits"
     _build_synthetic_halocver_tpf_file(
         sir_cnt_path,
@@ -1720,7 +1894,7 @@ def test_bkgsub_false_earthshine_saturation_units_and_split_centroids(tmp_path: 
 
 def test_cancelled_pixel_shot_var_fallback_and_time_array_obs_time(tmp_path: Path) -> None:
     """Verify E2E fixes: shot_var fallback on cancelled float32 pixels and 1D Time obs_time."""
-    from halophot.masking import _coerce_obs_time
+    from halophot.catalogue import _coerce_obs_time
 
     # Defect A.1: compute_coherent_flux_err shot_var fallback triggers ONLY when
     # FLUX_ERR^2 - BKG_VAR - SMEAR_ERR^2 <= 4 * ulp_floor, leaving uncancelled pixels exact!
@@ -1927,7 +2101,8 @@ def test_v2_simplify_regressions_halo_lc_smear_nan_sub_min_snr_raw_array_and_plo
     assert dict(mpl.rcParams) == rc_before
 
     # 5b. TESS DEADC=0.792 + CRMITEN=True must use READTIME / (INT_TIME * 2058), NOT (1-DEADC)/(2048*DEADC)!
-    from halophot.lightcurve import _compute_detector_shot_var
+    from halophot.observation import Cube
+    from halophot.shot_noise import shot_noise_variance
 
     tpf_smear_path = tmp_path / "tess_deadc_smear.fits"
     flux_sm = np.full((20, 4, 4), 100.0, dtype=np.float64)
@@ -1949,14 +2124,13 @@ def test_v2_simplify_regressions_halo_lc_smear_nan_sub_min_snr_raw_array_and_plo
         h_sm[1].header["READNOIS"] = 0.0
         h_sm.flush()
     tpf_sm = lk.read(str(tpf_smear_path))
-    sv_2d = _compute_detector_shot_var(
+    sv_2d = shot_noise_variance(
         tpf_sm,
-        np.asarray(tpf_sm.flux.value, dtype=np.float32),
-        np.asarray(tpf_sm.flux_bkg.value, dtype=np.float32),
-        np.ones(20, dtype=bool),
+        Cube(np.asarray(tpf_sm.flux.value, dtype=np.float32)),
+        Cube(np.asarray(tpf_sm.flux_bkg.value, dtype=np.float32)),
+        np.arange(20),
         np.array([0], dtype=np.intp),
         np.array([0], dtype=np.intp),
-        bkgsub=True,
         dt_days=2.0 / 1440.0,
     )
     col_sum_expected = 3.0 * 1.0e6 + 100.0 + 4.0 * 20.0

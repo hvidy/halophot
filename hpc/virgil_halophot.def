@@ -7,15 +7,19 @@ Bootstrap: docker
 From: python:3.12.7-bookworm
 
 %arguments
-  # Default to immutable v2.0.1 release tags; for branch/commit builds override via:
+  # Default to immutable v2.1.0 release tags; for branch/commit builds override via:
   #   --build-arg mundey_ref=<sha_or_ref> --build-arg tessbkgd_ref=<sha_or_ref> --build-arg halophot_ref=<sha_or_ref>
-  mundey_ref=v2.0.1
-  tessbkgd_ref=v2.0.1
-  halophot_ref=v2.0.1
+  mundey_ref=v2.1.0
+  tessbkgd_ref=v2.1.0
+  halophot_ref=v2.1.0
 
 %post
   set -eu
   export UV_LINK_MODE=copy
+  # Pre-create Swinburne NT bind-mount targets inside the image rootfs so runtime
+  # `--bind /fred,/aphid/scratch-3month` never relies on host underlay creation.
+  mkdir -p /fred /aphid/scratch-3month
+
   # No OS package installer: python:3.12.7-bookworm already ships git, ca-certificates,
   # and build tools, and OzSTAR/NT builds run in a root-mapped user namespace (no /etc/subuid),
   # where sandbox users and cross-UID chown fail.
@@ -29,7 +33,6 @@ From: python:3.12.7-bookworm
   # jax, jaxlib, jax-cuda12-plugin, and jax-cuda12-pjrt cannot drift out of ABI lockstep.
   uv pip install \
     "jax[cuda12]>=0.4.35" \
-    "optax>=0.2.2" \
     "numpy>=1.26" \
     "scipy>=1.11" \
     "astropy>=6.0" \
@@ -46,7 +49,7 @@ From: python:3.12.7-bookworm
     "git+https://github.com/hvidy/halophot.git@{{ halophot_ref }}"
 
   python -m pip freeze > /etc/halo-sif-freeze.txt
-  python -m pip list 2>/dev/null | grep -i -E "^(jax|jaxlib|optax|astropy|lightkurve|mundey|tessbkgd|halophot|s3fs|pyarrow|pytest) " || true
+  python -m pip list 2>/dev/null | grep -i -E "^(jax|jaxlib|astropy|lightkurve|mundey|tessbkgd|halophot|s3fs|pyarrow|pytest) " || true
   rm -rf /opt/.build
 
 %environment

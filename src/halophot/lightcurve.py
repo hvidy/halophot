@@ -1,1181 +1,599 @@
-"""Functional ``lightkurve`` API, ``HaloLightCurve``, coherent ``flux_err``, and diagnostics."""
+"""The main function, :func:`extract_halo_lightcurve`: from a target pixel file to a light curve.
+
+The steps, in the order they run:
+
+1. :func:`~halophot.stamp.read_stamp` reads the file and converts it to e-/s.
+2. :func:`~halophot.masking.build_halo_masks` chooses the pixels and cadences.
+3. ``_prepare_inputs`` reads what will be added up: one row per halo pixel.
+4. ``_fit`` finds the weight of every row, as :func:`~halophot.optimise_halo` does.
+5. ``_light_curve`` adds up the flux, its error and the centroid, and collects what
+   ``lc.meta`` reports.
+
+With ``superpixels="contained"`` or ``"all"`` step 3 also makes rows that are the sum of a
+saturated column, step 4 scales the rows before the fit, because the sums are much brighter
+than the pixels, and step 5 adds a report on the columns.
+
+With ``split_times`` this is done for each part of the observation, and
+:mod:`halophot.segments` joins the results.
+"""
 
 from __future__ import annotations
 
 import dataclasses
-import os
-import tempfile
-import threading
-import warnings
-from collections.abc import Callable
-from pathlib import Path
+import inspect
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import astropy.units as u
-import lightkurve as lk
 import numpy as np
-from astropy.io import fits
 from astropy.time import Time
-from astropy.timeseries import LombScargle
-from lightkurve.targetpixelfile import (
-    KeplerTargetPixelFile,
-    TargetPixelFile,
-    TessTargetPixelFile,
-)
+from lightkurve.targetpixelfile import KeplerTargetPixelFile, TessTargetPixelFile
 
-from ._contract import (
-    BkgCovariance,
-    PixelQuality,
-    infer_bkg_poly_order,
-    read_bkg_covariance,
-    read_bkgsub_state,
-    read_pixel_quality,
-    read_smear_err,
+from ._precision import in_float64
+from ._warn import warn_user
+from .cosmic_rays import PixelRepairs, cosmic_rays_expected, repair_cosmic_rays
+from .eligibility import weight_diagnostics
+from .masking import HaloMaskResult, MaskConfig, build_halo_masks
+from .noise import (
+    BLOCK,
+    NoiseData,
+    blocks,
+    column_orthogonal_smear_weights,
+    compute_coherent_flux_err,
+    light_curve_error,
+)
+from .observation import mean_or_one
+from .optimise import (
+    HaloFitResult,
+    OptimConfig,
+    check_names,
+    fit_weights,
+    warn_if_not_converged,
+)
+from .output import (
+    HaloKeplerLightCurve,
+    HaloLightCurve,
+    HaloQuality,
+    HaloTessLightCurve,
+    _halo_quality_flags,
+    _solver_meta,
     write_lightcurve_fits,
 )
-from ._precision import in_float64
-from .masking import (
-    KEPLER_SAT_RATE_E_PER_S,
-    TESS_SAT_RATE_E_PER_S,
-    MaskConfig,
-    _estimate_target_mag,
-    _integrated_to_rate_unit,
-    _is_integrated_count_unit,
-    _resolve_cadence_exposure_sec,
-    _resolve_hdu_unit,
-    _resolve_tpf_column_unit,
-    _resolve_tpf_obs_time,
-    _resolve_tpf_wcs,
-    build_halo_masks,
+from .plotting import plot_diagnostics
+from .segments import join_segments, match_flux_scales, split_cadences
+from .shot_noise import shot_noise_variance
+from .stamp import Stamp, read_stamp
+from .superpixels import (
+    SuperpixelReport,
+    SuperpixelUnit,
+    at_cadences,
+    build_superpixel_units,
+    finalize_superpixel_report,
+    flux_shares,
+    solve_in_contribution_space,
+    unit_series,
+    validate_superpixel_mode,
 )
-from .optimise import OptimConfig, optimise_halo
+from .tpf import cosmic_rays_mitigated, is_photon_rate, median_time, tpf_attribute, tpf_wcs
 
 __all__ = [
     "HaloKeplerLightCurve",
     "HaloLightCurve",
+    "HaloQuality",
     "HaloTessLightCurve",
+    "PixelRepairs",
     "column_orthogonal_smear_weights",
     "compute_coherent_flux_err",
     "extract_halo_lightcurve",
+    "write_lightcurve_fits",
     "plot_diagnostics",
 ]
 
-_ERR_CHUNK_CADENCES: int = 8192
-_F32_EPS: float = float(np.finfo(np.float32).eps)
-_DAY_TO_MUHZ: float = 1e6 / 86400.0
-_MASK_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(MaskConfig))
-_OPTIM_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(OptimConfig))
 
-
-_IN_WRITE_FITS = threading.local()
-
-
-class HaloLightCurve(lk.LightCurve):
-    """``lightkurve.LightCurve`` subclass whose ``.to_fits()`` preserves ``HALOCVER = 1`` extensions.
-
-    Delegates :meth:`to_fits` to :func:`~halophot._contract.write_lightcurve_fits`
-    so ``WEIGHTMAP``, ``WEIGHTMAP_ERR``, ``SPLIT_TIMES``, ``SEGMENT_SCALES``,
-    ``INLIER_MASK``, ``POS_CORR1``/``POS_CORR2``, and physical rate units
-    round-trip losslessly.
-    """
-
-    def to_fits(
-        self,
-        path: str | os.PathLike[str] | None = None,
-        overwrite: bool = False,
-        **kwargs: Any,
-    ) -> fits.HDUList:
-        """Write or return a ``HALOCVER = 1`` FITS ``HDUList`` preserving halo extensions."""
-        if getattr(_IN_WRITE_FITS, "active", False):
-            return super().to_fits(path=path, overwrite=overwrite, **kwargs)
-        _IN_WRITE_FITS.active = True
-        try:
-            if path is not None:
-                write_lightcurve_fits(self, path, overwrite=overwrite)
-                with fits.open(path) as hdul:
-                    return fits.HDUList([hdu.copy() for hdu in hdul])
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_path = Path(tmpdir) / "halo_lc.fits"
-                write_lightcurve_fits(self, tmp_path, overwrite=True)
-                with fits.open(tmp_path) as hdul:
-                    return fits.HDUList([hdu.copy() for hdu in hdul])
-        finally:
-            _IN_WRITE_FITS.active = False
-
-
-class HaloTessLightCurve(HaloLightCurve, lk.TessLightCurve):
-    """``TessLightCurve`` subclass preserving ``HALOCVER = 1`` extensions in ``.to_fits()``."""
-
-
-class HaloKeplerLightCurve(HaloLightCurve, lk.KeplerLightCurve):
-    """``KeplerLightCurve`` subclass preserving ``HALOCVER = 1`` extensions in ``.to_fits()``."""
-
-
-def column_orthogonal_smear_weights(
-    col_weights: np.ndarray,
-    bkg_order: int | None,
-    *,
-    valid_cols: np.ndarray | None = None,
-) -> np.ndarray:
-    """Compute ``g_perp = (I - Pi_{<= d}^{col}) g`` in ``float64``.
-
-    When ``valid_cols`` is provided (boolean ``(nx,)``), restricts the Chebyshev
-    polynomial projection strictly to ``valid_cols`` and leaves masked columns
-    unchanged (so zero-weight ``SMEAR_ERR = NaN`` columns never acquire spurious
-    projection weight).
-    """
-    g = np.asarray(col_weights, dtype=np.float64)
-    if g.ndim != 1:
-        raise ValueError(f"col_weights must be 1D (nx,), got shape {g.shape}.")
-    nx = g.shape[0]
-    if bkg_order is None or bkg_order < 0 or nx == 0:
-        return g.copy()
-
-    if valid_cols is None:
-        mask = np.ones(nx, dtype=bool)
-    else:
-        mask = np.asarray(valid_cols, dtype=bool)
-        if mask.shape != (nx,):
-            raise ValueError(f"valid_cols shape {mask.shape} does not match ({nx},).")
-
-    n_valid = int(np.count_nonzero(mask))
-    out = g.copy()
-    if n_valid == 0:
-        return out
-    if bkg_order >= n_valid - 1:
-        out[mask] = 0.0
-        return out
-
-    xi = np.linspace(-1.0, 1.0, nx, dtype=np.float64)[mask]
-    vander = np.polynomial.chebyshev.chebvander(xi, int(bkg_order))
-    q_mat, _ = np.linalg.qr(vander, mode="reduced")
-    g_sub = g[mask]
-    out[mask] = g_sub - q_mat @ (q_mat.T @ g_sub)
-    return out
-
-
-def _finite_smear_cols(se_arr: np.ndarray) -> np.ndarray:
-    """Identify columns with finite ``SMEAR_ERR`` on valid cadences."""
-    finite_rows = np.any(np.isfinite(se_arr), axis=1)
-    if np.any(finite_rows):
-        all_fin = np.all(np.isfinite(se_arr[finite_rows]), axis=0)
-        if np.any(all_fin):
-            return all_fin
-    return np.any(np.isfinite(se_arr), axis=0)
-
-
-@in_float64
-def compute_coherent_flux_err(
-    weightmap_2d: np.ndarray,
-    *,
-    flux_err: np.ndarray | None,
-    smear_err: np.ndarray | None = None,
-    bkg_cov: BkgCovariance | None = None,
-    flux_bkg_err: np.ndarray | None = None,
-    bg_mask: np.ndarray | None = None,
-    shot_var: np.ndarray | None = None,
-    bkgsub: bool = True,
-    bkg_order: int | None = None,
-    norm_factor: float = 1.0,
-    flux_err_scale: float = 1.0,
-    flux_bkg_err_scale: float = 1.0,
-) -> np.ndarray:
-    """Propagate coherent halo light-curve uncertainties ``sigma_{f,t}`` in ``float64``.
-
-    Combines uncorrelated pixel noise (with a ``float32``-ULP + physical detector
-    ``shot_var`` floor), exact per-cadence WLS oblique column-smear sensitivity
-    (falling back to finite-``SMEAR_ERR``-restricted Chebyshev orthogonal
-    projection), and ``BKG_CHOL`` / ``BKG_BASIS`` background covariance without
-    double-counting or copying full 3D error cubes to ``float64``.
-    """
-    w2d = np.asarray(weightmap_2d, dtype=np.float64)
-    if w2d.ndim != 2:
-        raise ValueError(f"weightmap_2d must be 2D (ny, nx), got shape {w2d.shape}.")
-    ny, nx = w2d.shape
-    w_clean = np.where(np.isfinite(w2d) & (w2d > 0.0), w2d, 0.0)
-    rows_h, cols_h = np.where(w_clean > 0.0)
-    w_star = w_clean[rows_h, cols_h]
-
-    n_cad: int | None = None
-    for arr_cand in (
-        flux_err,
-        smear_err,
-        None if bkg_cov is None else bkg_cov.chol,
-        flux_bkg_err,
-    ):
-        if arr_cand is not None:
-            n_cad = int(np.asarray(arr_cand).shape[0])
-            break
-    if n_cad is None:
-        raise ValueError("At least one per-cadence uncertainty array must be provided.")
-    if w_star.size == 0:
-        return np.full(n_cad, np.nan, dtype=np.float64)
-
-    fe_view: np.ndarray | None = None
-    if flux_err is not None:
-        fe_view = np.asarray(flux_err)
-        if fe_view.shape != (n_cad, ny, nx):
-            raise ValueError(f"flux_err shape {fe_view.shape} does not match {(n_cad, ny, nx)}.")
-
-    se_arr: np.ndarray | None = None
-    if smear_err is not None:
-        se_arr = np.asarray(smear_err, dtype=np.float64)
-        if se_arr.shape != (n_cad, nx):
-            raise ValueError(f"smear_err shape {se_arr.shape} does not match {(n_cad, nx)}.")
-
-    fbe_view: np.ndarray | None = None
-    if flux_bkg_err is not None:
-        fbe_view = np.asarray(flux_bkg_err)
-        if fbe_view.shape != (n_cad, ny, nx):
-            raise ValueError(f"flux_bkg_err shape {fbe_view.shape} does not match {(n_cad, ny, nx)}.")
-
-    bg_bool: np.ndarray | None = None
-    if bg_mask is not None:
-        bg_bool = np.asarray(bg_mask, dtype=bool)
-        if bg_bool.shape != (ny, nx):
-            raise ValueError(f"bg_mask shape {bg_bool.shape} does not match {(ny, nx)}.")
-
-    sv_arr: np.ndarray | None = None
-    if shot_var is not None:
-        sv_arr = np.asarray(shot_var, dtype=np.float64)
-        if sv_arr.shape not in ((ny, nx), (n_cad, ny, nx)):
-            raise ValueError(
-                f"shot_var shape {sv_arr.shape} does not match {(ny, nx)} or {(n_cad, ny, nx)}."
-            )
-
-    chol_arr: np.ndarray | None = None
-    basis_arr: np.ndarray | None = None
-    phi_halo: np.ndarray | None = None
-    if bkg_cov is not None and bkgsub:
-        chol_arr = np.asarray(bkg_cov.chol, dtype=np.float64)
-        basis_arr = np.asarray(bkg_cov.basis, dtype=np.float64)
-        if chol_arr.shape[0] != n_cad or basis_arr.shape[1:] != (ny, nx):
-            raise ValueError(
-                f"bkg_cov shapes are inconsistent with {(n_cad, ny, nx)}: "
-                f"chol={chol_arr.shape}, basis={basis_arr.shape}."
-            )
-        phi_halo = basis_arr[:, rows_h, cols_h]
-
-    w_sq = np.square(w_star)
-    var_total = np.zeros(n_cad, dtype=np.float64)
-
-    # 1. Uncorrelated pixel-noise term in bounded chunks.
-    if fe_view is not None:
-        for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
-            stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
-            fe_sub = np.asarray(fe_view[start:stop, rows_h, cols_h], dtype=np.float64)
-            if flux_err_scale != 1.0:
-                fe_sub = fe_sub * flux_err_scale
-            fe_sq = np.square(fe_sub)
-
-            smear_pix_sq: np.ndarray | float = (
-                np.square(se_arr[start:stop][:, cols_h]) if se_arr is not None else 0.0
-            )
-            if isinstance(smear_pix_sq, np.ndarray):
-                smear_pix_sq = np.where(np.isfinite(smear_pix_sq), smear_pix_sq, 0.0)
-
-            if chol_arr is not None and phi_halo is not None:
-                chol_sub = chol_arr[start:stop]
-                lt_phi = np.einsum("tqp,qm->tpm", chol_sub, phi_halo)
-                bkg_pix_sq: np.ndarray | float = np.sum(np.square(lt_phi), axis=1)
-                nan_chol = np.all(np.isnan(chol_sub), axis=(1, 2))
-                bkg_pix_sq = np.where(nan_chol[:, None], np.nan, bkg_pix_sq)
-            elif bkgsub and fbe_view is not None:
-                fbe_sub = np.asarray(fbe_view[start:stop, rows_h, cols_h], dtype=np.float64)
-                if flux_bkg_err_scale != 1.0:
-                    fbe_sub = fbe_sub * flux_bkg_err_scale
-                bkg_pix_sq = np.where(np.isfinite(fbe_sub), np.square(fbe_sub), 0.0)
-            else:
-                bkg_pix_sq = 0.0
-
-            sigma_sub_sq = np.maximum(fe_sq - bkg_pix_sq, 0.0)
-            has_subtracted = (smear_pix_sq > 0.0) | (np.isfinite(bkg_pix_sq) & (bkg_pix_sq > 0.0))
-            ulp_floor = np.where(
-                has_subtracted & np.isfinite(fe_sq) & (fe_sq > 0.0),
-                0.5 * _F32_EPS * fe_sq,
-                0.0,
-            )
-            raw_pix_sq = sigma_sub_sq - smear_pix_sq
-            sigma_pix_sq = np.maximum(raw_pix_sq, ulp_floor)
-            if sv_arr is not None:
-                sv_sub = (
-                    sv_arr[rows_h, cols_h][None, :]
-                    if sv_arr.ndim == 2
-                    else sv_arr[start:stop, rows_h, cols_h]
-                )
-                sv_clean = np.where(np.isfinite(sv_sub) & (sv_sub > 0.0), sv_sub, 0.0)
-                cancelled = has_subtracted & (raw_pix_sq <= 4.0 * ulp_floor)
-                sigma_pix_sq = np.where(cancelled, np.maximum(ulp_floor, sv_clean), sigma_pix_sq)
-
-            bad_cad = np.any(~np.isfinite(fe_sub), axis=1)
-            if isinstance(bkg_pix_sq, np.ndarray):
-                bad_cad |= np.any(~np.isfinite(bkg_pix_sq), axis=1)
-            pix_term = sigma_pix_sq @ w_sq
-            pix_term[bad_cad] = np.nan
-            var_total[start:stop] += pix_term
-
-    # 2. Column-coherent smear term.
-    if se_arr is not None:
-        col_g = np.sum(w_clean, axis=0)
-        valid_se_cols = _finite_smear_cols(se_arr)
-        use_oblique = (
-            bkgsub
-            and chol_arr is not None
-            and basis_arr is not None
-            and phi_halo is not None
-            and bg_bool is not None
-            and int(np.count_nonzero(bg_bool)) >= basis_arr.shape[0]
-        )
-        if use_oblique:
-            assert chol_arr is not None and basis_arr is not None
-            assert phi_halo is not None and bg_bool is not None
-            bg_rows, bg_cols = np.where(bg_bool)
-            m_bg = bg_rows.size
-            n_basis = basis_arr.shape[0]
-            phi_bg = basis_arr[:, bg_rows, bg_cols]
-            phi_w = phi_halo @ w_star
-            col_inc = np.zeros((m_bg, nx), dtype=np.float64)
-            col_inc[np.arange(m_bg), bg_cols] = 1.0
-
-            gram_ols = phi_bg @ phi_bg.T
-            ols_ev, ols_vec = np.linalg.eigh(0.5 * (gram_ols + gram_ols.T))
-            ols_max = float(ols_ev[-1]) if ols_ev.size > 0 else 0.0
-            if ols_max > 0.0 and int(np.sum(ols_ev > 1e-12 * ols_max)) == n_basis:
-                u_ols = ols_vec @ ((ols_vec.T @ phi_w) / ols_ev)
-                g_fallback_1d = col_g - u_ols @ (phi_bg @ col_inc)
-            else:
-                g_fallback_1d = column_orthogonal_smear_weights(
-                    col_g, bkg_order, valid_cols=valid_se_cols
-                )
-
-            for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
-                stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
-                se_chunk = se_arr[start:stop]
-                chol_sub = chol_arr[start:stop]
-                nan_chol = np.all(np.isnan(chol_sub), axis=(1, 2))
-
-                if fe_view is not None:
-                    se_bg_sq = np.square(se_chunk[:, bg_cols])
-                    se_bg_sq_clean = np.where(np.isfinite(se_bg_sq), se_bg_sq, 0.0)
-                    fe_bg = np.asarray(fe_view[start:stop, bg_rows, bg_cols], dtype=np.float64)
-                    if flux_err_scale != 1.0:
-                        fe_bg = fe_bg * flux_err_scale
-                    lt_phi_bg = np.einsum("tqp,qm->tpm", chol_sub, phi_bg)
-                    bkg_bg_sq = np.sum(np.square(lt_phi_bg), axis=1)
-                    bkg_bg_sq_clean = np.where(np.isfinite(bkg_bg_sq), bkg_bg_sq, 0.0)
-                    valid_bg = np.isfinite(fe_bg) & (fe_bg > 0.0) & (~nan_chol[:, None])
-                    u_var_bg = np.maximum(
-                        np.square(fe_bg) - bkg_bg_sq_clean,
-                        np.maximum(se_bg_sq_clean, 1e-12),
-                    )
-                    w_bg = np.where(valid_bg, 1.0 / u_var_bg, 0.0)
-
-                    gram = np.einsum("pm,tm,qm->tpq", phi_bg, w_bg, phi_bg)
-                    evals, evecs = np.linalg.eigh(0.5 * (gram + np.swapaxes(gram, -1, -2)))
-                    max_ev = np.max(evals, axis=-1, keepdims=True)
-                    cutoff = np.maximum(1e-12 * max_ev, 0.0)
-                    safe_ev = np.where(evals > cutoff, evals, 1.0)
-                    inv_evals = np.where((max_ev > 0.0) & (evals > cutoff), 1.0 / safe_ev, 0.0)
-                    full_rank = (max_ev[:, 0] > 0.0) & (np.sum(evals > cutoff, axis=-1) == n_basis)
-                    u_t = np.einsum("tpi,ti,tqi,q->tp", evecs, inv_evals, evecs, phi_w)
-                    rhs_cols = np.einsum("pm,tm,mc->tpc", phi_bg, w_bg, col_inc)
-                    g_tilde_wls = col_g[None, :] - np.einsum("tp,tpc->tc", u_t, rhs_cols)
-                    g_tilde = np.where(full_rank[:, None], g_tilde_wls, g_fallback_1d[None, :])
-                else:
-                    g_tilde = np.broadcast_to(g_fallback_1d[None, :], (stop - start, nx))
-
-                active_t = np.abs(g_tilde) > 0.0
-                se_sq_safe = np.where(active_t & np.isfinite(se_chunk), np.square(se_chunk), 0.0)
-                smear_term = np.sum(np.square(g_tilde) * se_sq_safe, axis=1)
-                bad_se = np.any(active_t & ~np.isfinite(se_chunk), axis=1) | nan_chol
-                smear_term[bad_se] = np.nan
-                var_total[start:stop] += smear_term
-        else:
-            eff_order = bkg_order if bkgsub else None
-            g_perp = column_orthogonal_smear_weights(col_g, eff_order, valid_cols=valid_se_cols)
-            active_cols = np.abs(g_perp) > 0.0
-            if np.any(active_cols):
-                se_act = se_arr[:, active_cols]
-                smear_term = np.square(se_act) @ np.square(g_perp[active_cols])
-                smear_term[np.any(~np.isfinite(se_act), axis=1)] = np.nan
-                var_total += smear_term
-
-    # 3. Coherent background covariance term.
-    if chol_arr is not None and phi_halo is not None:
-        phi_w = phi_halo @ w_star
-        lt_phi_w = np.einsum("tqp,q->tp", chol_arr, phi_w)
-        bkg_coh = np.sum(np.square(lt_phi_w), axis=1)
-        bkg_coh[np.all(np.isnan(chol_arr), axis=(1, 2))] = np.nan
-        var_total += bkg_coh
-    elif bkgsub and fbe_view is not None:
-        for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
-            stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
-            fbe_sub = np.asarray(fbe_view[start:stop, rows_h, cols_h], dtype=np.float64)
-            if flux_bkg_err_scale != 1.0:
-                fbe_sub = fbe_sub * flux_bkg_err_scale
-            fbe_clean = np.where(np.isfinite(fbe_sub), np.maximum(fbe_sub, 0.0), 0.0)
-            var_total[start:stop] += np.square(fbe_clean @ w_star)
-
-    scale = abs(float(norm_factor))
-    if not np.isfinite(scale) or scale <= 0.0:
-        raise ValueError(f"norm_factor must be finite and non-zero, got {norm_factor!r}.")
-
-    return np.sqrt(np.maximum(var_total, 0.0)) / scale
-
-
-def _raw_view(val: Any) -> np.ndarray:
-    """Return a zero-copy native array view (preserving ``float32`` on large TPFs)."""
-    return np.asarray(val.value if hasattr(val, "value") else val)
-
-
-def _is_photon_rate_unit(unit_obj: Any) -> bool:
-    if unit_obj is None or unit_obj == u.dimensionless_unscaled:
-        return True
-    if unit_obj in (u.electron / u.s, u.count / u.s):
-        return True
-    text = str(unit_obj).strip().lower().replace(" ", "")
-    return text in (
-        "electron/s",
-        "electrons/s",
-        "e-/s",
-        "count/s",
-        "counts/s",
-        "ct/s",
-        "adu/s",
-        "electron*s**-1",
-        "count*s**-1",
-    )
-
-
-def _header_get_first(tpf_obj: Any, keys: tuple[str, ...]) -> Any:
-    hdul = getattr(tpf_obj, "hdu", None)
-    headers: list[Any] = []
-    if hdul is not None:
-        if len(hdul) > 1:
-            headers.append(hdul[1].header)
-        if len(hdul) > 0:
-            headers.append(hdul[0].header)
-    meta = getattr(tpf_obj, "meta", None)
-    if meta is not None:
-        headers.append(meta)
-    for hdr in headers:
-        if hasattr(hdr, "get"):
-            for k in keys:
-                val = hdr.get(k)
-                if val is not None:
-                    return val
-    return None
-
-
-def _compute_detector_shot_var(
-    tpf_obj: Any | None,
-    flux_view: np.ndarray,
-    flux_bkg_view: np.ndarray | None,
-    active_cad: np.ndarray,
-    rows_h: np.ndarray,
-    cols_h: np.ndarray,
-    *,
-    bkgsub: bool,
-    dt_days: float,
-    flux_scale: float = 1.0,
-    bkg_scale: float = 1.0,
-) -> np.ndarray:
-    """Compute physical detector ``shot_var`` floor including sky, smear, read noise, and CRMITEN."""
-    ny, nx = flux_view.shape[1], flux_view.shape[2]
-    exp_sec = (
-        _resolve_cadence_exposure_sec(tpf_obj, dt_days)
-        if tpf_obj is not None
-        else max(float(dt_days) * 86400.0, 1.0)
-    )
-
-    act_idx = np.flatnonzero(active_cad)
-    sum_p = np.zeros(rows_h.size, dtype=np.float64)
-    sum_b = np.zeros(rows_h.size, dtype=np.float64)
-    cnt_b = np.zeros(rows_h.size, dtype=np.int64)
-    col_sum_unsub = np.zeros(nx, dtype=np.float64)
-    col_cnt = 0
-
-    for start in range(0, act_idx.size, _ERR_CHUNK_CADENCES):
-        idx_c = act_idx[start : start + _ERR_CHUNK_CADENCES]
-        p_c = np.asarray(flux_view[idx_c][:, rows_h, cols_h], dtype=np.float64) * flux_scale
-        sum_p += np.sum(p_c, axis=0)
-        if bkgsub and flux_bkg_view is not None:
-            b_c = np.asarray(flux_bkg_view[idx_c][:, rows_h, cols_h], dtype=np.float64) * bkg_scale
-            fin_b = np.isfinite(b_c)
-            sum_b += np.sum(np.where(fin_b, b_c, 0.0), axis=0)
-            cnt_b += np.sum(fin_b, axis=0)
-
-        # Estimate column-summed unsubtracted flux on a bounded stride for smear shot noise.
-        stride_c = idx_c[:: max(1, idx_c.size // 32)]
-        frame_c = np.asarray(flux_view[stride_c], dtype=np.float64) * flux_scale
-        if bkgsub and flux_bkg_view is not None:
-            bf_c = np.asarray(flux_bkg_view[stride_c], dtype=np.float64) * bkg_scale
-            frame_c = np.where(np.isfinite(bf_c), frame_c + np.maximum(bf_c, 0.0), frame_c)
-        col_sum_unsub += np.sum(np.where(np.isfinite(frame_c), np.maximum(frame_c, 0.0), 0.0), axis=(0, 1))
-        col_cnt += stride_c.size
-
-    mean_p = sum_p / max(float(act_idx.size), 1.0)
-    mean_b = np.where(cnt_b > 0, sum_b / np.maximum(cnt_b, 1), 0.0)
-    mean_col_unsub = col_sum_unsub / max(float(col_cnt), 1.0)
-
-    mission_upper = str(getattr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
-    if mission_upper == "TESS":
-        rt_raw = _header_get_first(tpf_obj, ("READTIME",)) if tpf_obj is not None else None
-        it_raw = _header_get_first(tpf_obj, ("INT_TIME",)) if tpf_obj is not None else None
-        try:
-            readtime = float(rt_raw) if rt_raw is not None and not isinstance(rt_raw, bool) else np.nan
-        except (TypeError, ValueError):
-            readtime = np.nan
-        try:
-            int_time = float(it_raw) if it_raw is not None and not isinstance(it_raw, bool) else np.nan
-        except (TypeError, ValueError):
-            int_time = np.nan
-        if not np.isfinite(readtime) or readtime <= 0.0:
-            readtime = 0.02
-        if not np.isfinite(int_time) or int_time <= 0.0:
-            int_time = 1.98
-        f_transfer = readtime / (int_time * 2058.0)
-    elif mission_upper in ("KEPLER", "K2"):
-        deadc_raw = _header_get_first(tpf_obj, ("DEADC",)) if tpf_obj is not None else None
-        try:
-            deadc = float(deadc_raw) if deadc_raw is not None and not isinstance(deadc_raw, bool) else np.nan
-        except (TypeError, ValueError):
-            deadc = np.nan
-        f_transfer = (1.0 - deadc) / (1024.0 * deadc) if (np.isfinite(deadc) and 0.0 < deadc < 1.0) else 0.0
-    else:
-        f_transfer = 0.0
-    smear_rate_act = f_transfer * mean_col_unsub[cols_h]
-
-    rn_raw = _header_get_first(tpf_obj, ("READNOIS", "READNOISE")) if tpf_obj is not None else None
-    try:
-        read_noise = float(rn_raw) if rn_raw is not None and not isinstance(rn_raw, bool) else np.nan
-    except (TypeError, ValueError):
-        read_noise = np.nan
-    if not np.isfinite(read_noise) or read_noise < 0.0:
-        read_noise = 0.0
-
-    nf_raw = _header_get_first(tpf_obj, ("NUM_FRM", "NREADOUT")) if tpf_obj is not None else None
-    try:
-        n_frm = float(nf_raw) if nf_raw is not None and not isinstance(nf_raw, bool) else np.nan
-    except (TypeError, ValueError):
-        n_frm = np.nan
-    if not np.isfinite(n_frm) or n_frm < 1.0:
-        n_frm = max(round(exp_sec / 2.0), 1.0) if mission_upper == "TESS" else 1.0
-
-    crmiten_raw = _header_get_first(tpf_obj, ("CRMITEN",)) if tpf_obj is not None else None
-    crmiten = bool(crmiten_raw) if isinstance(crmiten_raw, bool | np.bool_) else False
-    cr_scale = 1.0
-    if crmiten:
-        blksz_raw = _header_get_first(tpf_obj, ("CRBLKSZ",)) if tpf_obj is not None else None
-        try:
-            blksz = int(blksz_raw) if blksz_raw is not None and not isinstance(blksz_raw, bool) else 10
-        except (TypeError, ValueError):
-            blksz = 10
-        eff_blk = min(max(blksz, 3), max(int(round(n_frm)), 3))
-        if eff_blk > 2:
-            cr_scale = float(eff_blk) / float(eff_blk - 2)
-
-    total_rate = np.maximum(mean_p, 0.0) + np.maximum(mean_b, 0.0) + np.maximum(smear_rate_act, 0.0)
-    read_var = (n_frm * (read_noise**2)) / max(exp_sec**2, 1.0)
-    shot_var_act = cr_scale * (total_rate / max(exp_sec, 1.0) + read_var)
-
-    shot_var_2d = np.zeros((ny, nx), dtype=np.float64)
-    shot_var_2d[rows_h, cols_h] = shot_var_act
-    return shot_var_2d
-
-
-def _compute_weighted_centroids(
-    flux_view: np.ndarray,
-    rows_h: np.ndarray,
-    cols_h: np.ndarray,
-    w_star: np.ndarray,
-    *,
-    col_offset: float = 0.0,
-    row_offset: float = 0.0,
-    flux_scale: float = 1.0,
-) -> tuple[u.Quantity, u.Quantity]:
-    """Compute positive-flux, weightmap-weighted centroids in bounded chunks."""
-    n_cad = flux_view.shape[0]
-    col_coords = col_offset + cols_h.astype(np.float64)
-    row_coords = row_offset + rows_h.astype(np.float64)
-    w_sum = float(np.sum(w_star))
-    fallback_col = float(np.dot(w_star, col_coords) / w_sum) if w_sum > 0.0 else np.nan
-    fallback_row = float(np.dot(w_star, row_coords) / w_sum) if w_sum > 0.0 else np.nan
-
-    cent_col = np.full(n_cad, np.nan, dtype=np.float64)
-    cent_row = np.full(n_cad, np.nan, dtype=np.float64)
-    for start in range(0, n_cad, _ERR_CHUNK_CADENCES):
-        stop = min(start + _ERR_CHUNK_CADENCES, n_cad)
-        f_act = np.asarray(flux_view[start:stop, rows_h, cols_h], dtype=np.float64) * flux_scale
-        fin_act = np.isfinite(f_act)
-        any_fin = np.any(fin_act, axis=1)
-        pw = np.where(fin_act, np.maximum(f_act, 0.0), 0.0) * w_star[None, :]
-        denom = np.sum(pw, axis=1)
-        pos = denom > 0.0
-        safe_denom = np.where(pos, denom, 1.0)
-        cent_col[start:stop] = np.where(pos, (pw @ col_coords) / safe_denom, np.where(any_fin, fallback_col, np.nan))
-        cent_row[start:stop] = np.where(pos, (pw @ row_coords) / safe_denom, np.where(any_fin, fallback_row, np.nan))
-
-    return u.Quantity(cent_col, unit=u.pixel), u.Quantity(cent_row, unit=u.pixel)
-
-
-def _construct_halo_lightcurve(
-    tpf: TargetPixelFile | None,
-    *,
-    time_obj: Time,
-    flux: np.ndarray | u.Quantity,
-    flux_err: np.ndarray | u.Quantity,
-    inlier_mask: np.ndarray,
-    centroid_col: u.Quantity,
-    centroid_row: u.Quantity,
-    extra_meta: dict[str, Any],
-) -> HaloLightCurve:
-    """Build a ``HaloTessLightCurve``, ``HaloKeplerLightCurve``, or ``HaloLightCurve``."""
-    base_meta = dict(tpf.meta) if (tpf is not None and getattr(tpf, "meta", None) is not None) else {}
-    base_meta.pop("FILENAME", None)
-    base_meta.pop("filename", None)
-    base_meta.update(extra_meta)
-
-    if tpf is None:
-        lc: HaloLightCurve = HaloLightCurve(
-            time=time_obj,
-            flux=flux,
-            flux_err=flux_err,
-            centroid_col=centroid_col,
-            centroid_row=centroid_row,
-            meta=base_meta,
-        )
-        lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
-        return lc
-
-    mission_upper = str(getattr(tpf, "mission", "") or "").upper()
-    common_keys: dict[str, Any] = {
-        "centroid_col": centroid_col,
-        "centroid_row": centroid_row,
-        "quality": tpf.quality,
-        "cadenceno": tpf.cadenceno,
-        "ra": tpf.ra,
-        "dec": tpf.dec,
-        "label": getattr(tpf, "get_keyword", lambda k: None)("OBJECT"),
-        "targetid": tpf.targetid,
-        "mission": tpf.mission,
-        "meta": base_meta,
-    }
-
-    if isinstance(tpf, TessTargetPixelFile) or mission_upper == "TESS":
-        lc = HaloTessLightCurve(
-            time=time_obj,
-            flux=flux,
-            flux_err=flux_err,
-            sector=getattr(tpf, "sector", None),
-            camera=getattr(tpf, "camera", None),
-            ccd=getattr(tpf, "ccd", None),
-            **common_keys,
-        )
-    elif isinstance(tpf, KeplerTargetPixelFile) or mission_upper in ("KEPLER", "K2"):
-        lc = HaloKeplerLightCurve(
-            time=time_obj,
-            flux=flux,
-            flux_err=flux_err,
-            channel=getattr(tpf, "channel", None),
-            campaign=getattr(tpf, "campaign", None),
-            quarter=getattr(tpf, "quarter", None),
-            **common_keys,
-        )
-    else:
-        lc = HaloLightCurve(
-            time=time_obj,
-            flux=flux,
-            flux_err=flux_err,
-            centroid_col=centroid_col,
-            centroid_row=centroid_row,
-            meta=base_meta,
-        )
-
-    if hasattr(tpf, "pos_corr1") and tpf.pos_corr1 is not None:
-        lc["pos_corr1"] = tpf.pos_corr1
-    if hasattr(tpf, "pos_corr2") and tpf.pos_corr2 is not None:
-        lc["pos_corr2"] = tpf.pos_corr2
-    lc["inlier_mask"] = np.asarray(inlier_mask, dtype=bool)
-    return lc
-
-
-def _staggered_subsample(
-    rows_all: np.ndarray,
-    cols_all: np.ndarray,
-    sub: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Subsample active pixels on a 2D staggered grid ``(r + c) % sub == 0``."""
-    if sub <= 1:
-        return rows_all, cols_all
-    keep = ((rows_all + cols_all) % sub) == 0
-    if not np.any(keep):
-        keep = (np.arange(rows_all.size) % sub) == 0
-    return rows_all[keep], cols_all[keep]
+# ------------------------------------------------------------------------------- options
 
 
 def _resolve_configs(
     mask_config: MaskConfig | None,
     optim_config: OptimConfig | None,
-    *,
-    aperture_mask: str | np.ndarray | None,
-    objective: str | Callable[..., Any] | None,
-    lag: int | None,
-    sigclip: bool | None,
-    compute_uncertainty: bool | None,
-    extra_kwargs: dict[str, Any],
+    named: dict[str, Any],
+    options: dict[str, Any],
 ) -> tuple[MaskConfig, OptimConfig]:
-    """Merge explicit top-level args and forwarded config overrides into ``(MaskConfig, OptimConfig)``."""
-    m_over: dict[str, Any] = {}
-    o_over: dict[str, Any] = {}
-    for k, v in extra_kwargs.items():
-        if k in _MASK_CONFIG_FIELDS:
-            m_over[k] = v
-        elif k in _OPTIM_CONFIG_FIELDS:
-            o_over[k] = v
-        else:
-            raise TypeError(f"extract_halo_lightcurve() got an unexpected keyword argument {k!r}")
+    """Put the keywords of :func:`extract_halo_lightcurve` into the two config objects.
 
-    if aperture_mask is not None:
-        m_over["aperture_mask"] = aperture_mask
-    if objective is not None:
-        o_over["objective"] = objective
-    if lag is not None:
-        o_over["lag"] = lag
-    if sigclip is not None:
-        o_over["sigclip"] = sigclip
-    if compute_uncertainty is not None:
-        o_over["compute_uncertainty"] = compute_uncertainty
-
-    m_cfg = dataclasses.replace(mask_config or MaskConfig(), **m_over)
-    o_cfg = dataclasses.replace(optim_config or OptimConfig(), **o_over)
-    return m_cfg, o_cfg
+    ``named`` are its own arguments, where ``None`` means "not given"; ``options`` are the
+    others.
+    """
+    options = options | {name: value for name, value in named.items() if value is not None}
+    if "deathstar" in options:
+        warn_user("deathstar is deprecated; use remove_contaminants instead.", DeprecationWarning)
+        options.setdefault("remove_contaminants", bool(options.pop("deathstar")))
+    configs = (mask_config or MaskConfig(), optim_config or OptimConfig())
+    resolved = []
+    for config in configs:
+        names = {f.name for f in dataclasses.fields(config)} & set(options)
+        resolved.append(dataclasses.replace(config, **{name: options.pop(name) for name in names}))
+    known = {f.name for config in configs for f in dataclasses.fields(config)}
+    known |= set(inspect.signature(extract_halo_lightcurve).parameters)
+    check_names("extract_halo_lightcurve", options, known)
+    return resolved[0], resolved[1]
 
 
-def _coerce_input(
-    tpf: Any,
-    times: np.ndarray | Time | None,
-) -> tuple[TargetPixelFile | None, np.ndarray, Time, Any]:
-    """Coerce a ``TargetPixelFile``, FITS path/``HDUList``, or raw 3D ``ndarray``."""
-    if isinstance(tpf, TargetPixelFile):
-        time_obj = Time(tpf.time.value, format=tpf.time.format, scale=tpf.time.scale)
-        return tpf, _raw_view(tpf.flux), time_obj, getattr(tpf.flux, "unit", None)
-    if isinstance(tpf, str | os.PathLike | fits.HDUList):
-        loaded = lk.read(tpf)
-        if not isinstance(loaded, TargetPixelFile):
-            raise TypeError(
-                f"Input resolved to {type(loaded).__name__}, not a lightkurve.TargetPixelFile."
-            )
-        time_obj = Time(loaded.time.value, format=loaded.time.format, scale=loaded.time.scale)
-        return loaded, _raw_view(loaded.flux), time_obj, getattr(loaded.flux, "unit", None)
-
-    flux_unit = getattr(tpf, "unit", None)
-    flux_view = _raw_view(tpf)
-    if flux_view.ndim != 3:
-        raise TypeError(
-            "Expected a lightkurve.TargetPixelFile, FITS path, or 3D (N_cad, ny, nx) array; "
-            f"got {type(tpf).__name__} with ndim={flux_view.ndim}."
-        )
-    n_cad = flux_view.shape[0]
-    if times is None:
-        t_vals = np.arange(n_cad, dtype=np.float64) * (1.0 / 48.0)
-        time_obj = Time(t_vals, format="btjd", scale="tdb")
-    elif isinstance(times, Time):
-        time_obj = times
-    else:
-        t_vals = np.asarray(times, dtype=np.float64)
-        if t_vals.shape != (n_cad,):
-            raise ValueError(f"times shape {t_vals.shape} does not match ({n_cad},).")
-        fmt = "jd" if (np.any(np.isfinite(t_vals)) and float(np.nanmedian(t_vals)) > 2.4e6) else "btjd"
-        time_obj = Time(t_vals, format=fmt, scale="tdb")
-    return None, flux_view, time_obj, flux_unit
+# ------------------------------------------------------------ the rows that are added up
 
 
-def _compute_segment_ref_fluxes(
-    tpf_obj: TargetPixelFile | None,
-    flux_view: np.ndarray,
-    times_all: np.ndarray,
-    seg_wmaps: list[np.ndarray],
-    *,
-    mask_cfg: MaskConfig,
-    flux_scale: float,
-    flux_bkg_view: np.ndarray | None,
-    bkg_scale: float,
-    bkgsub: bool,
-) -> list[float]:
-    """Compute unsaturated full-sector median reference fluxes row-by-row for split anchoring."""
-    n_cad, ny, nx = flux_view.shape
-    clean_cad = np.isfinite(times_all)
-    if tpf_obj is not None:
-        pc1 = _raw_view(tpf_obj.pos_corr1) if getattr(tpf_obj, "pos_corr1", None) is not None else None
-        pc2 = _raw_view(tpf_obj.pos_corr2) if getattr(tpf_obj, "pos_corr2", None) is not None else None
-        if pc1 is not None and pc2 is not None and pc1.shape == (n_cad,) and pc2.shape == (n_cad,):
-            fin_pc = np.isfinite(pc1[clean_cad]) & np.isfinite(pc2[clean_cad])
-            if np.sum(fin_pc) >= 0.8 * np.sum(clean_cad):
-                xc = float(np.nanmedian(pc1[clean_cad]))
-                yc = float(np.nanmedian(pc2[clean_cad]))
-                good_p = fin_pc & (np.hypot(pc1[clean_cad] - xc, pc2[clean_cad] - yc) < 5.0)
-                clean_cad[np.flatnonzero(clean_cad)[~good_p]] = False
-    if not np.any(clean_cad):
-        clean_cad = np.isfinite(times_all)
-    clean_idx = np.flatnonzero(clean_cad)
+@dataclass(frozen=True)
+class _Inputs:
+    """The time series that the light curve is a weighted sum of.
 
-    if mask_cfg.auto_sat_level is not None:
-        sat_cut = float(mask_cfg.auto_sat_level)
-    elif mask_cfg.thresh < 0.0:
-        m_up = str(getattr(tpf_obj, "mission", "") or "").upper() if tpf_obj is not None else ""
-        sat_cut = KEPLER_SAT_RATE_E_PER_S if m_up in ("KEPLER", "K2") else TESS_SAT_RATE_E_PER_S
-    else:
-        max_val = -np.inf
-        for start in range(0, clean_idx.size, _ERR_CHUNK_CADENCES):
-            ch = np.asarray(flux_view[clean_idx[start : start + _ERR_CHUNK_CADENCES]], dtype=np.float64) * flux_scale
-            fin = ch[np.isfinite(ch)]
-            if fin.size > 0:
-                max_val = max(max_val, float(np.max(fin)))
-        sat_cut = float(mask_cfg.thresh) * max_val if np.isfinite(max_val) else np.inf
+    Each row of ``series`` gets one weight. The first rows are summed saturated columns, which
+    ``sums`` describes (none with ``superpixels="none"``). The others are single halo
+    pixels, at ``(rows, cols)``.
+    """
 
-    med_img = np.zeros((ny, nx), dtype=np.float64)
-    for r in range(ny):
-        strip = np.asarray(flux_view[clean_idx, r, :], dtype=np.float64) * flux_scale
-        if bkgsub and flux_bkg_view is not None:
-            b_strip = np.asarray(flux_bkg_view[clean_idx, r, :], dtype=np.float64) * bkg_scale
-            unsub = np.where(np.isfinite(b_strip), strip + b_strip, strip)
-        else:
-            unsub = strip
-        if np.isfinite(sat_cut):
-            strip = np.where(unsub >= sat_cut, np.nan, strip)
-        any_f = np.any(np.isfinite(strip), axis=0)
-        if np.any(any_f):
-            med_img[r, any_f] = np.nanmedian(strip[:, any_f], axis=0)
+    sums: tuple[SuperpixelUnit, ...]
+    rows: np.ndarray
+    cols: np.ndarray
+    #: Numbers of the cadences used, and their times.
+    cadences: np.ndarray
+    times: np.ndarray
+    #: ``(row, cadence)`` flux, e-/s.
+    series: np.ndarray
+    #: Cosmic-ray hits mended in ``pixels``; ``None`` if they were not looked for.
+    repairs: PixelRepairs | None
+    #: What the masking returned, and the halo pixels without the summed columns.
+    choice: HaloMaskResult
+    halo: np.ndarray
+    #: When columns are summed: the columns looked at, and two masks of the cadences
+    #: dropped because charge may have left a sum, or because a sum was not finite.
+    report: SuperpixelReport | None = None
+    charge_lost: np.ndarray | None = None
+    not_finite: np.ndarray | None = None
 
-    return [float(np.sum(wm * med_img)) for wm in seg_wmaps]
+    @property
+    def pixels(self) -> np.ndarray:
+        """The rows of ``series`` that are single pixels."""
+        return self.series[len(self.sums) :]
 
+    @property
+    def any_repaired(self) -> bool:
+        """Whether a cosmic-ray hit was mended."""
+        return self.repairs is not None and self.repairs.count > 0
 
-def _stitch_halo_segments(
-    seg_lcs: list[HaloLightCurve],
-    seg_wmaps: list[np.ndarray],
-    seg_werrs: list[np.ndarray],
-    split_arr: np.ndarray,
-    seg_scales: list[float],
-    *,
-    normalize: bool,
-    compute_uncertainty: bool,
-) -> HaloLightCurve:
-    """Concatenate per-segment ``HaloLightCurve`` objects preserving class, ``inlier_mask``, and meta."""
-    lc_cls = type(seg_lcs[0])
-    inliers_cat = np.concatenate([np.asarray(seg["inlier_mask"], dtype=bool) for seg in seg_lcs])
-    stitched_base = lk.LightCurveCollection([seg.copy() for seg in seg_lcs]).stitch(corrector_func=None)
-    stitched_base.meta = dict(stitched_base.meta)
-    stitched_base.meta["WEIGHTMAP"] = np.stack(seg_wmaps, axis=0)
-    stitched_base.meta["SPLIT_TIMES"] = split_arr.tolist()
-    if not normalize and len(seg_lcs) > 1:
-        stitched_base.meta["SEGMENT_SCALES"] = seg_scales
-    if compute_uncertainty and seg_werrs:
-        stitched_base.meta["WEIGHTMAP_ERR"] = np.stack(seg_werrs, axis=0)
-    stitched_base["inlier_mask"] = inliers_cat
-    if not isinstance(stitched_base, HaloLightCurve):
-        stitched_base.__class__ = lc_cls
-    return stitched_base  # type: ignore[return-value]
+    @property
+    def repaired(self) -> np.ndarray:
+        """Which of ``cadences`` have a mended pixel."""
+        repaired = np.zeros(self.cadences.size, dtype=bool)
+        if self.repairs is not None:
+            repaired[self.repairs.cadence] = True
+        return repaired
+
+    def on_stamp(self, values: np.ndarray, elsewhere: float = 0.0) -> np.ndarray:
+        """An image with one value per row of ``series`` at the pixels that it came from."""
+        image = np.full(self.halo.shape, elsewhere)
+        for value, unit in zip(values, self.sums, strict=False):
+            image[unit.row_lo : unit.row_hi + 1, unit.col] = value
+        image[self.rows, self.cols] = values[len(self.sums) :]
+        return image
+
+    def every_pixel(self) -> tuple[np.ndarray, np.ndarray]:
+        """Rows and columns of all pixels that have a weight, those of the summed columns first."""
+        rows = [np.arange(unit.row_lo, unit.row_hi + 1) for unit in self.sums]
+        cols = [np.full(unit.n_rows, unit.col) for unit in self.sums]
+        return np.concatenate([*rows, self.rows]), np.concatenate([*cols, self.cols])
+
+    def starting_weights(self, w_init: np.ndarray | None) -> np.ndarray | None:
+        """The user's ``w_init`` as one weight per row; it may be a map of the stamp."""
+        if w_init is None:
+            return None
+        w_init, n, shape = np.asarray(w_init, dtype=np.float64), len(self.series), self.halo.shape
+        if w_init.ndim == 1:
+            if w_init.shape != (n,):
+                raise ValueError(f"1D w_init shape {w_init.shape} does not match ({n},).")
+            return w_init
+        if w_init.ndim != 2:
+            raise ValueError(f"w_init must be 1D ({n},) or 2D {shape}, got shape {w_init.shape}.")
+        if w_init.shape != shape:
+            raise ValueError(f"2D w_init shape {w_init.shape} does not match {shape}.")
+        in_units = [np.nanmean(w_init[x.row_lo : x.row_hi + 1, x.col]) for x in self.sums]
+        start = np.concatenate([in_units, w_init[self.rows, self.cols]])
+        start = np.where(np.isfinite(start) & (start > 0.0), start, 0.0)
+        total = float(np.sum(start))
+        return start / total if total > 0.0 else None
 
 
-def _extract_split_lightcurve(
-    tpf_obj: TargetPixelFile | None,
-    flux_view: np.ndarray,
-    time_obj: Time,
-    times_all: np.ndarray,
-    fin_times: np.ndarray,
-    split_times: np.ndarray | list[float] | tuple[float, ...],
-    *,
-    flux_err: np.ndarray | None,
-    w_init: np.ndarray | None,
-    normalize: bool,
-    mask_cfg: MaskConfig,
-    optim_cfg: OptimConfig,
-    flux_unit_raw: Any,
-    convert_counts: bool,
-    exp_sec: float,
-    flux_scale: float,
-) -> HaloLightCurve:
-    """Split a TPF or 3D cube at ``split_times``, fit each segment, anchor scales, and stitch."""
-    n_cad = flux_view.shape[0]
-    split_arr = np.sort(np.asarray(split_times, dtype=np.float64).ravel())
-    if split_arr.size < 1 or not np.all(np.isfinite(split_arr)):
-        raise ValueError("split_times must contain at least one finite timestamp.")
-    t_min, t_max = float(np.min(fin_times)), float(np.max(fin_times))
-    if split_arr[0] <= t_min or split_arr[-1] >= t_max:
+def _choose_pixels(stamp: Stamp, config: MaskConfig) -> HaloMaskResult:
+    """Run the masking on ``stamp``."""
+    background = stamp.background
+    flux_err = stamp.flux_err
+    return build_halo_masks(
+        stamp.flux.data,
+        flux_err=None if flux_err is None else flux_err.data,
+        flux_bkg=None if background is None else background.data,
+        bkgsub=stamp.background_subtracted,
+        pixel_quality=stamp.pixel_quality,
+        aperture_mask=stamp.aperture(config),
+        cadence_quality_mask=stamp.usable_cadences,
+        pos_corr1=stamp.pointing[0],
+        pos_corr2=stamp.pointing[1],
+        wcs=tpf_wcs(stamp.tpf),
+        target_coord=stamp.target_position,
+        target_mag=stamp.target_mag(config),
+        obs_time=median_time(stamp.tpf),
+        mission=stamp.mission,
+        dt_days=stamp.dt_days,
+        times=stamp.times,
+        crmiten=cosmic_rays_mitigated(stamp.tpf),
+        flux_scale=stamp.flux.scale,
+        flux_err_scale=1.0 if flux_err is None else flux_err.scale,
+        flux_bkg_scale=1.0 if background is None else background.scale,
+        config=config,
+    )
+
+
+def _noise_with_fallback(
+    stamp: Stamp,
+    cadences: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    mean_rates: np.ndarray | None = None,
+) -> NoiseData:
+    """The uncertainties of ``stamp``, plus the shot noise of the pixels ``(rows, cols)``.
+
+    Shot noise is only a fallback, for a pixel whose own noise cannot be told apart from the
+    errors that it shares with other pixels (``noise._random_variance``).
+    """
+    noise = stamp.noise or NoiseData(stamp.flux.shape[0])
+    if rows.size == 0 or not is_photon_rate(stamp.unit):
+        return noise
+    shot_var = shot_noise_variance(
+        stamp.tpf,
+        stamp.flux,
+        stamp.subtracted_background,
+        cadences,
+        rows,
+        cols,
+        dt_days=stamp.dt_days,
+        mean_rates=mean_rates,
+    )
+    return dataclasses.replace(noise, shot_var=shot_var)
+
+
+def _saturated_columns(
+    stamp: Stamp, choice: HaloMaskResult, config: MaskConfig
+) -> tuple[SuperpixelReport, np.ndarray, np.ndarray, np.ndarray]:
+    """Find the saturated columns that can be summed."""
+    wanted = choice.pixel_mask | np.any(choice.saturated_mask, axis=0)
+    cadences = np.flatnonzero(choice.cadence_mask)
+    return build_superpixel_units(
+        stamp.flux,
+        good_cadence_mask=choice.cadence_mask,
+        halo_pixel_mask=choice.pixel_mask,
+        tpf_obj=stamp.tpf,
+        background=stamp.background,
+        noise=_noise_with_fallback(stamp, cadences, *np.nonzero(wanted)),
+        bkgsub=stamp.background_subtracted,
+        dt_days=stamp.dt_days,
+        sky_level=config.sky_level,
+        full_well_rate=config.full_well_rate,
+        pos_corr=stamp.pointing,
+        pixel_quality_2d=stamp.pixel_quality,
+        use_edge_columns=config.superpixels == "all",
+    )
+
+
+def _every_nth(rows: np.ndarray, cols: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """One pixel in ``n``, along diagonals so that every row and column keeps some."""
+    keep = ((rows + cols) % n) == 0
+    if not np.any(keep):
+        keep = (np.arange(rows.size) % n) == 0
+    return rows[keep], cols[keep]
+
+
+def _prepare_inputs(stamp: Stamp, config: MaskConfig) -> _Inputs:
+    """Choose the pixels and cadences, read them, and mend cosmic-ray hits.
+
+    Summed columns (``superpixels="contained"`` or ``"all"``) are put above the pixels, and their
+    pixels are taken out of the halo.
+    """
+    choice = _choose_pixels(stamp, config)
+    halo, use = choice.pixel_mask, choice.cadence_mask
+    report, charge_lost, not_finite, sums = None, None, None, ()
+    if config.superpixels != "none":
+        report, halo, charge_lost, not_finite = _saturated_columns(stamp, choice, config)
+        sums = tuple(unit for unit in report.units if unit.offered)
+        if sums:
+            use = use & ~charge_lost & ~not_finite
+        else:  # no column is summed, so no cadence needs dropping for it
+            charge_lost = not_finite = None
+    cadences = np.flatnonzero(use)
+    rows, cols = _every_nth(*np.nonzero(halo), int(config.sub))
+    if len(sums) + rows.size < 1:
+        offered = "" if report is None else "offered superpixel units or "
+        raise ValueError(f"No {offered}halo pixels remained after subsampling.")
+    if sums and cadences.size < 2:
         raise ValueError(
-            f"All split_times {split_arr.tolist()} must lie strictly inside ({t_min}, {t_max})."
+            "Fewer than 2 valid cadences remained after superpixel validity filtering."
         )
-    split_indices = [int(np.min(np.where(np.isfinite(times_all) & (times_all > st)))) for st in split_arr]
-    if split_indices[0] <= 0 or split_indices[-1] >= n_cad:
-        raise ValueError(f"split_times map to boundary indices {split_indices} outside (0, {n_cad}).")
-    if len(set(split_indices)) != len(split_indices):
-        raise ValueError(f"split_times map to duplicate cadence indices {split_indices}.")
-    if w_init is not None and np.asarray(w_init).ndim == 1:
-        raise ValueError("When split_times is provided, w_init must be None or 2D (ny, nx).")
 
-    boundaries: list[int | None] = [None, *split_indices, None]
-    seg_lcs: list[HaloLightCurve] = []
-    seg_wmaps: list[np.ndarray] = []
-    seg_werrs: list[np.ndarray] = []
-    for low, high in zip(boundaries[:-1], boundaries[1:], strict=True):
-        sl = slice(low, high)
-        if tpf_obj is not None:
-            seg_in: Any = tpf_obj[sl]
-            seg_times = None
-            seg_fe = None
-        else:
-            seg_in = flux_view[sl]
-            seg_times = time_obj[sl]
-            seg_fe = None if flux_err is None else _raw_view(flux_err)[sl]
-        lc_seg = extract_halo_lightcurve(
-            seg_in,
-            split_times=None,
-            normalize=normalize,
-            w_init=w_init,
-            times=seg_times,
-            flux_err=seg_fe,
-            mask_config=mask_cfg,
-            optim_config=optim_cfg,
-        )
-        seg_wmaps.append(np.asarray(lc_seg.meta["WEIGHTMAP"], dtype=np.float64))
-        if optim_cfg.compute_uncertainty and "WEIGHTMAP_ERR" in lc_seg.meta:
-            seg_werrs.append(np.asarray(lc_seg.meta["WEIGHTMAP_ERR"], dtype=np.float64))
-        seg_lcs.append(lc_seg)
-
-    seg_scales = [1.0] * len(seg_lcs)
-    if not normalize and len(seg_lcs) > 1:
-        bkgsub_full = read_bkgsub_state(tpf_obj, warn_legacy_mundey=False) if tpf_obj is not None else False
-        fb_view: np.ndarray | None = None
-        fb_scale = 1.0
-        if tpf_obj is not None and getattr(tpf_obj, "flux_bkg", None) is not None:
-            fb_view = _raw_view(tpf_obj.flux_bkg)
-            fb_unit = _resolve_tpf_column_unit(
-                tpf_obj, "FLUX_BKG", getattr(tpf_obj.flux_bkg, "unit", flux_unit_raw)
-            )
-            if convert_counts and _is_integrated_count_unit(fb_unit):
-                fb_scale = 1.0 / exp_sec
-        seg_refs = _compute_segment_ref_fluxes(
-            tpf_obj,
-            flux_view,
-            times_all,
-            seg_wmaps,
-            mask_cfg=mask_cfg,
-            flux_scale=flux_scale,
-            flux_bkg_view=fb_view,
-            bkg_scale=fb_scale,
-            bkgsub=bkgsub_full,
-        )
-        valid_refs = [rf for rf in seg_refs if np.isfinite(rf) and rf > 1e-30]
-        if valid_refs:
-            f_ref = float(np.mean(valid_refs))
-            if np.isfinite(f_ref) and f_ref > 1e-30:
-                anchored: list[HaloLightCurve] = []
-                seg_scales = []
-                for lc_s, rf_s in zip(seg_lcs, seg_refs, strict=True):
-                    lc_c = lc_s.copy()
-                    if np.isfinite(rf_s) and rf_s > 1e-30:
-                        scale_s = f_ref / rf_s
-                        lc_c.flux = lc_c.flux * scale_s
-                        lc_c.flux_err = lc_c.flux_err * scale_s
-                        seg_scales.append(float(scale_s))
-                    else:
-                        seg_scales.append(1.0)
-                    anchored.append(lc_c)
-                seg_lcs = anchored
-
-    return _stitch_halo_segments(
-        seg_lcs,
-        seg_wmaps,
-        seg_werrs,
-        split_arr,
-        seg_scales,
-        normalize=normalize,
-        compute_uncertainty=optim_cfg.compute_uncertainty,
+    series = np.empty((len(sums) + rows.size, cadences.size))
+    for k, total in enumerate(unit_series(stamp.flux, sums, cadences)):
+        series[k] = total
+    pixels = series[len(sums) :]
+    for where, values in stamp.flux.blocks(cadences, rows, cols, BLOCK):
+        pixels[:, where] = values.T
+    times, repairs = stamp.times[cadences], None
+    expected = cosmic_rays_expected(stamp.dt_days, cosmic_rays_mitigated(stamp.tpf))
+    if config.mask_cosmic_rays and expected and rows.size >= 5:
+        repairs = repair_cosmic_rays(pixels, times, stamp.dt_days)
+    return _Inputs(
+        sums=sums,
+        rows=rows,
+        cols=cols,
+        cadences=cadences,
+        times=times,
+        series=series,
+        repairs=repairs,
+        choice=choice,
+        halo=halo,
+        report=report,
+        charge_lost=charge_lost,
+        not_finite=not_finite,
     )
 
 
-def _load_tpf_auxiliary_views(
-    tpf_obj: TargetPixelFile | None,
-    flux_view: np.ndarray,
-    *,
-    flux_err: np.ndarray | None,
-    flux_unit_raw: Any,
-    convert_counts: bool,
-    exp_sec: float,
-    flux_scale: float,
-    mask_cfg: MaskConfig,
+def _fit(
+    inputs: _Inputs, w_init: np.ndarray | None, config: OptimConfig
+) -> tuple[HaloFitResult, np.ndarray]:
+    """Find the weight of every row. Returns the fit, and each row's share of the flux."""
+    start = inputs.starting_weights(w_init)
+    if inputs.sums:
+        return solve_in_contribution_space(
+            inputs.series, inputs.times, w_init_phys=start, config=config
+        )
+    fit = fit_weights(inputs.series, inputs.times, w_init=start, config=config)
+    return fit, flux_shares(inputs.series, fit.weights, default=fit.weights)
+
+
+# --------------------------------------------------------------------------- the results
+
+
+def _centroids(
+    stamp: Stamp, inputs: _Inputs, weightmap: np.ndarray
+) -> tuple[u.Quantity, u.Quantity]:
+    """Column and row of the centre of the weighted light in every cadence.
+
+    Without any light it is the centre of the weights, and NaN if no pixel is finite.
+    """
+    rows, cols = inputs.every_pixel()
+    weights = weightmap[rows, cols]
+    # The first in_units pixels belong to summed columns, the rest are halo pixels.
+    in_units = rows.size - inputs.rows.size
+    x = float(tpf_attribute(stamp.tpf, "column", 0) or 0) + cols
+    y = float(tpf_attribute(stamp.tpf, "row", 0) or 0) + rows
+    total = float(np.sum(weights))
+    default = [float(np.dot(weights, at) / total) if total > 0.0 else np.nan for at in (x, y)]
+    centre = np.full((2, stamp.flux.shape[0]), np.nan)
+
+    def measure(cadences: slice | np.ndarray, flux: np.ndarray) -> None:
+        finite = np.isfinite(flux)
+        light = np.where(finite, np.maximum(flux, 0.0), 0.0) * weights[None, :]
+        amount = np.sum(light, axis=1)
+        lit = amount > 0.0
+        for k, at in enumerate((x, y)):
+            dark = np.where(np.any(finite, axis=1), default[k], np.nan)
+            centre[k, cadences] = np.where(lit, (light @ at) / np.where(lit, amount, 1.0), dark)
+
+    for where in blocks(stamp.flux.shape[0]):
+        measure(where, stamp.flux.read(where, rows, cols))
+    if inputs.any_repaired:  # again for these cadences, from the mended pixels
+        mended = np.flatnonzero(inputs.repaired)
+        for where in blocks(mended.size):
+            some = mended[where]
+            pixels = inputs.pixels[:, some].T
+            if in_units:
+                flux = np.asfortranarray(stamp.flux.read(inputs.cadences[some], rows, cols))
+                flux[:, in_units:] = pixels
+                pixels = flux
+            measure(inputs.cadences[some], pixels)
+    return u.Quantity(centre[0], unit=u.pixel), u.Quantity(centre[1], unit=u.pixel)
+
+
+def _flux_error(stamp: Stamp, inputs: _Inputs, weightmap: np.ndarray, norm: float) -> np.ndarray:
+    """1-sigma error of the light curve; NaN without uncertainties and in unused cadences."""
+    n_cadences, _, nx = stamp.flux.shape
+    error = np.full(n_cadences, np.nan)
+    if stamp.noise is None:
+        return error
+    rows, cols = inputs.every_pixel()
+    # The shot noise of a mended pixel belongs to its mended flux, without the cosmic ray.
+    mean_rates = np.mean(inputs.pixels, axis=1) if inputs.any_repaired else None
+    noise = _noise_with_fallback(stamp, inputs.cadences, rows, cols, mean_rates)
+    repairs = None
+    if inputs.any_repaired:
+        repairs = inputs.repairs.in_cube(inputs.rows, inputs.cols, inputs.cadences, nx)
+    used = inputs.cadences
+    error[used] = light_curve_error(noise, weightmap, norm=norm, repairs=repairs)[used]
+    return error
+
+
+def _describe(
+    stamp: Stamp, inputs: _Inputs, fit: HaloFitResult, config: OptimConfig, flux: np.ndarray
 ) -> dict[str, Any]:
-    """Read native float32 auxiliary views and ``HALOCVER=1`` metadata without full-cube copies."""
-    _, ny, nx = flux_view.shape
-    flux_err_view: np.ndarray | None = None
-    flux_err_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_err", None) is not None:
-        fe_cand = _raw_view(tpf_obj.flux_err)
-        fe_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_ERR", getattr(tpf_obj.flux_err, "unit", flux_unit_raw)
-        )
-        if convert_counts and _is_integrated_count_unit(fe_unit):
-            flux_err_scale = 1.0 / exp_sec
-        if np.any(np.isfinite(fe_cand) & (fe_cand > 0.0)):
-            flux_err_view = fe_cand
-    elif flux_err is not None:
-        fe_cand = _raw_view(flux_err)
-        if np.any(np.isfinite(fe_cand) & (fe_cand > 0.0)):
-            flux_err_view = fe_cand
-
-    flux_bkg_view: np.ndarray | None = None
-    flux_bkg_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_bkg", None) is not None:
-        flux_bkg_view = _raw_view(tpf_obj.flux_bkg)
-        fb_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_BKG", getattr(tpf_obj.flux_bkg, "unit", flux_unit_raw)
-        )
-        if convert_counts and _is_integrated_count_unit(fb_unit):
-            flux_bkg_scale = 1.0 / exp_sec
-
-    flux_bkg_err_view: np.ndarray | None = None
-    flux_bkg_err_scale = 1.0
-    if tpf_obj is not None and getattr(tpf_obj, "flux_bkg_err", None) is not None:
-        fbe_cand = _raw_view(tpf_obj.flux_bkg_err)
-        fbe_unit = _resolve_tpf_column_unit(
-            tpf_obj, "FLUX_BKG_ERR", getattr(tpf_obj.flux_bkg_err, "unit", flux_unit_raw)
-        )
-        if convert_counts and _is_integrated_count_unit(fbe_unit):
-            flux_bkg_err_scale = 1.0 / exp_sec
-        if np.any(np.isfinite(fbe_cand) & (fbe_cand > 0.0)):
-            flux_bkg_err_view = fbe_cand
-
-    if tpf_obj is None:
-        return {
-            "flux_err_view": flux_err_view,
-            "flux_err_scale": flux_err_scale,
-            "flux_bkg_view": flux_bkg_view,
-            "flux_bkg_scale": flux_bkg_scale,
-            "flux_bkg_err_view": flux_bkg_err_view,
-            "flux_bkg_err_scale": flux_bkg_err_scale,
-            "pq_2d": np.zeros((ny, nx), dtype=np.uint16),
-            "bkgsub": False,
-            "bkg_order": None,
-            "smear_err_2d": None,
-            "bkg_cov": None,
-            "pc1": None,
-            "pc2": None,
-            "tgt_coord": None,
-            "resolved_tmag": mask_cfg.target_mag,
-            "wcs_obj": None,
-            "obs_time_obj": None,
-            "mission_val": None,
-        }
-
-    pq_2d = read_pixel_quality(tpf_obj)
-    bkgsub = read_bkgsub_state(tpf_obj, warn_legacy_mundey=True)
-    bkg_order = infer_bkg_poly_order(tpf_obj)
-    smear_err_2d = read_smear_err(tpf_obj, quality_mask=True)
-    if convert_counts and smear_err_2d is not None:
-        se_unit = _resolve_tpf_column_unit(tpf_obj, "SMEAR_ERR", flux_unit_raw)
-        if _is_integrated_count_unit(se_unit):
-            smear_err_2d = smear_err_2d / exp_sec
-    bkg_cov = read_bkg_covariance(tpf_obj, quality_mask=True)
-    if convert_counts and bkg_cov is not None:
-        chol_unit = _resolve_tpf_column_unit(
-            tpf_obj, "BKG_CHOL", _resolve_hdu_unit(tpf_obj, "BKG_CHOL", flux_unit_raw)
-        )
-        if _is_integrated_count_unit(chol_unit):
-            bkg_cov = BkgCovariance(chol=bkg_cov.chol / exp_sec, basis=bkg_cov.basis)
-
-    pc1 = _raw_view(tpf_obj.pos_corr1) if getattr(tpf_obj, "pos_corr1", None) is not None else None
-    pc2 = _raw_view(tpf_obj.pos_corr2) if getattr(tpf_obj, "pos_corr2", None) is not None else None
-    tgt_coord = (
-        (float(tpf_obj.ra), float(tpf_obj.dec))
-        if getattr(tpf_obj, "ra", None) is not None and getattr(tpf_obj, "dec", None) is not None
-        else None
-    )
-    resolved_tmag = (
-        mask_cfg.target_mag
-        if mask_cfg.target_mag is not None
-        else _estimate_target_mag(
-            tpf=tpf_obj,
-            flux=flux_view,
-            mission=getattr(tpf_obj, "mission", None),
-            flux_scale=flux_scale,
-        )
-    )
-    return {
-        "flux_err_view": flux_err_view,
-        "flux_err_scale": flux_err_scale,
-        "flux_bkg_view": flux_bkg_view,
-        "flux_bkg_scale": flux_bkg_scale,
-        "flux_bkg_err_view": flux_bkg_err_view,
-        "flux_bkg_err_scale": flux_bkg_err_scale,
-        "pq_2d": pq_2d,
-        "bkgsub": bkgsub,
-        "bkg_order": bkg_order,
-        "smear_err_2d": smear_err_2d,
-        "bkg_cov": bkg_cov,
-        "pc1": pc1,
-        "pc2": pc2,
-        "tgt_coord": tgt_coord,
-        "resolved_tmag": resolved_tmag,
-        "wcs_obj": _resolve_tpf_wcs(tpf_obj),
-        "obs_time_obj": _resolve_tpf_obs_time(tpf_obj),
-        "mission_val": getattr(tpf_obj, "mission", None),
+    """What was done and how it went, for ``lc.meta``."""
+    objective = config.objective
+    if not isinstance(objective, str):
+        objective = getattr(objective, "__name__", "custom")
+    meta: dict[str, Any] = {
+        "HALO_OBJ": str(objective)[:32],
+        "HALO_LAG": int(config.lag),
+        "BKGSUB": bool(stamp.background_subtracted),
     }
+    if stamp.background_order is not None:
+        meta["BKG_ORD"] = int(stamp.background_order)
+    if inputs.repairs is not None:
+        meta["NCRPIX"] = inputs.repairs.count
 
-
-def _parse_aperture_mask_and_annulus(
-    tpf_obj: TargetPixelFile | None,
-    ny: int,
-    nx: int,
-    mask_cfg: MaskConfig,
-) -> np.ndarray:
-    """Resolve ``aperture_mask`` (string or 2D array) and optional radial annulus ``rr``."""
-    if tpf_obj is not None:
-        parsed_ap = np.asarray(tpf_obj._parse_aperture_mask(mask_cfg.aperture_mask), dtype=bool)
-    elif isinstance(mask_cfg.aperture_mask, str):
-        if mask_cfg.aperture_mask != "all":
-            raise ValueError(
-                f"String aperture_mask={mask_cfg.aperture_mask!r} requires a TargetPixelFile; "
-                "pass 'all' or a 2D boolean mask for raw 3D arrays."
-            )
-        parsed_ap = np.ones((ny, nx), dtype=bool)
-    else:
-        parsed_ap = np.asarray(mask_cfg.aperture_mask, dtype=bool)
-
-    if mask_cfg.rr is not None:
-        rmin, rmax = float(mask_cfg.rr[0]), float(mask_cfg.rr[1])
-        xx, yy = np.meshgrid(np.arange(nx, dtype=np.float64) - nx / 2.0, np.arange(ny, dtype=np.float64) - ny / 2.0)
-        rad = np.hypot(xx, yy)
-        parsed_ap = parsed_ap & (rad >= rmin) & (rad <= rmax)
-    return parsed_ap
-
-
-def _resolve_w_init_vector(
-    w_init: np.ndarray | None,
-    rows_h: np.ndarray,
-    cols_h: np.ndarray,
-    ny: int,
-    nx: int,
-) -> np.ndarray | None:
-    """Validate and extract 1D ``(M,)`` initial simplex weights from 1D or 2D ``w_init``."""
-    if w_init is None:
-        return None
-    w_arr = np.asarray(w_init, dtype=np.float64)
-    if w_arr.ndim == 2:
-        if w_arr.shape != (ny, nx):
-            raise ValueError(f"2D w_init shape {w_arr.shape} does not match {(ny, nx)}.")
-        ext = np.where(
-            np.isfinite(w_arr[rows_h, cols_h]) & (w_arr[rows_h, cols_h] > 0.0),
-            w_arr[rows_h, cols_h],
-            0.0,
+    # Reported, never tuned to: what the masks removed and where the weight went.
+    eligibility = inputs.choice.eligibility
+    cards = dict(eligibility.header_cards())
+    weights = fit.weights[len(inputs.sums) :]
+    if float(np.sum(weights)) > 0.0:
+        cards |= weight_diagnostics(
+            weights,
+            inputs.rows,
+            inputs.cols,
+            eligibility,
+            inputs.halo,
+            np.mean(inputs.pixels, axis=1),
+            lightcurve=flux,
+            pos_corr=stamp.pointing,
         )
-        s_ext = float(np.sum(ext))
-        return ext / s_ext if s_ext > 0.0 else None
-    if w_arr.ndim == 1:
-        if w_arr.shape != (rows_h.size,):
-            raise ValueError(f"1D w_init shape {w_arr.shape} does not match ({rows_h.size},).")
-        return w_arr
-    raise ValueError(f"w_init must be 1D (M,) or 2D (ny, nx), got shape {w_arr.shape}.")
+    meta["ELIGIBILITY"] = cards
+    meta |= _solver_meta(fit)
+    if config.compute_uncertainty and fit.weight_std is not None:
+        unknown = np.all(np.isnan(fit.weight_std))
+        meta["WEIGHTMAP_ERR"] = inputs.on_stamp(fit.weight_std, np.nan if unknown else 0.0)
+    return meta
+
+
+def _new_light_curve(stamp: Stamp, meta: dict[str, Any], **columns: Any) -> HaloLightCurve:
+    """A light curve of the class that suits the mission, with the facts from the file."""
+    tpf = stamp.tpf
+    inherited = dict(getattr(tpf, "meta", None) or {})
+    inherited.pop("FILENAME", None)
+    inherited.pop("filename", None)
+    mission = str(stamp.mission or "").upper()
+    kind, own = HaloLightCurve, None
+    if isinstance(tpf, TessTargetPixelFile) or mission == "TESS":
+        kind, own = HaloTessLightCurve, ("sector", "camera", "ccd")
+    elif isinstance(tpf, KeplerTargetPixelFile) or mission in ("KEPLER", "K2"):
+        kind, own = HaloKeplerLightCurve, ("channel", "campaign", "quarter")
+    if own is not None:
+        names = ("quality", "cadenceno", "ra", "dec", "targetid", "mission", *own)
+        columns |= {name: tpf_attribute(tpf, name) for name in names}
+        columns["label"] = tpf.get_keyword("OBJECT") if hasattr(tpf, "get_keyword") else None
+    lc = kind(time=stamp.time, meta=inherited | meta, **columns)
+    for name in ("pos_corr1", "pos_corr2"):
+        offset = tpf_attribute(tpf, name)
+        if offset is not None:
+            lc[name] = offset
+    return lc
+
+
+def _light_curve(
+    stamp: Stamp,
+    inputs: _Inputs,
+    fit: HaloFitResult,
+    shares: np.ndarray,
+    config: OptimConfig,
+    normalize: bool,
+) -> HaloLightCurve:
+    """Put together the light curve that the weights in ``fit`` give."""
+    n_cadences, used = stamp.flux.shape[0], inputs.cadences
+
+    # Clipped outliers are left out of the mean but stay in the light curve.
+    inlier = np.zeros(n_cadences, dtype=bool)
+    inlier[used[fit.inlier_mask]] = True
+    in_mean = fit.inlier_mask if np.any(fit.inlier_mask) else slice(None)
+    mean_flux = mean_or_one(fit.raw_flux[in_mean])
+    norm = mean_flux if normalize else 1.0
+
+    flux = np.full(n_cadences, np.nan)
+    flux[used] = fit.raw_flux / norm
+    weightmap = inputs.on_stamp(fit.weights)
+    flux_err = _flux_error(stamp, inputs, weightmap, norm)
+    centroid_col, centroid_row = _centroids(stamp, inputs, weightmap)
+    meta = {"WEIGHTMAP": weightmap} | _describe(stamp, inputs, fit, config, flux)
+
+    report = inputs.report
+    if report is not None:
+        report = finalize_superpixel_report(
+            report,
+            design=inputs.series,
+            times=inputs.times,
+            weights=fit.weights,
+            shares=shares,
+            flux=fit.raw_flux / mean_flux,
+            flux_err=flux_err[used] / (1.0 if normalize else mean_flux),
+            config=config,
+            pos_corr=tuple(at_cadences(x, used, n_cadences) for x in stamp.pointing),
+            dt_days=stamp.dt_days,
+        )
+        meta["SUPERPIXEL_REPORT"] = report
+        meta |= {key: value for key, (value, _) in report.header_cards().items()}
+
+    def with_unit(values: np.ndarray) -> np.ndarray | u.Quantity:
+        relative = normalize or stamp.unit in (None, u.dimensionless_unscaled)
+        return values if relative else u.Quantity(values, unit=stamp.unit)
+
+    lc = _new_light_curve(
+        stamp,
+        meta,
+        flux=with_unit(flux),
+        flux_err=with_unit(flux_err),
+        centroid_col=centroid_col,
+        centroid_row=centroid_row,
+    )
+    lc["inlier_mask"] = inlier
+    lc["halo_quality"] = _halo_quality_flags(
+        n_cadences,
+        input_ok=stamp.usable_cadences,
+        mask_res=inputs.choice,
+        act_idx=used,
+        inlier_active=fit.inlier_mask,
+        repaired_active=inputs.repaired,
+        superpixel_invalid_mask=inputs.charge_lost,
+        superpixel_glitch_mask=inputs.not_finite,
+    )
+    if report is not None:
+        excess = float(report.scatter_factor)
+        # The measured scatter may raise the error, never lower it.
+        excess = max(excess, 1.0) if np.isfinite(excess) else 1.0
+        lc["flux_err_empirical"] = with_unit(flux_err * excess)
+    return lc
+
+
+def _extract(
+    stamp: Stamp,
+    mask_config: MaskConfig,
+    optim_config: OptimConfig,
+    normalize: bool,
+    w_init: np.ndarray | None,
+    part: str = "",
+) -> HaloLightCurve:
+    """Extract the light curve of one unsplit observation, or of the named ``part`` of one."""
+    inputs = _prepare_inputs(stamp, mask_config)
+    fit, shares = _fit(inputs, w_init, optim_config)
+    warn_if_not_converged(fit, part)
+    return _light_curve(stamp, inputs, fit, shares, optim_config, normalize)
+
+
+def _extract_parts(
+    stamp: Stamp,
+    split_times: Sequence[float] | np.ndarray,
+    mask_config: MaskConfig,
+    optim_config: OptimConfig,
+    normalize: bool,
+    w_init: np.ndarray | None,
+) -> HaloLightCurve:
+    """Extract each part of an observation split at ``split_times``, and join them."""
+    splits, parts = split_cadences(stamp.times, split_times)
+    if w_init is not None and np.ndim(w_init) == 1:
+        raise ValueError("When split_times is provided, w_init must be None or 2D (ny, nx).")
+    segments = []
+    for number, cadences in enumerate(parts, start=1):
+        name = f"Part {number} of {len(parts)}"
+        segment = stamp.part(cadences)
+        segments.append(_extract(segment, mask_config, optim_config, normalize, w_init, name))
+    scales = None
+    if not normalize:
+        segments, scales = match_flux_scales(stamp, segments, mask_config)
+    return join_segments(segments, splits, scales)
+
+
+# --------------------------------------------------------------------- the main function
 
 
 @in_float64
@@ -1185,368 +603,132 @@ def extract_halo_lightcurve(
     aperture_mask: str | np.ndarray | None = None,
     split_times: np.ndarray | list[float] | tuple[float, ...] | None = None,
     objective: str | Callable[..., Any] | None = None,
-    lag: int | None = None,
     sigclip: bool | None = None,
     normalize: bool = True,
     compute_uncertainty: bool | None = None,
-    w_init: np.ndarray | None = None,
+    superpixels: str | None = None,
     times: np.ndarray | Time | None = None,
     flux_err: np.ndarray | None = None,
     mask_config: MaskConfig | None = None,
     optim_config: OptimConfig | None = None,
+    lag: int | None = None,
+    w_init: np.ndarray | None = None,
     legacy_tv: bool | None = None,
     **kwargs: Any,
 ) -> HaloLightCurve:
-    """Extract a halo-photometry :class:`HaloLightCurve` with coherent ``flux_err``.
+    """Extract the light curve of a bright star from the halo of unsaturated pixels around it.
 
-    Accepts a ``lightkurve.TargetPixelFile``, a TPF FITS path / ``HDUList``, or
-    a raw 3D ``(N_cad, ny, nx)`` NumPy array. Pass any registered name in
-    :data:`~halophot.OBJECTIVES` or a custom JAX callable as ``objective=...``.
-    Additional masking or solver fields from :class:`MaskConfig` and
-    :class:`OptimConfig` may be passed either via ``mask_config`` /
-    ``optim_config`` or directly as keyword arguments.
+    The light curve is a weighted sum of the halo pixels. The weights are not negative, add
+    up to one, and are chosen to minimise the total variation of the light curve.
+    ``halophot.extract_halo_lightcurve(tpf)`` is enough for most stars. The options you may
+    want next, all given by name:
+
+    * ``aperture_mask``: which pixels may be used at all;
+    * ``sigclip=True``: leave outliers out when the weights are chosen;
+    * ``split_times``: fit parts of the observation separately;
+    * ``remove_contaminants=True``: leave out the pixels of other stars;
+    * ``halo_fraction``: how far out pixels are used, as a fraction of the sky (default 0.1);
+    * ``sky_level``: the sky in e-/s per pixel, for an array;
+    * ``superpixels="contained"``: also use saturated columns (``"all"``: even those that run
+      off the edge);
+    * ``solver="lp"``: the exact solver.
+
+    The rest is advanced, and is described under "Other Parameters", :class:`MaskConfig` and
+    :class:`OptimConfig`.
+
+    Parameters
+    ----------
+    tpf : TargetPixelFile, str, path-like, HDUList or ndarray
+        A ``lightkurve.TargetPixelFile``, a TPF FITS path / ``HDUList``, or a raw 3D
+        ``(N_cad, ny, nx)`` array of background-subtracted flux. A raw array should
+        come with ``times`` and needs either ``sky_level`` or ``halo_fraction=None``
+        (the halo-bearing floor needs the sky, which a target pixel file supplies in
+        ``FLUX_BKG``); without one of those a ``ValueError`` is raised.
+    aperture_mask : str or ndarray, optional
+        The pixels that may be used at all; by default the whole stamp.
+    split_times : array-like of float, optional
+        Times strictly inside the observation at which to split it; each segment
+        is fitted separately and the segments are stitched (``WEIGHTMAP`` then has
+        one map per segment, plus ``SPLIT_TIMES`` and ``SEGMENT_SCALES``).
+    objective : str or callable, optional
+        What to minimise: a name in :data:`~halophot.OBJECTIVES` (default ``"tv"``) or a
+        custom JAX function (see :func:`optimise_halo`).
+    sigclip : bool, optional
+        Leave local flux outliers out of the weight fit and mark them in ``inlier_mask``
+        (default ``False``).
+    normalize : bool, default True
+        If ``True`` the flux is divided by its mean (unit-mean light curve); if
+        ``False`` it is the weighted sum of the pixel fluxes in their own units.
+    compute_uncertainty : bool, optional
+        Also estimate the uncertainties of the weights (``WEIGHTMAP_ERR``), by leaving out
+        one block of time at a time (default ``False``; four blocks, split at long gaps).
+    superpixels : {"none", "contained", "all"}, optional
+        ``"contained"`` also uses the summed charge of the saturated columns that keep all of it
+        on the stamp. ``"all"`` also uses those that run off one edge of the stamp or CCD, summed
+        from the star's row to the end that is on the stamp; amplitudes then have an extra error,
+        given by the header card ``SPGAINER``. Both are for *TESS* 20-s and 2-min data, and cannot
+        be combined with ``solver="lp"``.
+
+    Other Parameters
+    ----------------
+    times : array-like or astropy ``Time``, optional
+        For a raw array only: times of the cadences, in days (``btjd`` unless the
+        median exceeds 2.4e6, then ``jd``). Without it, a spacing of
+        1/48 day (30 minutes) is assumed, with a warning.
+    flux_err : ndarray, optional
+        For a raw array only: flux uncertainties of every pixel, shape ``(N_cad, ny, nx)``.
+    mask_config : MaskConfig, optional
+        Advanced options for choosing pixels and cadences; see :class:`MaskConfig`.
+    optim_config : OptimConfig, optional
+        Advanced options for the solver; see :class:`OptimConfig`.
+    **kwargs
+        Any field of the two config objects may also be given as a keyword (for example
+        ``solver="lp"``, ``halo_fraction=0.05``, ``sky_level=20.0``, ``maxiter=300``). A
+        keyword, here or above, wins over the config object.
+    lag : int, optional
+        Compare each cadence with the one ``lag`` later (default 1).
+    w_init : ndarray, optional
+        Weights to start from: a ``(ny, nx)`` map, or one weight per fitted pixel (after one
+        per summed column, if columns are summed).
+    legacy_tv : bool, optional
+        Deprecated, has no effect.
+
+    Returns
+    -------
+    HaloLightCurve
+        Columns ``time``, ``flux``, ``flux_err``, ``centroid_col``, ``centroid_row``,
+        ``inlier_mask`` and ``halo_quality`` (plus ``flux_err_empirical`` if columns
+        are summed). ``lc.meta`` holds ``WEIGHTMAP`` and the solver
+        outcome (``HALOCONV``, ``HALOEXIT``, ...); ``HALOCONV = False`` is common
+        on long light curves and is not a measure of accuracy.
+
+    Raises
+    ------
+    ValueError
+        For unsupported option combinations, among them ``solver="lp"`` with
+        ``sigclip=True``, ``lag != 1``, a non-``"tv"`` objective,
+        ``compute_uncertainty=True`` or summed columns, and for a
+        missing sky level (see ``tpf``).
     """
     if legacy_tv is not None:
-        warnings.warn(
+        warn_user(
             "legacy_tv is deprecated and has no effect; halophot now optimizes "
             "physical simplex weights directly.",
             DeprecationWarning,
-            stacklevel=3,
         )
-
-    mask_cfg, optim_cfg = _resolve_configs(
-        mask_config,
-        optim_config,
-        aperture_mask=aperture_mask,
-        objective=objective,
-        lag=lag,
-        sigclip=sigclip,
-        compute_uncertainty=compute_uncertainty,
-        extra_kwargs=kwargs,
-    )
-    if isinstance(mask_cfg.sub, bool) or int(mask_cfg.sub) < 1:
-        raise ValueError(f"sub must be an integer >= 1, got {mask_cfg.sub!r}.")
-    sub_int = int(mask_cfg.sub)
-
-    tpf_obj, flux_view, time_obj, flux_unit_attr = _coerce_input(tpf, times)
-    n_cad, ny, nx = flux_view.shape
-    if n_cad < 2:
-        raise ValueError(f"Input must have at least 2 cadences, got {n_cad}.")
-
-    times_all = np.asarray(time_obj.value, dtype=np.float64)
-    fin_times = times_all[np.isfinite(times_all)]
-    if fin_times.size < 2:
-        raise ValueError("Input contains fewer than 2 finite timestamps.")
-    pos_diffs = np.diff(fin_times)
-    pos_diffs = pos_diffs[pos_diffs > 0.0]
-    dt_days = float(np.median(pos_diffs)) if pos_diffs.size > 0 else (1.0 / 48.0)
-
-    flux_unit_raw = (
-        _resolve_tpf_column_unit(tpf_obj, "FLUX", flux_unit_attr)
-        if tpf_obj is not None
-        else flux_unit_attr
-    )
-    convert_counts = _is_integrated_count_unit(flux_unit_raw)
-    exp_sec = _resolve_cadence_exposure_sec(tpf_obj, dt_days) if (convert_counts and tpf_obj is not None) else 1.0
-    flux_scale = (1.0 / exp_sec) if convert_counts else 1.0
-    eff_flux_unit = _integrated_to_rate_unit(flux_unit_raw) if convert_counts else flux_unit_attr
-
-    if split_times is not None:
-        return _extract_split_lightcurve(
-            tpf_obj,
-            flux_view,
-            time_obj,
-            times_all,
-            fin_times,
-            split_times,
-            flux_err=flux_err,
-            w_init=w_init,
-            normalize=normalize,
-            mask_cfg=mask_cfg,
-            optim_cfg=optim_cfg,
-            flux_unit_raw=flux_unit_raw,
-            convert_counts=convert_counts,
-            exp_sec=exp_sec,
-            flux_scale=flux_scale,
-        )
-
-    parsed_ap = _parse_aperture_mask_and_annulus(tpf_obj, ny, nx, mask_cfg)
-    aux = _load_tpf_auxiliary_views(
-        tpf_obj,
-        flux_view,
-        flux_err=flux_err,
-        flux_unit_raw=flux_unit_raw,
-        convert_counts=convert_counts,
-        exp_sec=exp_sec,
-        flux_scale=flux_scale,
-        mask_cfg=mask_cfg,
-    )
-
-    mask_res = build_halo_masks(
-        flux_view,
-        flux_err=aux["flux_err_view"],
-        flux_bkg=aux["flux_bkg_view"],
-        bkgsub=aux["bkgsub"],
-        pixel_quality=aux["pq_2d"],
-        aperture_mask=parsed_ap,
-        cadence_quality_mask=np.isfinite(times_all),
-        pos_corr1=aux["pc1"],
-        pos_corr2=aux["pc2"],
-        wcs=aux["wcs_obj"],
-        target_coord=aux["tgt_coord"],
-        target_mag=aux["resolved_tmag"],
-        obs_time=aux["obs_time_obj"],
-        mission=aux["mission_val"],
-        dt_days=dt_days,
-        flux_scale=flux_scale,
-        flux_err_scale=aux["flux_err_scale"],
-        flux_bkg_scale=aux["flux_bkg_scale"],
-        config=mask_cfg,
-    )
-
-    rows_all, cols_all = np.where(mask_res.pixel_mask)
-    rows_h, cols_h = _staggered_subsample(rows_all, cols_all, sub_int)
-    if rows_h.size < 1:
-        raise ValueError("No halo pixels remained after subsampling.")
-
-    # Extract ONLY active halo pixels (M, N_good) into float64!
-    active_cad = mask_res.cadence_mask
-    act_idx = np.flatnonzero(active_cad)
-    pixels_active = np.empty((rows_h.size, act_idx.size), dtype=np.float64)
-    for start in range(0, act_idx.size, _ERR_CHUNK_CADENCES):
-        stop = min(start + _ERR_CHUNK_CADENCES, act_idx.size)
-        ch = np.asarray(flux_view[act_idx[start:stop]][:, rows_h, cols_h], dtype=np.float64)
-        if flux_scale != 1.0:
-            ch = ch * flux_scale
-        pixels_active[:, start:stop] = ch.T
-    times_active = times_all[act_idx]
-
-    w_init_vec = _resolve_w_init_vector(w_init, rows_h, cols_h, ny, nx)
-    fit = optimise_halo(pixels_active, times_active, w_init=w_init_vec, config=optim_cfg)
-
-    weightmap_2d = np.zeros((ny, nx), dtype=np.float64)
-    weightmap_2d[rows_h, cols_h] = fit.weights
-
-    # Exclude !inlier_mask ONLY during optimization & baseline normalization; preserve all finite cadences.
-    inlier_cad_mask = np.zeros(n_cad, dtype=bool)
-    inlier_cad_mask[act_idx[fit.inlier_mask]] = True
-    norm_idx = fit.inlier_mask if np.any(fit.inlier_mask) else np.ones(act_idx.size, dtype=bool)
-
-    mean_flux_norm = float(np.mean(fit.raw_flux[norm_idx]))
-    if not np.isfinite(mean_flux_norm) or abs(mean_flux_norm) <= 1e-30:
-        mean_flux_norm = 1.0
-    norm_scale = mean_flux_norm if normalize else 1.0
-
-    lc_flux = np.full(n_cad, np.nan, dtype=np.float64)
-    lc_flux[act_idx] = fit.raw_flux / norm_scale
-
-    shot_var_2d: np.ndarray | None = None
-    if _is_photon_rate_unit(eff_flux_unit):
-        shot_var_2d = _compute_detector_shot_var(
-            tpf_obj,
-            flux_view,
-            aux["flux_bkg_view"],
-            active_cad,
-            rows_h,
-            cols_h,
-            bkgsub=aux["bkgsub"],
-            dt_days=dt_days,
-            flux_scale=flux_scale,
-            bkg_scale=aux["flux_bkg_scale"],
-        )
-
-    bg_mask_2d = (aux["pq_2d"] & np.uint16(PixelQuality.BKG_USED)) != 0
-    has_any_err = (
-        aux["flux_err_view"] is not None
-        or aux["smear_err_2d"] is not None
-        or aux["bkg_cov"] is not None
-        or aux["flux_bkg_err_view"] is not None
-    )
-    if has_any_err:
-        lc_flux_err = compute_coherent_flux_err(
-            weightmap_2d,
-            flux_err=aux["flux_err_view"],
-            smear_err=aux["smear_err_2d"],
-            bkg_cov=aux["bkg_cov"],
-            flux_bkg_err=aux["flux_bkg_err_view"],
-            bg_mask=bg_mask_2d if np.any(bg_mask_2d) else None,
-            shot_var=shot_var_2d,
-            bkgsub=aux["bkgsub"],
-            bkg_order=aux["bkg_order"],
-            norm_factor=norm_scale,
-            flux_err_scale=aux["flux_err_scale"],
-            flux_bkg_err_scale=aux["flux_bkg_err_scale"],
-        )
-        lc_flux_err[~active_cad] = np.nan
-    else:
-        lc_flux_err = np.full(n_cad, np.nan, dtype=np.float64)
-
-    cent_col, cent_row = _compute_weighted_centroids(
-        flux_view,
-        rows_h,
-        cols_h,
-        fit.weights,
-        col_offset=float(getattr(tpf_obj, "column", 0) or 0) if tpf_obj is not None else 0.0,
-        row_offset=float(getattr(tpf_obj, "row", 0) or 0) if tpf_obj is not None else 0.0,
-        flux_scale=flux_scale,
-    )
-
-    obj_label = (
-        optim_cfg.objective
-        if isinstance(optim_cfg.objective, str)
-        else getattr(optim_cfg.objective, "__name__", "custom")
-    )
-    extra_meta: dict[str, Any] = {
-        "WEIGHTMAP": weightmap_2d,
-        "HALO_OBJ": str(obj_label)[:32],
-        "HALO_LAG": int(optim_cfg.lag),
-        "BKGSUB": bool(aux["bkgsub"]),
+    named = {
+        "aperture_mask": aperture_mask,
+        "objective": objective,
+        "sigclip": sigclip,
+        "compute_uncertainty": compute_uncertainty,
+        "superpixels": superpixels,
+        "lag": lag,
     }
-    if aux["bkg_order"] is not None:
-        extra_meta["BKG_ORD"] = int(aux["bkg_order"])
-    if optim_cfg.compute_uncertainty and fit.weight_std is not None:
-        werr_2d = (
-            np.full((ny, nx), np.nan, dtype=np.float64)
-            if np.all(np.isnan(fit.weight_std))
-            else np.zeros((ny, nx), dtype=np.float64)
-        )
-        werr_2d[rows_h, cols_h] = fit.weight_std
-        extra_meta["WEIGHTMAP_ERR"] = werr_2d
-
-    if not normalize and eff_flux_unit is not None and eff_flux_unit != u.dimensionless_unscaled:
-        flux_arg: np.ndarray | u.Quantity = u.Quantity(lc_flux, unit=eff_flux_unit)
-        err_arg: np.ndarray | u.Quantity = u.Quantity(lc_flux_err, unit=eff_flux_unit)
-    else:
-        flux_arg = lc_flux
-        err_arg = lc_flux_err
-
-    return _construct_halo_lightcurve(
-        tpf_obj,
-        time_obj=time_obj,
-        flux=flux_arg,
-        flux_err=err_arg,
-        inlier_mask=inlier_cad_mask,
-        centroid_col=cent_col,
-        centroid_row=cent_row,
-        extra_meta=extra_meta,
+    mask, optim = _resolve_configs(mask_config, optim_config, named, kwargs)
+    stamp = read_stamp(tpf, times, flux_err)
+    validate_superpixel_mode(
+        mask.superpixels, mission=stamp.mission, dt_days=stamp.dt_days, solver=optim.solver
     )
-
-
-def plot_diagnostics(
-    lc: lk.LightCurve,
-    tpf: Any | None = None,
-    *,
-    save_path: str | os.PathLike[str] | None = None,
-):
-    """Plot a multi-panel diagnostic figure for an extracted halo light curve.
-
-    Displays the median flux stamp (when ``tpf`` is supplied), the native
-    ``(ny, nx)`` halo ``WEIGHTMAP`` with colour bar, the extracted light curve
-    (highlighting ``sigclip`` outliers from ``lc['inlier_mask']``), and the
-    Lomb-Scargle amplitude power spectrum.
-    """
-    import matplotlib as mpl
-    import matplotlib.pyplot as plt
-
-    t_vals = np.asarray(lc.time.value, dtype=np.float64)
-    f_raw = lc.flux.value if hasattr(lc.flux, "value") else np.asarray(lc.flux)
-    f_vals = np.asarray(f_raw, dtype=np.float64)
-    f_unit = getattr(lc.flux, "unit", None)
-    unit_str = (
-        f" ({f_unit})"
-        if f_unit is not None and f_unit != u.dimensionless_unscaled
-        else " (relative)"
-    )
-
-    wmap_raw = lc.meta.get("WEIGHTMAP")
-    wmap_2d: np.ndarray | None = None
-    n_splits = 1
-    if wmap_raw is not None:
-        wm_arr = np.asarray(wmap_raw, dtype=np.float64)
-        if wm_arr.ndim == 3:
-            n_splits = wm_arr.shape[0]
-            wmap_2d = np.nanmean(wm_arr, axis=0)
-        elif wm_arr.ndim == 2:
-            wmap_2d = wm_arr
-
-    has_tpf = tpf is not None
-    if has_tpf:
-        fig, axes = plt.subplots(2, 2, figsize=(11.0, 8.0), constrained_layout=True)
-        ax_flux_map, ax_wmap, ax_lc, ax_pg = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
-    else:
-        fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), constrained_layout=True)
-        ax_flux_map = None
-        ax_wmap, ax_lc, ax_pg = axes[0], axes[1], axes[2]
-
-    if ax_flux_map is not None:
-        tpf_flux = _raw_view(tpf.flux) if hasattr(tpf, "flux") else _raw_view(tpf)
-        stride = max(1, tpf_flux.shape[0] // 256)
-        med_img = np.nanmedian(np.asarray(tpf_flux[::stride], dtype=np.float64), axis=0)
-        pos = np.isfinite(med_img) & (med_img > 0.0)
-        log_img = np.where(pos, np.log10(np.where(pos, med_img, 1.0)), np.nan)
-        cmap_f = mpl.colormaps["inferno"].with_extremes(bad="0.15")
-        im_f = ax_flux_map.imshow(log_img, origin="lower", cmap=cmap_f, aspect="auto")
-        fig.colorbar(im_f, ax=ax_flux_map, label=r"$\log_{10}$ Median Flux (e$^-$/s)")
-        ax_flux_map.set_xlabel("Column (pix)")
-        ax_flux_map.set_ylabel("Row (pix)")
-        ax_flux_map.set_title("Median Stamp Flux")
-
-    if wmap_2d is not None:
-        pos_w = np.isfinite(wmap_2d) & (wmap_2d > 0.0)
-        log_w = np.where(pos_w, np.log10(np.where(pos_w, wmap_2d, 1.0)), np.nan)
-        cmap_w = mpl.colormaps["viridis"].with_extremes(bad="0.15")
-        im_w = ax_wmap.imshow(log_w, origin="lower", cmap=cmap_w, aspect="auto")
-        fig.colorbar(im_w, ax=ax_wmap, label=r"$\log_{10}$ Weight")
-        title_w = "Halo Weightmap" if n_splits == 1 else f"Mean Halo Weightmap ({n_splits} splits)"
-        ax_wmap.set_title(title_w)
-    else:
-        ax_wmap.text(0.5, 0.5, "No WEIGHTMAP", ha="center", va="center", transform=ax_wmap.transAxes)
-        ax_wmap.set_title("Halo Weightmap")
-    ax_wmap.set_xlabel("Column (pix)")
-    ax_wmap.set_ylabel("Row (pix)")
-
-    fin = np.isfinite(t_vals) & np.isfinite(f_vals)
-    if "inlier_mask" in lc.colnames:
-        inl = np.asarray(lc["inlier_mask"], dtype=bool)
-        good = fin & inl
-        clipped = fin & (~inl)
-    else:
-        good = fin
-        clipped = np.zeros_like(fin, dtype=bool)
-
-    if np.any(good):
-        ax_lc.plot(t_vals[good], f_vals[good], ".", ms=2.5, alpha=0.8, label="Inliers")
-    if np.any(clipped):
-        ax_lc.plot(t_vals[clipped], f_vals[clipped], "x", color="tab:red", ms=4.5, label="Clipped (opt)")
-        ax_lc.legend(loc="best", fontsize=8)
-    ax_lc.set_xlabel(f"Time ({lc.time.format.upper()}, d)")
-    ax_lc.set_ylabel(f"Flux{unit_str}")
-    ax_lc.set_title(f"Halo Light Curve ({lc.meta.get('HALO_OBJ', 'tv')})")
-
-    if np.sum(good) >= 8:
-        t_g = t_vals[good]
-        f_g = f_vals[good]
-        med_g = float(np.median(f_g))
-        rel_g = (f_g / med_g - 1.0) if abs(med_g) > 1e-30 else (f_g - med_g)
-        span = max(float(t_g[-1] - t_g[0]), 1e-3)
-        dt_g = float(np.median(np.diff(t_g)))
-        f_nyq = 0.5 / max(dt_g, 1e-5)
-        ls = LombScargle(t_g, rel_g, normalization="psd")
-        spp = 2 if span * f_nyq > 5000.0 else 5
-        freq, power = ls.autopower(
-            minimum_frequency=1.0 / span,
-            maximum_frequency=f_nyq,
-            samples_per_peak=spp,
-        )
-        if freq.size > 1 and np.sum(power) > 0.0:
-            df_muhz = float(np.mean(np.diff(freq * _DAY_TO_MUHZ)))
-            psd = power * (float(np.std(rel_g * 1e6)) ** 2 / (float(np.sum(power)) * max(df_muhz, 1e-30)))
-            ax_pg.plot(freq * _DAY_TO_MUHZ, psd, lw=0.8, color="0.3")
-            ax_pg.set_yscale("log")
-    ax_pg.set_xlabel(r"Frequency ($\mu$Hz)")
-    ax_pg.set_ylabel(r"PSD (ppm$^2/\mu$Hz)")
-    ax_pg.set_title("Lomb-Scargle Power Spectrum")
-
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    return fig
+    if split_times is None:
+        return _extract(stamp, mask, optim, normalize, w_init)
+    return _extract_parts(stamp, split_times, mask, optim, normalize, w_init)

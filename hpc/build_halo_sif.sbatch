@@ -18,11 +18,11 @@ set -eo pipefail  # omit -u: Lmod reads unset variables (PS1) inside `module loa
 : "${MYFRED:=/fred/${OZ_PROJECT:-oz440}/$USER}"
 : "${SCRATCH:=/aphid/scratch-3month/$USER}"
 
-# Default to immutable v2.0.1 release tags; for pre-tag branch/commit builds override via:
+# Default to immutable v2.1.0 release tags; for pre-tag branch/commit builds override via:
 #   MUNDEY_REF=dev TESSBKGD_REF=dev HALOPHOT_REF=dev sbatch hpc/build_halo_sif.sbatch
-MUNDEY_REF="${MUNDEY_REF:-v2.0.1}"
-TESSBKGD_REF="${TESSBKGD_REF:-v2.0.1}"
-HALOPHOT_REF="${HALOPHOT_REF:-v2.0.1}"
+MUNDEY_REF="${MUNDEY_REF:-v2.1.0}"
+TESSBKGD_REF="${TESSBKGD_REF:-v2.1.0}"
+HALOPHOT_REF="${HALOPHOT_REF:-v2.1.0}"
 
 SUBMIT_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 if [ -n "${DEF_FILE:-}" ]; then
@@ -38,16 +38,19 @@ fi
 
 OUTDIR="$MYFRED/containers"
 SIF="$MYFRED/containers/halo-$(date +%Y%m%d).sif"
+SMOKE_SIF="$OUTDIR/halo-smoke-${SLURM_JOB_ID:-$$}.sif"
 mkdir -p "$OUTDIR" "$SCRATCH/apptainer"
 
 # Stage rootfs, layer cache, and partial .sif inside one per-job scratch directory (never /fred or /home).
 BUILD_DIR="$SCRATCH/apptainer/build-$SLURM_JOB_ID"
 export APPTAINER_TMPDIR="$BUILD_DIR/tmp"
 export APPTAINER_CACHEDIR="$BUILD_DIR/cache"
-export APPTAINER_BIND="/fred,/aphid/scratch-3month${JOBFS:+,$JOBFS}"
+# Do NOT set APPTAINER_BIND / SINGULARITY_BIND during `apptainer build --fakeroot`
+# (fails inside root-mapped user namespace when bind targets do not yet exist in the rootfs).
+unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH
 mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
 PART="$BUILD_DIR/$(basename "$SIF").part"
-trap 'rm -rf "$BUILD_DIR"' EXIT
+trap 'rm -rf "$BUILD_DIR"; rm -f "${SMOKE_SIF:-}"' EXIT
 df -h "$BUILD_DIR" | tail -1
 
 module -q load apptainer
@@ -69,9 +72,13 @@ if ! apptainer build --fakeroot --ignore-fakeroot-command \
     exit 1
 fi
 
-# Run CPU import, JAX/CUDA plugin ABI parity check, and CLI smoke test on $PART ($SCRATCH)
-# BEFORE moving into $MYFRED/containers so a failed check never clobbers a live halo-YYYYMMDD.sif.
-JAX_PLATFORMS=cpu apptainer exec "$PART" python - <<'PY'
+# Swinburne NT `/etc/apptainer/apptainer.conf` restricts `apptainer exec` to allowed container
+# directories (`/fred`, `/apps`), rejecting images on `/aphid/scratch-3month`. Move to `$SMOKE_SIF`
+# inside `$OUTDIR` (`/fred`), validate imports and CLIs, and atomically rename to `$SIF` on pass
+# (`SMOKE_SIF` is cleaned up by the EXIT trap if any check fails).
+mv -f "$PART" "$SMOKE_SIF"
+
+JAX_PLATFORMS=cpu apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" python - <<'PY'
 import importlib.metadata as md
 import jax
 import mundey
@@ -88,12 +95,14 @@ for cuda_pkg in ("jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt"):
             f"JAX/CUDA ABI version mismatch: jax={md.version('jax')} vs {cuda_pkg}={pkg_ver}"
         )
 
-for pkg in ("optax", "lightkurve", "mundey", "tessbkgd", "halophot"):
+for pkg in ("lightkurve", "mundey", "tessbkgd", "halophot"):
     print(pkg, md.version(pkg))
 PY
-JAX_PLATFORMS=cpu apptainer exec "$PART" halo --help >/dev/null
+JAX_PLATFORMS=cpu apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" halo --help >/dev/null
+JAX_PLATFORMS=cpu apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" tessbkgd --help >/dev/null
+JAX_PLATFORMS=cpu apptainer exec --bind /fred,/aphid/scratch-3month "$SMOKE_SIF" mundey --help >/dev/null
 
-mv -f "$PART" "$SIF"
+mv -f "$SMOKE_SIF" "$SIF"
 (cd "$OUTDIR" && sha256sum "$(basename "$SIF")" > "$SIF.sha256")
 ln -sfn "$SIF" "$MYFRED/containers/halo.sif"
 
