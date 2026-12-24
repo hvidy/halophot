@@ -1,12 +1,11 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-fancy-pypi-readme>=24.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "halophot"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "Kepler/K2 and TESS halo photometry with total variation regularization in JAX."
-readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [
@@ -68,6 +67,7 @@ halo = "halophot.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/hvidy/halophot"
+Documentation = "https://hvidy.github.io/halophot/"
 Repository = "https://github.com/hvidy/halophot"
 Issues = "https://github.com/hvidy/halophot/issues"
 
@@ -103,3 +103,18 @@ ignore = ["E501"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-ra"
+
+
+# PyPI shows the README on its own page, where relative links do not work. When the
+# package is built, these rules point the pictures and links at this version on GitHub.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{ path = "README.md" }]
+substitutions = [
+    # Pictures
+    { pattern = '(!\[[^\]]*\])\(/?(?!https?:)([^)\s]+)\)', replacement = '\1(https://raw.githubusercontent.com/hvidy/halophot/v$HFPR_VERSION/\2)' },
+    # Links to a heading in the README
+    { pattern = '\]\(#([^)\s]+)\)', replacement = '](https://github.com/hvidy/halophot/blob/v$HFPR_VERSION/README.md#\1)' },
+    # Links to other files
+    { pattern = '\]\(/?(?!https?:)([^)\s]+)\)', replacement = '](https://github.com/hvidy/halophot/blob/v$HFPR_VERSION/\1)' },
+]

@@ -4,10 +4,10 @@
 
 ## Using it on a star
 
-Install from GitHub. The PyPI packages `halophot`, `mundey` and `tessbkgd` are old, and `sippy` on PyPI is unrelated. For all four, see [docs/install.md](docs/install.md).
+Install from PyPI. You need Python 3.11 or later: on an older Python, `pip` silently installs an old version of `halophot`. `pip install sippy` gets an unrelated package: the one here is `sippy-astro`. For all four, see [docs/install.md](docs/install.md).
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
+pip install halophot
 ```
 
 ```python
