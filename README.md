@@ -58,11 +58,11 @@ star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want
 cube = halo[None] * star[:, None, None]
 cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
 
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, maxiter=2000)
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
 print(len(lc), lc.colnames)
 ```
 
-`maxiter` is the limit on solver steps; with the default, 500, this example stops at the limit and warns. If a real light curve gives that warning, run again with `maxiter=2000` and compare the two.
+`maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two.
 
 Start with the default options. But for a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](docs/bright-tess-star.md). [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
 

@@ -30,7 +30,7 @@ There are two modes.
 |---|---|
 | `--objective OBJ` | `tv` (default), `tv_o2`, `tv_exp`, `l2v`, `l3v` or `owl` |
 | `--lag N` | Lag of the objective (default 1) |
-| `-maxiter N` | Maximum L-BFGS steps (default 500) |
+| `-maxiter N` | Maximum L-BFGS steps (default 2000) |
 | `--solver {lbfgs,lp}` | `lbfgs` (default) or the exact solver `lp`. `lp` needs `--hlsp-fits` and `--no-sigclip`, the default `--objective tv` and `--lag 1`, and no `--uncertainty`; it ignores `-maxiter`, `--random-init` and `--analytic`. It cannot be combined with `--superpixels contained` or `all` |
 | `--sigclip` / `--no-sigclip` | Exclude local flux outliers during weight optimisation and record `inlier_mask`. **On by default on the command line**, whereas `sigclip` defaults to `False` in the Python API; `--solver lp` therefore needs `--no-sigclip` explicitly |
 | `--uncertainty` | Orbit block-jackknife weight uncertainties (`--hlsp-fits`) |

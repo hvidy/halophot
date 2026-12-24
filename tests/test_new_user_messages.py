@@ -57,10 +57,10 @@ def test_quality_bitmask_says_where_it_belongs() -> None:
 
 def test_solver_warning_says_what_to_do() -> None:
     fit = HaloFitResult.__new__(HaloFitResult)
-    for name, value in (("pass1", None), ("exit_reason", "maxiter"), ("n_steps", 500)):
+    for name, value in (("pass1", None), ("exit_reason", "maxiter"), ("n_steps", 2000)):
         object.__setattr__(fit, name, value)
     object.__setattr__(fit, "weights", np.ones(3))
-    with pytest.warns(RuntimeWarning, match=r"maxiter=2000.*https://github\.com/hvidy"):
+    with pytest.warns(RuntimeWarning, match=r"maxiter=5000.*https://github\.com/hvidy"):
         warn_if_not_converged(fit)
 
 

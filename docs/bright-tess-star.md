@@ -90,7 +90,7 @@ plt.show()
 lc.to_fits("my_star_halo_lc.fits", overwrite=True)
 ```
 
-In the figure, the weight should be spread over many pixels of the halo, and the light curve should have no jumps or ramps that follow the spacecraft. A warning that the solver stopped after 500 steps is common: run again with `maxiter=2000` and compare.
+In the figure, the weight should be spread over many pixels of the halo, and the light curve should have no jumps or ramps that follow the spacecraft. If you see a warning that the solver stopped after 2000 steps, run again with `maxiter=5000` and compare.
 
 Start with this. Then consider these options one at a time, comparing the power spectrum each time:
 
