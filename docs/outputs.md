@@ -1,6 +1,6 @@
 # Outputs
 
-`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)`. The examples continue from the [Quickstart](index.md#quickstart).
+`extract_halo_lightcurve` returns a `halophot.HaloLightCurve`, a `lightkurve.LightCurve` subclass. Everything below except the `centroid_col` and `centroid_row` columns is also written by `lc.to_fits(path)`. The examples continue from [the made-up star](choosing-options.md#your-own-array).
 
 ## Columns
 

@@ -2,7 +2,7 @@
 
 `halophot` first decides which pixels it may use (not saturated, with enough halo light, not dominated by another star), and only then finds their weights. This page gives the rules and their settings.
 
-Which pixels may carry weight is decided **before** the optimiser runs, by physical criteria, and the optimiser itself is unchanged: pure total variation on the simplex. Everything on this page is controlled by `halophot.MaskConfig`, or by the same names passed as keyword arguments to `extract_halo_lightcurve` (`extract_halo_lightcurve(tpf, halo_fraction=0.05)` and `extract_halo_lightcurve(tpf, mask_config=halophot.MaskConfig(halo_fraction=0.05))` are equivalent). The examples continue from the [Quickstart](index.md#quickstart).
+Which pixels may carry weight is decided **before** the optimiser runs, by physical criteria, and the optimiser itself is unchanged: pure total variation on the simplex. Everything on this page is controlled by `halophot.MaskConfig`, or by the same names passed as keyword arguments to `extract_halo_lightcurve` (`extract_halo_lightcurve(tpf, halo_fraction=0.05)` and `extract_halo_lightcurve(tpf, mask_config=halophot.MaskConfig(halo_fraction=0.05))` are equivalent). The examples continue from [the made-up star](choosing-options.md#your-own-array).
 
 ## The criteria, in the order they are applied
 

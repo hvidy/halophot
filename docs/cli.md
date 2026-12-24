@@ -2,6 +2,8 @@
 
 The `halo` command runs halo photometry on one target pixel file. `halo --help` prints every option; this page groups them.
 
+You only need it if you prefer a terminal to Python. Give it your target pixel file; `--save-dir` must be a folder that already exists.
+
 ```bash
 halo tess...-s_tp.fits --data-dir /path/to/data/ --name MyStar --hlsp-fits --save-dir out/
 ```
