@@ -8,7 +8,7 @@ The solver is the part of `halophot` that finds the pixel weights. You need this
 |---|---|---|
 | What it minimises | A smoothed (Charbonnier) total variation, by default; any registered or custom objective | The exact, unsmoothed lag-1 total variation |
 | Method | Trust-capped L-BFGS on softmax logits, in float64 JAX | A linear programme solved by HiGHS (`scipy.optimize.linprog`, `method="highs-ipm"`) |
-| Stops when | The KKT gap falls below a tolerance, or the objective stagnates, or the line search fails, or `maxiter` (default 500) is reached | HiGHS proves optimality |
+| Stops when | The KKT gap falls below a tolerance, or the objective stagnates, or the line search fails, or `maxiter` (default 2000) is reached | HiGHS proves optimality |
 | `converged` is `True` when | `exit_reason == "kkt"` | `exit_reason == "lp_optimal"` |
 | Supports | All objectives, any lag, `sigclip`, `compute_uncertainty`, split segments | `objective="tv"`, `lag=1`, `sigclip=False`, `compute_uncertainty=False` only |
 | Contained-column mode | Yes | **No**: `superpixels="contained"` with `solver="lp"` raises `ValueError` |
@@ -32,13 +32,15 @@ A `RuntimeWarning` is raised for `"maxiter"`, `"line_search"` and `"failed"`. `"
 
 **`converged=False` does not tell you how wrong the light curve is.** It says the solver did not reach its tight KKT tolerance, which on long, noisy light curves it normally does not. The flag is expected on full-length *TESS* sectors and is not a measure of accuracy. 
 
-**What to do after `"maxiter"`.** Run it again with a larger limit, for example `maxiter=2000`, and compare the two light curves and their power spectra in the frequency range you care about. If they agree, the step limit did not matter. If they do not, the difference tells you how uncertain the result is; use the longer run. This matters most in [contained-column mode](superpixels.md), where the exact solver is not available as a check. A larger `maxiter` will often not turn the flag to `True`, because the tolerance is very tight, so compare light curves and not flags.
+**What to do after `"maxiter"`.** Run it again with a larger limit, for example `maxiter=5000`, and compare the two light curves and their power spectra in the frequency range you care about. If they agree, the step limit did not matter. If they do not, the difference tells you how uncertain the result is; use the longer run. This matters most in [contained-column mode](superpixels.md), where the exact solver is not available as a check. A larger `maxiter` will often not turn the flag to `True`, because the tolerance is very tight, so compare light curves and not flags.
+
+The default is 2000 steps. `maxiter=500` gives the old, quicker limit.
 
 What matters in the end is the distance from the exact optimum, and that has been measured only for the cases below.
 
 ### Measured accuracy
 
-At full-sector length (about 15,000 cadences), the default L-BFGS solver in [contained-column mode](superpixels.md) with the default 500 steps can stop short of the exact optimum of the same total-variation problem. In comparisons on real full-sector *TESS* data with an exact linear-programming solution, the difference in the light curve was of the same order as the amplitude of solar-like oscillations, so for asteroseismology inspect the power spectrum, and compare against `solver="lp"` where it applies, before drawing conclusions. We have not measured other configurations this way; do not assume the difference is smaller.
+At full-sector length (about 15,000 cadences), the L-BFGS solver in [contained-column mode](superpixels.md) with 500 steps, the default before 2.1.0's release, could stop short of the exact optimum of the same total-variation problem. In comparisons on real full-sector *TESS* data with an exact linear-programming solution, the difference in the light curve was of the same order as the amplitude of solar-like oscillations, so for asteroseismology inspect the power spectrum, and compare against `solver="lp"` where it applies, before drawing conclusions. We have not measured other configurations this way; do not assume the difference is smaller.
 
 You can measure the difference on your own data in the cases where both solvers apply. On the synthetic quickstart cube:
 
@@ -137,6 +139,6 @@ fit = halophot.optimise_halo(pixels, t, config=cfg)
 print(cfg.maxiter, fit.exit_reason)
 ```
 
-`OptimConfig` fields and defaults: `objective="tv"`, `lag=1`, `tau=None`, `epsilon=1e-2`, `maxiter=500`, `rtol=1e-7`, `atol=1e-12`, `precondition=True`, `du_max=1.5` (cap on the per-iteration logit step), `memory_size=20` (L-BFGS history), `max_lifts=6` (Frank–Wolfe coordinate-lifting passes), `sigclip=False`, `window_days=0.02`, `sigma_lower=10`, `sigma_upper=3`, `compute_uncertainty=False`, `jackknife_blocks=4`, `gap_tol=0.25` and `solver="lbfgs"`.
+`OptimConfig` fields and defaults: `objective="tv"`, `lag=1`, `tau=None`, `epsilon=1e-2`, `maxiter=2000`, `rtol=1e-7`, `atol=1e-12`, `precondition=True`, `du_max=1.5` (cap on the per-iteration logit step), `memory_size=20` (L-BFGS history), `max_lifts=6` (Frank–Wolfe coordinate-lifting passes), `sigclip=False`, `window_days=0.02`, `sigma_lower=10`, `sigma_upper=3`, `compute_uncertainty=False`, `jackknife_blocks=4`, `gap_tol=0.25` and `solver="lbfgs"`.
 
 In `extract_halo_lightcurve` the solver outcome of the pass that produced the weights is written to `lc.meta` and to the primary FITS header as `HALOCONV`, `HALOEXIT`, `HALONIT`, `HALOKKT`, `HALOKTOL`, `HALOLINI`, `HALOLFIN` and `HALONPAS`; see [Outputs](outputs.md).

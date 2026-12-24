@@ -34,11 +34,11 @@ star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want
 cube = halo[None] * star[:, None, None]
 cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
 
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, maxiter=2000)
+lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
 print(len(lc), lc.colnames)
 ```
 
-A plain array has no times or sky level of its own, so you give `times=` (days) and `sky_level=`. A `lightkurve` target pixel file already has both. `maxiter` is the limit on solver steps; with the default, 500, this example stops at the limit and warns. If a real light curve gives that warning, run again with `maxiter=2000` and compare the two.
+A plain array has no times or sky level of its own, so you give `times=` (days) and `sky_level=`. A `lightkurve` target pixel file already has both. `maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two.
 
 ```python
 print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")

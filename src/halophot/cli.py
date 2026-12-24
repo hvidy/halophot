@@ -244,7 +244,7 @@ def build_parser() -> ArgumentParser:
         "--lag", type=int, default=1, help="compare each cadence with the one LAG later (default 1)"
     )
     group.add_argument(
-        "-maxiter", type=int, default=500, help="largest number of solver steps (default 500)"
+        "-maxiter", type=int, default=2000, help="largest number of solver steps (default 2000)"
     )
 
     group = ap.add_argument_group("pixels and cadences")

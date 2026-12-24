@@ -83,7 +83,7 @@ Everything else is as in `"contained"` mode, and if no column is `EDGE` the two 
 
 ## Solver accuracy in this mode
 
-At full-sector length (about 15,000 cadences) the default solver in this mode, with the default 500 steps, can stop short of the exact optimum of the same problem, by as much as the amplitude of solar-like oscillations. The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and does not tell you how far away you are. The step limit can matter in this mode, so compare with a run at a larger `maxiter`: see [what to do](solvers.md#the-default-solver-and-its-convergence-flag) and the [measured accuracy](solvers.md#measured-accuracy).
+At full-sector length (about 15,000 cadences) the default solver in this mode, with 500 steps (the default before 2.1.0's release), could stop short of the exact optimum of the same problem, by as much as the amplitude of solar-like oscillations. The non-convergence flag (`HALOCONV = False`, usually with `HALOEXIT = "stagnation"` or `"maxiter"`) is expected here and does not tell you how far away you are. The step limit can matter in this mode, so compare with a run at a larger `maxiter`: see [what to do](solvers.md#the-default-solver-and-its-convergence-flag) and the [measured accuracy](solvers.md#measured-accuracy).
 
 ## What is added to the output
 

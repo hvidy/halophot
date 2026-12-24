@@ -70,7 +70,7 @@ class OptimConfig:
     epsilon : float, default 1e-2
         Charbonnier smoothing, relative to the median initial absolute step
         (``eps_eff = epsilon * median(|df_init|)``). Used only by the default solver.
-    maxiter : int, default 500
+    maxiter : int, default 2000
         Maximum L-BFGS steps. Ignored by ``solver="lp"``. Raising it usually does not
         make a long light curve reach the KKT tolerance.
     rtol, atol : float
@@ -112,7 +112,7 @@ class OptimConfig:
     lag: int = 1
     tau: float | None = None
     epsilon: float = 1e-2
-    maxiter: int = 500
+    maxiter: int = 2000
     rtol: float = 1e-7
     atol: float = 1e-12
     precondition: bool = True
@@ -548,7 +548,7 @@ def warn_if_not_converged(fit: HaloFitResult, part: str = "") -> None:
         text += (
             "This is common with real data and does not by itself mean that the light curve is "
             "poor. To see whether it matters, run again with a larger maxiter (for example "
-            "maxiter=2000) and compare the two light curves. "
+            "maxiter=5000) and compare the two light curves. "
         )
     text += "More help: https://github.com/hvidy/halophot/blob/dev/docs/solvers.md"
     warn_user(text, RuntimeWarning)

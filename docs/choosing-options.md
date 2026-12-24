@@ -47,13 +47,13 @@ For the very brightest stars, try `superpixels="all"` if `"contained"` shows no 
 import numpy as np
 import halophot
 
-lc_default = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, maxiter=2000)
+lc_default = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
 lc_exact = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0, solver="lp")
 rms_ppm = 1e6 * np.sqrt(np.mean((lc_default.flux.value - lc_exact.flux.value) ** 2))
 print(f"default vs exact: {rms_ppm:.0f} ppm rms on this synthetic example")
 ```
 
-If you see a warning that the solver stopped after 500 steps, run again with `maxiter=2000` and compare the two light curves.
+If you see a warning that the solver stopped after 2000 steps, run again with `maxiter=5000` and compare the two light curves.
 
 ## What to check before you trust a light curve
 
