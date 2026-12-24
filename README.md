@@ -85,6 +85,8 @@ API and technical reference:
 - [HPC](docs/hpc.md)
 - [How halophot works inside](docs/how-it-works.md)
 
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
+
 ## Contributors
 
 Tim White, Benjamin Pope, Jonatan Rudrasingam
