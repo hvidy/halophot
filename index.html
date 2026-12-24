@@ -1134,10 +1134,10 @@
 <li>Fainter stars: start with the ordinary light curves that <code>lightkurve</code> downloads. You probably do not need <code>halophot</code>.</li>
 </ul>
 <h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
-<p>Use Python 3.12, and install from GitHub:</p>
-<div class="highlight"><pre><span></span><code>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"git+https://github.com/hvidy/halophot.git@v2.1.0"</span>
+<p>Use Python 3.12, and install from PyPI:</p>
+<div class="highlight"><pre><span></span><code>pip<span class="w"> </span>install<span class="w"> </span>halophot
 </code></pre></div>
-<p>Do <strong>not</strong> run <code>pip install halophot</code>: that gets the old version 1 from PyPI (last release 0.7.6.1), which does not have the function below. <a href="install/">Installation</a> covers all four packages.</p>
+<p>You need Python 3.11 or later: on an older Python, <code>pip</code> silently installs an old version of <code>halophot</code>. <a href="install/">Installation</a> covers all four packages.</p>
 <h2 id="your-first-light-curve">Your first light curve<a class="headerlink" href="#your-first-light-curve" title="Permanent link">&para;</a></h2>
 <p>This uses public <em>K2</em> data of Aldebaran. It downloads the pixels, makes the light curve, plots it and saves it. It takes about two minutes.</p>
 <!-- notest -->

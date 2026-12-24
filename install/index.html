@@ -1039,14 +1039,11 @@
 <p>Use <strong>Python 3.12</strong> or later: <code>sippy</code> needs it (the other three packages also run on 3.11). A fresh environment is a separate folder of Python packages, so that these do not clash with your other work. Make a fresh environment and install all four packages in one go:</p>
 <div class="highlight"><pre><span></span><code>python3.12<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>halo-env
 <span class="nb">source</span><span class="w"> </span>halo-env/bin/activate
-pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"git+https://github.com/hvidy/halophot.git@v2.1.0"</span><span class="w"> </span><span class="se">\</span>
-<span class="w">    </span><span class="s2">"mundey[hpc] @ git+https://github.com/hvidy/mundey.git@v2.1.0"</span><span class="w"> </span><span class="se">\</span>
-<span class="w">    </span><span class="s2">"tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0"</span><span class="w"> </span><span class="se">\</span>
-<span class="w">    </span><span class="s2">"sippy-astro @ git+https://github.com/benjaminpope/sippy.git"</span>
+pip<span class="w"> </span>install<span class="w"> </span>halophot<span class="w"> </span><span class="s2">"mundey[hpc]"</span><span class="w"> </span>tessbkgd<span class="w"> </span>sippy-astro
 </code></pre></div>
 <p>This is everything that <a href="../bright-tess-star/">A very bright TESS star</a> needs. To run notebooks, also <code>pip install jupyterlab</code>.</p>
 <ul>
-<li>Do <strong>not</strong> run <code>pip install halophot</code>: it installs the old version 1 package from PyPI (its last release is 0.7.6.1), which does not have <code>extract_halo_lightcurve</code>.</li>
+<li><code>halophot</code>, <code>mundey</code> and <code>tessbkgd</code> need Python 3.11 or later, and <code>sippy-astro</code> needs 3.12. On a Python older than 3.11, <code>pip</code> silently installs old versions.</li>
 <li>Do <strong>not</strong> run <code>pip install sippy</code>: that is an unrelated package. The one here is called <code>sippy-astro</code>, and in Python you write <code>import sippy</code>.</li>
 </ul>
 <h2 id="companion-packages">Companion packages<a class="headerlink" href="#companion-packages" title="Permanent link">&para;</a></h2>
@@ -1065,7 +1062,7 @@ pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"git+
 
 <span class="nb">print</span><span class="p">(</span><span class="n">halophot</span><span class="o">.</span><span class="n">__version__</span><span class="p">)</span>
 </code></pre></div>
-<p>It should print <code>2.1.0</code>. Then try the <a href="../#your-first-light-curve">first example</a>.</p>
+<p>It should print <code>2.1.1</code>. Then try the <a href="../#your-first-light-curve">first example</a>.</p>
 <h2 id="development-install">Development install<a class="headerlink" href="#development-install" title="Permanent link">&para;</a></h2>
 <p>To change the code, clone the repository and install the <code>dev</code> branch editable. It may be ahead of the release; this also gives you the tests and the tools that build these pages:</p>
 <div class="highlight"><pre><span></span><code>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/hvidy/halophot.git
