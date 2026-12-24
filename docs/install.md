@@ -5,15 +5,12 @@ Use **Python 3.12** or later: `sippy` needs it (the other three packages also ru
 ```bash
 python3.12 -m venv halo-env
 source halo-env/bin/activate
-pip install "git+https://github.com/hvidy/halophot.git@v2.1.0" \
-    "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@v2.1.0" \
-    "tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0" \
-    "sippy-astro @ git+https://github.com/benjaminpope/sippy.git"
+pip install halophot "mundey[hpc]" tessbkgd sippy-astro
 ```
 
 This is everything that [A very bright TESS star](bright-tess-star.md) needs. To run notebooks, also `pip install jupyterlab`.
 
-- Do **not** run `pip install halophot`: it installs the old version 1 package from PyPI (its last release is 0.7.6.1), which does not have `extract_halo_lightcurve`.
+- `halophot`, `mundey` and `tessbkgd` need Python 3.11 or later, and `sippy-astro` needs 3.12. On a Python older than 3.11, `pip` silently installs old versions.
 - Do **not** run `pip install sippy`: that is an unrelated package. The one here is called `sippy-astro`, and in Python you write `import sippy`.
 
 ## Companion packages
@@ -36,7 +33,7 @@ import tessbkgd
 print(halophot.__version__)
 ```
 
-It should print `2.1.0`. Then try the [first example](index.md#your-first-light-curve).
+It should print `2.1.1`. Then try the [first example](index.md#your-first-light-curve).
 
 ## Development install
 

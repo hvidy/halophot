@@ -24,13 +24,13 @@ It is step 3 of four: [`mundey`](https://github.com/hvidy/mundey) (calibrate the
 
 ## Install
 
-Use Python 3.12, and install from GitHub:
+Use Python 3.12, and install from PyPI:
 
 ```bash
-pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
+pip install halophot
 ```
 
-Do **not** run `pip install halophot`: that gets the old version 1 from PyPI (last release 0.7.6.1), which does not have the function below. [Installation](docs/install.md) covers all four packages.
+You need Python 3.11 or later: on an older Python, `pip` silently installs an old version of `halophot`. [Installation](docs/install.md) covers all four packages.
 
 ## Your first light curve
 
