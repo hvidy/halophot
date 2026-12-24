@@ -1,0 +1,1528 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../superpixels/">
+      
+      
+        <link rel="next" href="../outputs/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Pixel selection (eligibility) - halophot</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#pixel-eligibility-and-masking" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="halophot" class="md-header__button md-logo" aria-label="halophot" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m3.55 19.09 1.41 1.41 1.8-1.79-1.42-1.42M12 6c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6c0-3.32-2.69-6-6-6m8 7h3v-2h-3m-2.76 7.71 1.8 1.79 1.41-1.41-1.79-1.8M20.45 5l-1.41-1.4-1.8 1.79 1.42 1.42M13 1h-2v3h2M6.76 5.39 4.96 3.6 3.55 5l1.79 1.81zM1 13h3v-2H1m12 9h-2v3h2"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            halophot
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Pixel selection (eligibility)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="amber"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hvidy/halophot" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="halophot" class="md-nav__button md-logo" aria-label="halophot" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m3.55 19.09 1.41 1.41 1.8-1.79-1.42-1.42M12 6c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6c0-3.32-2.69-6-6-6m8 7h3v-2h-3m-2.76 7.71 1.8 1.79 1.41-1.41-1.79-1.8M20.45 5l-1.41-1.4-1.8 1.79 1.42 1.42M13 1h-2v3h2M6.76 5.39 4.96 3.6 3.55 5l1.79 1.81zM1 13h3v-2H1m12 9h-2v3h2"/></svg>
+
+    </a>
+    halophot
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hvidy/halophot" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../notebooks/aldebaran/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tutorial: Aldebaran
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_4" id="__nav_1_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Very bright TESS stars
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Very bright TESS stars
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bright-tess-star/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Start to finish
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bright-tess-star-details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Details and troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../choosing-options/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Which options should I use?
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Command line
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migrating/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from v1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API and technical reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    API and technical reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../solvers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Solvers and diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../superpixels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Saturated columns (superpixels)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pixel selection (eligibility)
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pixel selection (eligibility)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-criteria-in-the-order-they-are-applied" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The criteria, in the order they are applied
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The criteria, in the order they are applied">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#saturation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Saturation
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-halo-bearing-floor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The halo-bearing floor
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#contaminating-stars" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Contaminating stars
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quality-flags" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quality flags
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#maskconfig-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MaskConfig fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-reported" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is reported
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../outputs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Outputs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../objectives/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Custom objectives
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hpc/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    HPC
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../how-it-works/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    How halophot works inside
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-criteria-in-the-order-they-are-applied" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The criteria, in the order they are applied
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The criteria, in the order they are applied">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#saturation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Saturation
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-halo-bearing-floor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The halo-bearing floor
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#contaminating-stars" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Contaminating stars
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quality-flags" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quality flags
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#maskconfig-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MaskConfig fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-reported" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is reported
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="pixel-eligibility-and-masking">Pixel eligibility and masking<a class="headerlink" href="#pixel-eligibility-and-masking" title="Permanent link">&para;</a></h1>
+<p><code>halophot</code> first decides which pixels it may use (not saturated, with enough halo light, not dominated by another star), and only then finds their weights. This page gives the rules and their settings.</p>
+<p>Which pixels may carry weight is decided <strong>before</strong> the optimiser runs, by physical criteria, and the optimiser itself is unchanged: pure total variation on the simplex. Everything on this page is controlled by <code>halophot.MaskConfig</code>, or by the same names passed as keyword arguments to <code>extract_halo_lightcurve</code> (<code>extract_halo_lightcurve(tpf, halo_fraction=0.05)</code> and <code>extract_halo_lightcurve(tpf, mask_config=halophot.MaskConfig(halo_fraction=0.05))</code> are equivalent). The examples continue from <a href="../choosing-options/#your-own-array">the made-up star</a>.</p>
+<h2 id="the-criteria-in-the-order-they-are-applied">The criteria, in the order they are applied<a class="headerlink" href="#the-criteria-in-the-order-they-are-applied" title="Permanent link">&para;</a></h2>
+<p>A pixel is removed by the first criterion it fails. The number removed by each is recorded in the output (header cards <code>ELR…</code>, below).</p>
+<table>
+<thead>
+<tr>
+<th>Criterion</th>
+<th>Removes</th>
+<th>Controlled by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Outside the aperture</td>
+<td>Pixels outside <code>aperture_mask</code> or the annulus <code>rr</code></td>
+<td><code>aperture_mask</code>, <code>rr</code></td>
+</tr>
+<tr>
+<td>No data</td>
+<td>Pixels that are NaN in every cadence</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Saturated</td>
+<td>Pixels at or above the saturation level, plus the bleed around them</td>
+<td><code>thresh</code>, <code>auto_sat_level</code>, <code>bleed_dilation</code></td>
+</tr>
+<tr>
+<td>Quality flags</td>
+<td>Pixels with a fatal <code>PIXEL_QUALITY</code> bit</td>
+<td><code>exclude_quality</code></td>
+</tr>
+<tr>
+<td>Beyond the halo</td>
+<td>Pixels where the target halo is too faint compared with the sky (the halo-bearing floor)</td>
+<td><code>halo_fraction</code>, <code>sky_level</code></td>
+</tr>
+<tr>
+<td>Contaminated</td>
+<td>Pixels where catalogue stars other than the target supply too much of the flux</td>
+<td><code>contaminant_rule</code> and its limits, <code>remove_contaminants</code></td>
+</tr>
+<tr>
+<td>Below <code>minflux</code></td>
+<td>Pixels dimmer than an optional absolute floor</td>
+<td><code>minflux</code> (off by default)</td>
+</tr>
+<tr>
+<td>Too few cadences</td>
+<td>Pixels with too few finite cadences</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Zero-mean sky</td>
+<td>Pixels dominated by background-subtracted sky</td>
+<td><code>exclude_zero_mean_sky</code></td>
+</tr>
+<tr>
+<td>Glitchy</td>
+<td>Pixels with isolated glitches</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Low signal-to-noise</td>
+<td>Pixels below a signal-to-noise cut</td>
+<td><code>min_snr</code> (off by default)</td>
+</tr>
+</tbody>
+</table>
+<p>Cadences are dropped separately for pointing excursions, scattered light that rises too fast or too high to be subtracted cleanly, a pixel glitch and cosmic-ray-dominated frames; they are marked in <code>halo_quality</code> (see <a href="../outputs/#halo_quality-bits">Outputs</a>).</p>
+<h3 id="saturation">Saturation<a class="headerlink" href="#saturation" title="Permanent link">&para;</a></h3>
+<p>By default (<code>thresh=-1</code>) a pixel counts as saturated at the physical full-well rate (7.5×10⁴ e⁻/s for <em>TESS</em>, 1.661×10⁵ e⁻/s for <em>Kepler</em>/<em>K2</em>), and <code>auto_sat_level</code> (e⁻/s) overrides that rate. With <code>0 &lt;= thresh &lt; 1</code>, a pixel is saturated if its maximum exceeds that fraction of the brightest pixel's maximum, and the saturated region is dilated by <code>bleed_dilation</code> (rows, columns; default <code>(3, 3)</code>).</p>
+<h3 id="the-halo-bearing-floor">The halo-bearing floor<a class="headerlink" href="#the-halo-bearing-floor" title="Permanent link">&para;</a></h3>
+<p>The median background-subtracted image is fitted with a halo profile <span class="arithmatex">\(h(r) = A\, r^{-\alpha} + c_0\)</span> over unsaturated, uncontaminated pixels. A pixel is eligible only inside the radius <span class="arithmatex">\(r_h\)</span> where <span class="arithmatex">\(A\, r_h^{-\alpha} = f_h \times \text{sky}\)</span>, with <span class="arithmatex">\(f_h =\)</span> <code>halo_fraction</code> (default 0.1). <code>halo_fraction=None</code> switches the floor off.</p>
+<p>The sky is the median, over the quiet cadences, of the per-cadence spatial median of the <code>FLUX_BKG</code> column. If there is no <code>FLUX_BKG</code>, you must supply <code>sky_level</code> (e⁻/s per pixel); with neither, and the floor on, <code>extract_halo_lightcurve</code> raises a <code>ValueError</code> rather than guessing. This is why a raw array needs <code>sky_level=</code> or <code>halo_fraction=None</code>. The fitted <span class="arithmatex">\(r_h\)</span>, <span class="arithmatex">\(A\)</span>, <span class="arithmatex">\(\alpha\)</span>, <span class="arithmatex">\(c_0\)</span>, the sky used and how many cadences it came from are written to the header (<code>HALORH</code>, <code>HALOAMP</code>, <code>HALOALPH</code>, <code>HALOC0</code>, <code>HALOSKY</code>, <code>ELSKYN</code>).</p>
+<p>The floor depends on the sky level you give. In the synthetic stamp the real sky is small, so the floor removes nothing; to see it act, tell <code>halophot</code> a much higher sky (this is an illustration of the mechanism, not a realistic value):</p>
+<div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">halophot</span>
+
+<span class="k">for</span> <span class="n">sky</span> <span class="ow">in</span> <span class="p">(</span><span class="mf">20.0</span><span class="p">,</span> <span class="mf">6000.0</span><span class="p">,</span> <span class="mf">12000.0</span><span class="p">,</span> <span class="mf">25000.0</span><span class="p">):</span>
+    <span class="n">lc</span> <span class="o">=</span> <span class="n">halophot</span><span class="o">.</span><span class="n">extract_halo_lightcurve</span><span class="p">(</span><span class="n">cube</span><span class="p">,</span> <span class="n">times</span><span class="o">=</span><span class="n">times</span><span class="p">,</span> <span class="n">sky_level</span><span class="o">=</span><span class="n">sky</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="s2">"lp"</span><span class="p">)</span>
+    <span class="n">rep</span> <span class="o">=</span> <span class="n">lc</span><span class="o">.</span><span class="n">meta</span><span class="p">[</span><span class="s2">"ELIGIBILITY"</span><span class="p">]</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"sky_level=</span><span class="si">{</span><span class="n">sky</span><span class="si">:</span><span class="s2">7.0f</span><span class="si">}</span><span class="s2">: r_h = </span><span class="si">{</span><span class="n">rep</span><span class="p">[</span><span class="s1">'HALORH'</span><span class="p">]</span><span class="si">:</span><span class="s2">6.2f</span><span class="si">}</span><span class="s2"> px, "</span>
+          <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">int</span><span class="p">(</span><span class="n">rep</span><span class="p">[</span><span class="s1">'ELNELIG'</span><span class="p">])</span><span class="si">:</span><span class="s2">3d</span><span class="si">}</span><span class="s2"> eligible, </span><span class="si">{</span><span class="nb">int</span><span class="p">(</span><span class="n">rep</span><span class="p">[</span><span class="s1">'ELRHALO'</span><span class="p">])</span><span class="si">:</span><span class="s2">3d</span><span class="si">}</span><span class="s2"> removed as beyond the halo"</span><span class="p">)</span>
+</code></pre></div>
+<p>(Here <code>solver="lp"</code> is only used to make the example quick; see <a href="../solvers/">Solvers</a>.)</p>
+<h3 id="contaminating-stars">Contaminating stars<a class="headerlink" href="#contaminating-stars" title="Permanent link">&para;</a></h3>
+<p>When a catalogue is available, stars other than the target are masked. The default <code>contaminant_rule="per_star"</code> registers the catalogue to the image, predicts each star's flux in each pixel, and keeps a pixel only if both limits hold:</p>
+<ol>
+<li><strong>Dilution:</strong> the summed ratio of contaminant flux to target halo flux is at most <code>dilution_limit</code> (default 0.02).</li>
+<li><strong>Variability:</strong> the quadrature sum of each star's ratio times its assumed fractional variability is at most <span class="arithmatex">\(\sqrt{0.2}\,\sigma_\mathrm{phot}\)</span>, where <code>sigma_phot</code> is the photon-limited fractional noise per cadence (estimated from the image unless you give it).</li>
+</ol>
+<p>Because a contaminant's effect on the light curve is a convex combination of its per-pixel ratios, these limits bound the dilution and the added variance for any non-negative weights the optimiser chooses.</p>
+<p>A star's assumed variability is <code>variability_class</code> (default 5×10⁻³) if it is flagged variable in Gaia DR3, lies in the instability strip, or is a giant whose predicted <span class="arithmatex">\(\nu_\mathrm{max}\)</span> falls in <code>oscillation_band_uhz</code> (or is unknown); otherwise <code>variability_floor</code> (default 10⁻³). Pass a Gaia table with <code>gaia_table</code> (CSV, ECSV, FITS or Parquet with <code>source_id, ra, dec, pmra, pmdec, parallax, parallax_error, phot_g_mean_mag, bp_rp, phot_variable_flag, teff_gspphot, logg_gspphot</code>; <code>parallax_over_error</code> can replace <code>parallax_error</code>) to classify stars. Keep the parallax-uncertainty column: giants and instability-strip stars are recognised only with a parallax of signal-to-noise 5 or better, so a table without <code>parallax_error</code> or <code>parallax_over_error</code> classes every unflagged star as quiet, with no warning. Without a table at all, <strong>every</strong> star is assumed variable at <code>variability_class</code>, so the rule reduces roughly to the dilution limit. <code>gaia_mag_limit</code> (default 16) adds Gaia stars brighter than it that the <em>TESS</em> catalogue lacks.</p>
+<p>Other rules: <code>contaminant_rule="tolerance"</code> uses a single limit, <code>contaminant_tolerance</code> (default 4×10⁻³), on the contaminant-to-target-halo ratio; <code>"local_contrast"</code> is the pre-2.1 rule, kept for comparison. If no pixel survives, the error says which limit removed them and the smallest ratio any pixel reached; it does not loosen the limit.</p>
+<p>The catalogue is used only when <code>remove_contaminants=True</code> (CLI <code>--deathstar</code>) or a <code>catalog_table</code> is given; without one no contaminant cut is made. <code>catalog_table</code>, <code>catalog</code>, <code>offline</code>, <code>cache_dir</code> and <code>strict_hpc</code> control where the catalogue comes from (a pre-cached table with <code>offline=True</code> is what compute nodes without internet need).</p>
+<h3 id="quality-flags">Quality flags<a class="headerlink" href="#quality-flags" title="Permanent link">&para;</a></h3>
+<p><code>DEFAULT_EXCLUDE_QUALITY</code> (the default <code>exclude_quality</code>) drops <code>SAT_BLEED</code>, <code>SMEAR_UNRESOLVED</code>, <code>SOURCE_MASK</code> and <code>BKG_USED</code> pixels. <code>STRAP_COL</code> is not fatal: a strap changes a pixel's gain, which a weighted sum of target-proportional pixels tolerates. <code>halophot.masking.LEGACY_EXCLUDE_QUALITY</code> restores the pre-2.1 set. To restore the whole pre-2.1 behaviour, use <code>MaskConfig(exclude_quality=LEGACY_EXCLUDE_QUALITY, halo_fraction=None, contaminant_rule="local_contrast", minflux=-100.0)</code>.</p>
+<h2 id="maskconfig-fields"><code>MaskConfig</code> fields<a class="headerlink" href="#maskconfig-fields" title="Permanent link">&para;</a></h2>
+<p>Here the annulus <code>rr=(0.0, 9.0)</code> keeps almost the whole stamp, and the larger <code>sky_level</code> (as above, to make the floor act) removes pixels beyond the halo. The floor needs enough radial bins with usable pixels to fit the halo profile; a very tight annulus such as <code>rr=(1.0, 7.0)</code> on this stamp makes the fit fail, with a warning, and the floor is then unavailable.</p>
+<div class="highlight"><pre><span></span><code><span class="n">cfg</span> <span class="o">=</span> <span class="n">halophot</span><span class="o">.</span><span class="n">MaskConfig</span><span class="p">(</span><span class="n">sky_level</span><span class="o">=</span><span class="mf">6000.0</span><span class="p">,</span> <span class="n">halo_fraction</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span> <span class="n">rr</span><span class="o">=</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">9.0</span><span class="p">))</span>
+<span class="n">lc</span> <span class="o">=</span> <span class="n">halophot</span><span class="o">.</span><span class="n">extract_halo_lightcurve</span><span class="p">(</span><span class="n">cube</span><span class="p">,</span> <span class="n">times</span><span class="o">=</span><span class="n">times</span><span class="p">,</span> <span class="n">mask_config</span><span class="o">=</span><span class="n">cfg</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="s2">"lp"</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">lc</span><span class="o">.</span><span class="n">meta</span><span class="p">[</span><span class="s2">"ELIGIBILITY"</span><span class="p">][</span><span class="s2">"ELNELIG"</span><span class="p">]),</span> <span class="s2">"eligible pixels"</span><span class="p">)</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Field (default)</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>aperture_mask</code> (<code>"all"</code>)</td>
+<td>Pixels the fit may use: <code>"all"</code>, a boolean <code>(ny, nx)</code> array, or (with a target pixel file) any lightkurve aperture string</td>
+</tr>
+<tr>
+<td><code>rr</code> (<code>None</code>)</td>
+<td><code>(rmin, rmax)</code> in pixels: keep only pixels in this annulus about the stamp centre</td>
+</tr>
+<tr>
+<td><code>sub</code> (1)</td>
+<td>Use every <code>sub</code>-th pixel of a staggered grid, to cut the cost on huge stamps</td>
+</tr>
+<tr>
+<td><code>thresh</code> (−1), <code>auto_sat_level</code> (<code>None</code>), <code>bleed_dilation</code> (<code>(3, 3)</code>)</td>
+<td>Saturation, see above</td>
+</tr>
+<tr>
+<td><code>minflux</code> (<code>None</code>), <code>min_snr</code> (0)</td>
+<td>Optional absolute flux floor (e⁻/s) and signal-to-noise cut; both off by default</td>
+</tr>
+<tr>
+<td><code>exclude_quality</code></td>
+<td><code>PixelQuality</code> bits that remove a pixel</td>
+</tr>
+<tr>
+<td><code>halo_fraction</code> (0.1), <code>sky_level</code> (<code>None</code>)</td>
+<td>The halo-bearing floor</td>
+</tr>
+<tr>
+<td><code>contaminant_rule</code> (<code>"per_star"</code>), <code>contaminant_tolerance</code> (4e-3), <code>dilution_limit</code> (0.02), <code>sigma_phot</code> (<code>None</code>), <code>variability_floor</code> (1e-3), <code>variability_class</code> (5e-3), <code>gaia_table</code>, <code>gaia_mag_limit</code> (16), <code>oscillation_band_uhz</code> (<code>None</code>)</td>
+<td>The contaminant rules</td>
+</tr>
+<tr>
+<td><code>register_catalogue</code> (<code>True</code>), <code>prf_sigma_pix</code> (<code>None</code>)</td>
+<td>Register the catalogue to the image (shift, plus a scale along one axis); fix the core width of a catalogue star instead of fitting it</td>
+</tr>
+<tr>
+<td><code>remove_contaminants</code> (<code>False</code>), <code>catalog_table</code>, <code>catalog</code> (<code>"TIC"</code>), <code>offline</code> (<code>False</code>), <code>cache_dir</code>, <code>strict_hpc</code> (<code>False</code>), <code>target_mag</code>, <code>target_exclusion_arcsec</code>, <code>mag_limit</code>, <code>star_radius_pix</code></td>
+<td>Catalogue source and query options</td>
+</tr>
+<tr>
+<td><code>exclude_zero_mean_sky</code> (<code>True</code>)</td>
+<td>Drop pixels dominated by background-subtracted sky (set <code>False</code> on faint <em>K2</em> stamps to retain them)</td>
+</tr>
+<tr>
+<td><code>mask_cosmic_rays</code> (<code>True</code>)</td>
+<td>Detect and mask cosmic-ray-dominated cadences</td>
+</tr>
+<tr>
+<td><code>superpixels</code> (<code>"none"</code>), <code>full_well_rate</code> (<code>None</code>)</td>
+<td><a href="../superpixels/">Contained-column mode</a></td>
+</tr>
+</tbody>
+</table>
+<h2 id="what-is-reported">What is reported<a class="headerlink" href="#what-is-reported" title="Permanent link">&para;</a></h2>
+<p>After a run, <code>lc.meta["ELIGIBILITY"]</code> holds the pixel-eligibility report as a dictionary of the header cards it writes, and the same cards are in the primary header of a saved file:</p>
+<ul>
+<li><code>ELNELIG</code>, <code>ELNSTRAP</code>, <code>ELNCAT</code>: eligible pixels, eligible pixels in strap columns, catalogue stars used.</li>
+<li><code>ELRAPER</code>, <code>ELRNODT</code>, <code>ELRSAT</code>, <code>ELRQUAL</code>, <code>ELRHALO</code>, <code>ELRCONT</code>, <code>ELRMINF</code>, <code>ELRCADS</code>, <code>ELRSKY</code>, <code>ELRGLIT</code>, <code>ELRSNR</code>: pixels removed by each criterion in the table above, in the same order.</li>
+<li><code>ELBAND1</code>…: eligible pixels by radius band.</li>
+<li>With a catalogue: <code>CATDROW</code>, <code>CATDCOL</code>, <code>CATSCALE</code>, <code>CATNREG</code> (registration shift, scale, stars registered), <code>CATFROMW</code> (1 if registration fell back to the WCS), and for the per-star rule <code>DILLIM</code>, <code>VARLIM</code>, <code>SIGPHOT</code>, <code>ELCMINDL</code>, <code>ELCMINVR</code> (the limits and the smallest dilution and variability any pixel reached), <code>ELNFALLB</code> (stars given the fallback variability), <code>ELCBYDIL</code>/<code>ELCBYVAR</code>/<code>ELCBYBTH</code> (pixels removed by dilution, variability or both) and <code>ELNCVARF</code>, <code>ELNCSTRP</code>, <code>ELNCGIANT</code>, <code>ELNCQUIET</code> (stars per class).</li>
+<li>After the fit, where the weight went (reported, never tuned to): <code>ELW10</code>, <code>ELW20</code>, <code>ELWHALO</code> (weight within 10 pixels, 20 pixels and <span class="arithmatex">\(r_h\)</span>), <code>ELWSTRAP</code> (on strap columns), <code>ELWSPIKE</code> (on the brightest 5 % of eligible pixels, the diffraction spikes), <code>ELCONT</code> (contaminant fraction of the weighted flux), <code>ELDIL</code> (realised dilution of the light curve) and <code>ELPCORR1</code>/<code>ELPCORR2</code> (correlation of the light curve with <code>POS_CORR1</code>/<code>POS_CORR2</code>).</li>
+</ul>
+<p>Only the cards that apply to a run are present: a run with no catalogue has no <code>CAT*</code> or <code>ELC*</code> cards.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../superpixels/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Saturated columns (superpixels)">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Saturated columns (superpixels)
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../outputs/" class="md-footer__link md-footer__link--next" aria-label="Next: Outputs">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Outputs
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "navigation.sections", "navigation.footer", "navigation.top", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+        <script src="../javascripts/mathjax.js"></script>
+      
+        <script src="https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js"></script>
+      
+    
+  <script data-mkdocs-jupyter-mathjax="{&quot;url&quot;: &quot;https://cdn.jsdelivr.net/npm/mathjax@4.1.3/tex-mml-chtml.js&quot;, &quot;version&quot;: 4}">
+/* Shared by full pages and Material's instant navigation. */
+(() => {
+  const config = JSON.parse(document.currentScript.dataset.mkdocsJupyterMathjax);
+  if (window.mkdocsJupyterMathJax) return;
+
+  let loading;
+  let queue = Promise.resolve();
+  let previous = [];
+
+  const ready = async () => {
+    if (!loading) {
+      loading = (async () => {
+        let math = window.MathJax;
+        if (!math?.typesetPromise) {
+          const url = new URL(config.url, document.baseURI).href;
+          const existing = Array.from(document.scripts).find(script =>
+            script.src && (script.src === url || script.id === 'MathJax-script' ||
+              (/mathjax/i.test(script.src) &&
+               /\/(?:MathJax|latest|(?:tex|mml)(?:-mml)?-(?:chtml|svg))\.js(?:[?#]|$)/i.test(script.src))));
+          if (existing) {
+            if (!math?.startup?.promise) {
+              await new Promise((resolve, reject) => {
+                existing.addEventListener('load', resolve, { once: true });
+                existing.addEventListener('error', reject, { once: true });
+              });
+            }
+          } else {
+            // Keep site macros, delimiters and startup hooks when supplied.
+            const options = math || {};
+            window.MathJax = {
+              ...options,
+              loader: {
+                ...options.loader,
+                load: Array.from(new Set(['ui/safe', ...(options.loader?.load || [])]))
+              },
+              startup: { typeset: false, ...options.startup },
+              tex: {
+                tags: 'ams',
+                useLabelIds: true,
+                inlineMath: [['$', '$'], ['\\(', '\\)']],
+                displayMath: [['$$', '$$'], ['\\[', '\\]']],
+                processEscapes: true,
+                processEnvironments: true,
+                ...options.tex
+              }
+            };
+            await new Promise((resolve, reject) => {
+              const script = document.createElement('script');
+              script.src = config.url;
+              script.id = 'MathJax-script';
+              script.async = true;
+              script.onload = resolve;
+              script.onerror = reject;
+              document.head.appendChild(script);
+            });
+          }
+        }
+        math = window.MathJax;
+        await math.startup.promise;
+        return math;
+      })();
+    }
+    const math = await loading;
+    // A site owner can extend the v3 queue again on each navigation.
+    await math.startup.promise;
+    return math;
+  };
+
+  const unrendered = node => {
+    if (node.matches('mjx-container')) return [];
+    if (!node.querySelector('mjx-container')) return [node];
+    // In v3, scanning generated assistive MathML again produces nested output.
+    return Array.from(node.children).flatMap(unrendered);
+  };
+
+  const refresh = () => {
+    // A separate chain also serializes v3, without changing v4's startup promise.
+    queue = queue.then(async () => {
+      const notebooks = Array.from(document.querySelectorAll('.jupyter-wrapper'));
+      if (!notebooks.length && !previous.length) return;
+      if (notebooks.length === previous.length &&
+          notebooks.every((node, index) => node === previous[index])) return;
+      const math = await ready();
+      if (previous.length) {
+        math.typesetClear(previous);
+        math.texReset();
+      }
+      previous = notebooks.filter(node => node.isConnected);
+      const pending = previous.flatMap(unrendered);
+      if (pending.length) await math.typesetPromise(pending);
+    }).catch(error => console.error('mkdocs-jupyter: MathJax rendering failed', error));
+    return queue;
+  };
+
+  window.mkdocsJupyterMathJax = { refresh };
+  const start = () => {
+    if (typeof document$ !== 'undefined') document$.subscribe(refresh);
+    else refresh();
+  };
+  // Theme bundles and user-provided MathJax scripts can follow notebook content.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else start();
+})();
+
+</script>
+</body>
+</html>
