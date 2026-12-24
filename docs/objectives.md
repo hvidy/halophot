@@ -1,6 +1,6 @@
 # Custom objective functions
 
-Every built-in objective lives in [`src/halophot/objectives.py`](https://github.com/hvidy/halophot/blob/v2.1.0/src/halophot/objectives.py) and is listed in `halophot.OBJECTIVES`: `"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"` and `"owl"`. You can also pass **any JAX function** as `objective=` to `optimise_halo` or `extract_halo_lightcurve`, with no edits to `halophot`. The function receives the unit-mean light curve and returns a scalar to minimise; its parameter names are inspected once before JIT compilation, so three signatures work:
+Every built-in objective lives in [`src/halophot/objectives.py`](https://github.com/hvidy/halophot/blob/v2.1.1/src/halophot/objectives.py) and is listed in `halophot.OBJECTIVES`: `"tv"`, `"tv_o2"`, `"tv_exp"`, `"l2v"`, `"l3v"` and `"owl"`. You can also pass **any JAX function** as `objective=` to `optimise_halo` or `extract_halo_lightcurve`, with no edits to `halophot`. The function receives the unit-mean light curve and returns a scalar to minimise; its parameter names are inspected once before JIT compilation, so three signatures work:
 
 ```python
 import jax.numpy as jnp

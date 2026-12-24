@@ -2,6 +2,10 @@
 
 The main changes in each version. The commit history has the details.
 
+## [2.1.1] - 2026-12-24
+
+You can now install it with `pip install halophot`. The code has not changed, so your results will be the same as with 2.1.0.
+
 ## [2.1.0] - 2026-12-23
 
 This version is better at finding small signals in very bright *TESS* stars. It also fixes amplitudes that could come out much too small in 2.0. New since 2.0.1:

@@ -1,6 +1,7 @@
 # Virtual environments & local agent state
 .venv/
 .claude/
+.claude-work/
 
 # Byte-compiled / caches
 __pycache__/
