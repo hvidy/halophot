@@ -12,7 +12,7 @@ In version 1 you made a `halo_tpf` (*K2*) or `halo_tpf_tess` (*TESS*) object and
 | `analytic=True` | leave it out: exact gradients are always used |
 | `halo ... --do-plot` (command line) | unchanged. In Python, call `halophot.plot_diagnostics(lc, tpf)` |
 
-Before, with a *K2* file from the repository's `data/` folder:
+Before, with a *K2* file from the `data/` folder of this repository (run from the top of a copy of it):
 
 <!-- notest -->
 ```python
@@ -36,8 +36,8 @@ weights = lc.meta["WEIGHTMAP"]
 
 If you keep the old two names, `weightmap, lc = halophot.extract_halo_lightcurve(tpf)` stops with `ValueError: too many values to unpack (expected 2)`. Write `lc = halophot.extract_halo_lightcurve(tpf)` and take the weight map from `lc.meta["WEIGHTMAP"]`.
 
-The two light curves are not identical: the pixels are also chosen differently now (next paragraph). The old classes still work, with a `DeprecationWarning`.
+The two light curves are not identical, because the pixels are also chosen differently now ([below](#changes-in-the-choice-of-pixels)). The old classes still work, with a `DeprecationWarning`.
 
 ## Changes in the choice of pixels
 
-Since version 2.1.0, pixels are used where the star's halo is brighter than a tenth of the sky, and pixels of other stars are found in a different way ([Pixel selection](eligibility.md)). So a plain array of fluxes now needs `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`. To get the version 2.0 choice back, use the settings under [Quality flags](eligibility.md#quality-flags).
+This matters if you used version 2.0. Since version 2.1.0, pixels are used where the star's halo is brighter than a tenth of the sky, and pixels of other stars are found in a different way ([Pixel selection](eligibility.md)). So a plain array of fluxes now needs `sky_level=` (the sky in e⁻/s per pixel) or `halo_fraction=None`. To get the version 2.0 choice back, use the settings under [Quality flags](eligibility.md#quality-flags).

@@ -1,4 +1,5 @@
 # halophot
+
 [![CI](https://github.com/hvidy/halophot/actions/workflows/github-workflow.yml/badge.svg)](https://github.com/hvidy/halophot/actions/workflows/github-workflow.yml)
 [![Licence](https://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![arXiv](https://img.shields.io/badge/arXiv-1708.07462-blue.svg?style=flat)](https://arxiv.org/abs/1708.07462)
@@ -6,74 +7,72 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2602.22472-blue.svg?style=flat)](https://arxiv.org/abs/2602.22472)
 [![PyPI version](https://badge.fury.io/py/halophot.svg)](https://badge.fury.io/py/halophot)
 
-## Contributors
+`halophot` makes light curves of stars so bright that they saturate the *Kepler*, *K2* or *TESS* detector. The saturated pixels at the centre are useless, so it adds up the faint halo of light around them. It chooses how much each pixel counts so that the light curve is as smooth as possible: the star's own changes survive, and the effects of the telescope moving are suppressed.
 
-Tim White, Benjamin Pope, Jonatan Rudrasingam
+![Three panels for Aldebaran: the saturated pixels, the weight halophot gives each pixel, and the resulting light curve](docs/images/aldebaran-halo.png)
 
-## Installation
+*Aldebaran in K2, from the [tutorial](docs/notebooks/aldebaran.ipynb): the pixels (saturated columns in pale yellow), the weight of each pixel (grey: not used; yellow: most), and the light curve.*
 
-**`pip install halophot` installs the old v1 package from PyPI** (last release 0.7.6.1), which does not have the functions described here. Install this version from GitHub:
+## Do you need it?
+
+It is step 3 of four: [`mundey`](https://github.com/hvidy/mundey) (calibrate the pixels), then [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky), then **`halophot`** (light curve), then [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum).
+
+- *Kepler* and *K2* stars brighter than about *Kp* = 6, and *TESS* stars brighter than about *T* = 4: yes.
+- *K2* data: `halophot` is the only one of the first three steps that you need.
+- The brightest *TESS* stars: also run `mundey` and `tessbkgd` first ([guide](docs/bright-tess-star.md)).
+- Fainter stars: start with the ordinary light curves that `lightkurve` downloads. You probably do not need `halophot`.
+
+## Install
+
+Use Python 3.12, and install from GitHub:
 
 ```bash
 pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-Use **Python 3.12**. For very bright *TESS* stars you also want [`mundey`](https://github.com/hvidy/mundey), [`tessbkgd`](https://github.com/hvidy/tessbkgd) and `sippy`: [docs/install.md](docs/install.md) installs them all.
+Do **not** run `pip install halophot`: that gets the old version 1 from PyPI (last release 0.7.6.1), which does not have the function below. [Installation](docs/install.md) covers all four packages.
 
-## What it does
+## Your first light curve
 
-A very bright star saturates the detector: its central pixels overflow and cannot be used. The faint halo of light around them can. `halophot` adds up the halo pixels, giving each one a weight. The weights are never negative and add up to one, and they are chosen to make the light curve as smooth as possible from one image to the next. This works because the star's own changes appear in every pixel and cannot be weighted away, while the effects of the telescope moving and of scattered light differ from pixel to pixel and can.
-
-It is meant for *Kepler* and *K2* stars brighter than about $K_p = 6$, and *TESS* stars brighter than about $T = 4$. The mathematics is in [Solvers and diagnostics](docs/solvers.md).
-
-## Quickstart
-
-Load a target pixel file, extract the light curve, look at the result and save it:
+This uses public *K2* data of Aldebaran. It downloads the pixels, makes the light curve, plots it and saves it. It takes about two minutes.
 
 <!-- notest -->
 ```python
 import lightkurve as lk
+import matplotlib.pyplot as plt
 import halophot
 
-tpf = lk.read("tess...-s_tp.fits")
-lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
-fig = halophot.plot_diagnostics(lc, tpf)
-lc.to_fits("target_halo_lc.fits", overwrite=True)
+search = lk.search_targetpixelfile("EPIC 200173843", mission="K2", campaign=13)
+tpf = search.download()
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)   # ignore outliers
+halophot.plot_diagnostics(lc, tpf)
+plt.show()
+lc.to_fits("aldebaran_halo_lc.fits", overwrite=True)
 ```
 
-`lc` is a `lightkurve` light curve, so everything in `lightkurve` works on it. The [tutorial](docs/notebooks/aldebaran.ipynb) does this for Aldebaran, with public *K2* data.
+`lc` is a `lightkurve` light curve, so everything in `lightkurve` works on it. The [five-step tutorial](docs/notebooks/aldebaran.ipynb) goes through this slowly, with every figure explained.
 
-Without any data at hand, try a small made-up star. An array has no times and no sky level of its own, so you give both:
+For a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](docs/bright-tess-star.md). No data yet? Try [a made-up star in a plain array](docs/choosing-options.md#your-own-array).
 
-```python
-import numpy as np
-import halophot
+## Is the result good?
 
-rng = np.random.default_rng(1)
-n_cad, ny, nx = 600, 15, 15
-times = 2000.0 + np.arange(n_cad) * 2.0 / 1440.0          # days, 2-minute cadence
-yy, xx = np.mgrid[:ny, :nx]
-halo = 4.0e4 / (np.hypot(yy - 7, xx - 7) + 1.5) ** 2        # e-/s, falls with radius
-star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want back
-cube = halo[None] * star[:, None, None]
-cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
+Look at the figure from `plot_diagnostics` before you use a light curve.
 
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
-print(len(lc), lc.colnames)
-```
+| | Good | Bad |
+|---|---|---|
+| Map of weights | Spread over many pixels around an empty centre | Piled on a few pixels, often at the edge |
+| Light curve | Varies smoothly, or like the star should | Jumps, ramps or a sawtooth that follows the spacecraft |
+| Power spectrum | Peaks that survive a change of options | Peaks at the telescope's own frequencies (47 µHz and its multiples in *K2*) |
+| Warnings | Read and understood | A warning that the solver "failed": do not use the light curve |
 
-`maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two.
+`maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two. There is a longer [checklist](docs/choosing-options.md#what-to-check-before-you-trust-a-light-curve).
 
-Start with the default options. But for a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](docs/bright-tess-star.md). [Which options should I use?](docs/choosing-options.md) explains the others, and lists what to check before you trust a light curve.
+## More
 
-## Documentation
-
-- [Installation](docs/install.md)
 - [Tutorial](docs/notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data
-- [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`
+- [A very bright TESS star](docs/bright-tess-star.md): `mundey`, then `tessbkgd`, then `halophot`, then `sippy`
 - [Which options should I use?](docs/choosing-options.md)
-- [Command line](docs/cli.md) (`halo`)
-- [Migrating from v1](docs/migrating.md)
+- [Installation](docs/install.md), [command line](docs/cli.md) (`halo`), [migrating from v1](docs/migrating.md)
 
 API and technical reference:
 
@@ -85,6 +84,12 @@ API and technical reference:
 - [Custom objectives](docs/objectives.md)
 - [HPC](docs/hpc.md)
 - [How halophot works inside](docs/how-it-works.md)
+
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
+
+## Contributors
+
+Tim White, Benjamin Pope, Jonatan Rudrasingam
 
 ## Licence
 

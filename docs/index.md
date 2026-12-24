@@ -1,98 +1,100 @@
 # halophot
 
-Total-variation halo photometry for *Kepler*/*K2* and *TESS* observations of very bright, saturated stars, written in JAX.
+`halophot` makes light curves of stars so bright that they saturate the *Kepler*, *K2* or *TESS* detector. The saturated pixels at the centre are useless, so it adds up the faint halo of light around them. It chooses how much each pixel counts so that the light curve is as smooth as possible: the star's own changes survive, and the effects of the telescope moving are suppressed.
 
-A very bright star saturates the detector, so its central pixels cannot be used. `halophot` adds up the unsaturated pixels of the halo around it, with weights chosen to make the light curve as smooth as possible. The star's own changes appear in every pixel and survive; the effects of pointing jitter and scattered light differ from pixel to pixel and are suppressed. It is meant for *Kepler* and *K2* stars brighter than about $K_p = 6$, and *TESS* stars brighter than about $T = 4$.
+![Three panels for Aldebaran: the saturated pixels, the weight halophot gives each pixel, and the resulting light curve](images/aldebaran-halo.png)
 
-## Contributors
+*Aldebaran in K2, from the [tutorial](notebooks/aldebaran.ipynb): the pixels (saturated columns in pale yellow), the weight of each pixel (grey: not used; yellow: most), and the light curve.*
 
-[Tim White](https://github.com/hvidy), [Benjamin Pope](https://github.com/benjaminpope), Jonatan Rudrasingam
+## Do you need it?
 
-## Where to go next
+It is step 3 of four: [`mundey`](https://github.com/hvidy/mundey) (calibrate the pixels), then [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky), then **`halophot`** (light curve), then [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum).
 
-- [Installation](install.md): read this first. `pip install halophot` gives the old v1 package.
-- [Tutorial](notebooks/aldebaran.ipynb): a light curve of Aldebaran from public *K2* data.
-- [A very bright TESS star](bright-tess-star.md): from the target pixel file to the power spectrum.
-- [Which options should I use?](choosing-options.md), and what to check before you trust a light curve.
-- [Command line](cli.md) and [migrating from v1](migrating.md).
-- Details are in the API and technical reference, starting from the [API reference](api.md).
+- *Kepler* and *K2* stars brighter than about *Kp* = 6, and *TESS* stars brighter than about *T* = 4: yes.
+- *K2* data: `halophot` is the only one of the first three steps that you need.
+- The brightest *TESS* stars: also run `mundey` and `tessbkgd` first ([guide](bright-tess-star.md)).
+- Fainter stars: start with the ordinary light curves that `lightkurve` downloads. You probably do not need `halophot`.
 
-## Quickstart
+## Install
 
-The example below makes a small synthetic stamp, so it runs anywhere without data: a bright star whose halo falls off with radius, a 0.2 % sinusoidal variation, and photon noise. The cube is already background-subtracted, as a real target pixel file prepared with `tessbkgd` would be, and we tell `halophot` that the sky it was subtracted from was 20 e⁻/s per pixel (`sky_level=20.0`).
+Use Python 3.12, and install from GitHub:
 
-```python
-import numpy as np
-import halophot
-
-rng = np.random.default_rng(1)
-n_cad, ny, nx = 600, 15, 15
-times = 2000.0 + np.arange(n_cad) * 2.0 / 1440.0          # days, 2-minute cadence
-yy, xx = np.mgrid[:ny, :nx]
-halo = 4.0e4 / (np.hypot(yy - 7, xx - 7) + 1.5) ** 2        # e-/s, falls with radius
-star = 1.0 + 2e-3 * np.sin(2 * np.pi * times / 0.1)         # the signal we want back
-cube = halo[None] * star[:, None, None]
-cube = cube + rng.normal(size=cube.shape) * np.sqrt(cube / 120.0 + 1.0)
-
-lc = halophot.extract_halo_lightcurve(cube, times=times, sky_level=20.0)
-print(len(lc), lc.colnames)
+```bash
+pip install "git+https://github.com/hvidy/halophot.git@v2.1.0"
 ```
 
-A plain array has no times or sky level of its own, so you give `times=` (days) and `sky_level=`. A `lightkurve` target pixel file already has both. `maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two.
+Do **not** run `pip install halophot`: that gets the old version 1 from PyPI (last release 0.7.6.1), which does not have the function below. [Installation](install.md) covers all four packages.
 
-```python
-print(f"light curve rms: {np.nanstd(lc.flux.value):.5f}  (the injected signal has rms 0.00141)")
-print("correlation with the injected signal:", round(float(np.corrcoef(lc.flux.value, star)[0, 1]), 3))
-print("weights sum to", float(np.sum(lc.meta["WEIGHTMAP"])))
-print("solver:", lc.meta["HALOEXIT"], "| converged:", lc.meta["HALOCONV"])
-```
+## Your first light curve
 
-`lc` is a `lightkurve` light curve. Its `flux` is normalised to unit mean, and `lc.meta["WEIGHTMAP"]` is the map of pixel weights (see [Outputs](outputs.md)).
-
-Save it as a FITS file and read it back:
-
-```python
-from astropy.io import fits
-
-lc.to_fits("synthetic_halo_lc.fits", overwrite=True)
-
-with fits.open("synthetic_halo_lc.fits") as hdul:
-    hdul.info()
-    print("HALOEXIT =", hdul[0].header["HALOEXIT"])
-
-wmap = halophot.read_weightmap("synthetic_halo_lc.fits")
-print(wmap.shape)
-```
-
-Saving this example prints "Value for MISSION is None." (and the same for `TELESCOP`): a made-up array belongs to no telescope, and the messages can be ignored. For the same reason, read this file with `astropy.io.fits`; a light curve from a real target pixel file can be read with `lightkurve.read("file.fits")`.
-
-Finally, the diagnostic figure: the stamp (when you pass the target pixel file), the weight map, the light curve and its Lomb–Scargle power spectrum.
-
-```python
-import matplotlib
-
-matplotlib.use("Agg")  # no display needed; remove this line in a notebook
-fig = halophot.plot_diagnostics(lc)
-fig.savefig("synthetic_diagnostics.png", dpi=100)
-```
-
-### With real data
+This uses public *K2* data of Aldebaran. It downloads the pixels, makes the light curve, plots it and saves it. It takes about two minutes.
 
 <!-- notest -->
 ```python
 import lightkurve as lk
+import matplotlib.pyplot as plt
 import halophot
 
-tpf = lk.read("tess...-s_tp.fits")            # your downloaded target pixel file
-lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)
-
-fig = halophot.plot_diagnostics(lc, tpf)      # includes the median stamp
-lc.to_fits("target_halo_lc.fits", overwrite=True)
+search = lk.search_targetpixelfile("EPIC 200173843", mission="K2", campaign=13)
+tpf = search.download()
+lc = halophot.extract_halo_lightcurve(tpf, sigclip=True)   # ignore outliers
+halophot.plot_diagnostics(lc, tpf)
+plt.show()
+lc.to_fits("aldebaran_halo_lc.fits", overwrite=True)
 ```
 
-`extract_halo_lightcurve` takes a `lightkurve` target pixel file, the path to one, or a 3D `(cadences, rows, columns)` array.
+`lc` is a `lightkurve` light curve, so everything in `lightkurve` works on it. The [five-step tutorial](notebooks/aldebaran.ipynb) goes through this slowly, with every figure explained.
 
-For a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](bright-tess-star.md).
+For a *TESS* star bright enough to saturate several columns, start with `superpixels="contained"` and follow [the bright-star guide](bright-tess-star.md). No data yet? Try [a made-up star in a plain array](choosing-options.md#your-own-array).
+
+## Is the result good?
+
+Look at the figure from `plot_diagnostics` before you use a light curve.
+
+| | Good | Bad |
+|---|---|---|
+| Map of weights | Spread over many pixels around an empty centre | Piled on a few pixels, often at the edge |
+| Light curve | Varies smoothly, or like the star should | Jumps, ramps or a sawtooth that follows the spacecraft |
+| Power spectrum | Peaks that survive a change of options | Peaks at the telescope's own frequencies (47 µHz and its multiples in *K2*) |
+| Warnings | Read and understood | A warning that the solver "failed": do not use the light curve |
+
+`maxiter` is the limit on solver steps, 2000 by default. If a light curve gives a warning that the solver reached it, run again with `maxiter=5000` and compare the two. There is a longer [checklist](choosing-options.md#what-to-check-before-you-trust-a-light-curve).
+
+## Where to go next
+
+<div class="grid cards" markdown>
+
+-   :material-school:{ .lg .middle } **[Tutorial](notebooks/aldebaran.ipynb)**
+
+    ---
+
+    A light curve of Aldebaran from public *K2* data, in five steps.
+
+-   :material-white-balance-sunny:{ .lg .middle } **[Very bright TESS stars](bright-tess-star.md)**
+
+    ---
+
+    From the target pixel file to the power spectrum, in four steps.
+
+-   :material-tune:{ .lg .middle } **[Which options?](choosing-options.md)**
+
+    ---
+
+    What to change, and what to check before you trust a light curve.
+
+-   :material-download:{ .lg .middle } **[Installation](install.md)**
+
+    ---
+
+    One command installs all four packages.
+
+</div>
+
+Also: the [command line](cli.md), [migrating from v1](migrating.md), and the technical reference, starting from the [API reference](api.md).
+
+## Contributors
+
+[Tim White](https://github.com/hvidy), [Benjamin Pope](https://github.com/benjaminpope), Jonatan Rudrasingam
 
 ## Licence and citation
 

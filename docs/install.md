@@ -1,6 +1,6 @@
 # Installation
 
-Use **Python 3.12** or later: `sippy` needs it (the other three packages also run on 3.11). Make a fresh environment and install all four packages in one go:
+Use **Python 3.12** or later: `sippy` needs it (the other three packages also run on 3.11). A fresh environment is a separate folder of Python packages, so that these do not clash with your other work. Make a fresh environment and install all four packages in one go:
 
 ```bash
 python3.12 -m venv halo-env
@@ -36,7 +36,7 @@ import tessbkgd
 print(halophot.__version__)
 ```
 
-It should print `2.1.0`.
+It should print `2.1.0`. Then try the [first example](index.md#your-first-light-curve).
 
 ## Development install
 
