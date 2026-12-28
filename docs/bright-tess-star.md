@@ -98,6 +98,7 @@ import lightkurve as lk
 import matplotlib.pyplot as plt
 import numpy as np
 import sippy
+from astropy.io import fits
 from sippy.spoc import valid_cadences
 
 lc = lk.read("my_star_halo_lc.fits")
@@ -114,8 +115,12 @@ y = (flux / np.median(flux) - 1) * 1e6
 # The noise on each point, from the scatter between neighbouring points.
 sigma = np.full(t.size, 1.4826 * np.median(np.abs(np.diff(y))) / np.sqrt(2))
 
-# The co-trending vectors of your star's camera and CCD, at the same cadences.
-cbv = sippy.load_spoc_cbvs("tess...-s_cbv.fits", cadenceno=cad, time_btjd=t)
+# The co-trending vectors of your star's camera and CCD, matched by cadence number.
+# 20-second data also need the times on the spacecraft's own clock, which the vector
+# file uses: undo the correction (TIMECORR) stored in the pixel file.
+pix = fits.getdata("clean_tp.fits", 1)
+t_spacecraft = t - pix["TIMECORR"][np.searchsorted(pix["CADENCENO"], cad)]
+cbv = sippy.load_spoc_cbvs("tess...-s_cbv.fits", cadenceno=cad, time_btjd=t_spacecraft)
 ok = valid_cadences(cbv)
 t, y, sigma, cbv = t[ok], y[ok], sigma[ok], cbv[ok]
 

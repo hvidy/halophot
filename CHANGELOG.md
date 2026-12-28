@@ -2,6 +2,10 @@
 
 The main changes in each version. The commit history has the details.
 
+## [Unreleased]
+
+- **Power spectra of 20-second data.** The power-spectrum code in [the guide](docs/bright-tess-star.md) lined up the co-trending vectors with the wrong times, by up to about 500 s. If you used it on 20-second data, copy the new code and make your power spectrum again. 2-minute data were not affected. If you call `load_tess_spoc_cbvs` yourself, it now warns you when you could be making the same mistake.
+
 ## [2.1.1] - 2026-12-24
 
 You can now install it with `pip install halophot`. The code has not changed, so your results will be the same as with 2.1.0.
