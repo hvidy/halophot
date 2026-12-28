@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 from astropy.io import fits
 
+from ._warn import warn_user
 from .observation import robust_sigma, typical_step
 
 __all__ = ["build_ensemble_cbvs", "cotrend_lightcurve", "load_tess_spoc_cbvs"]
@@ -137,6 +138,14 @@ def load_tess_spoc_cbvs(
     ``time_btjd`` across CBV steps of at most ``1.5`` median cadences.
     Unmatched or gapped (``GAP``) cadences are ``NaN``. With neither key the
     native ``(K, N_cbv)`` vectors are returned.
+
+    Match by ``cadenceno`` whenever you can, because the two files use different
+    clocks. A light curve's ``TIME`` is corrected to the solar-system barycentre,
+    but the CBV file's ``TIME`` is spacecraft time (although its header says
+    otherwise), up to about 500 s away. So ``time_btjd`` must hold **spacecraft
+    times**, despite its name: ``TIME - TIMECORR``, with ``TIMECORR`` taken from
+    the target pixel file (``halophot`` light curves do not keep it). Matching by
+    ``time_btjd`` alone, when the file has ``CADENCENO``, gives a ``UserWarning``.
     """
     is_hdul = isinstance(cbv_fits, fits.HDUList)
     with contextlib.nullcontext(cbv_fits) if is_hdul else fits.open(cbv_fits, memmap=False) as hdul:
@@ -159,6 +168,15 @@ def load_tess_spoc_cbvs(
             return _align_columns(native, keys["CADENCENO"], cad, tol=0.0)
         return _interp_columns(native, keys["TIME"], np.asarray(time_btjd, dtype=np.float64))
     if time_btjd is not None:
+        if "CADENCENO" in keys:
+            warn_user(
+                "load_tess_spoc_cbvs is matching by time_btjd alone. The CBV file's TIME is "
+                "spacecraft time, but a light curve's TIME is corrected to the solar-system "
+                "barycentre (up to about 500 s away), so this can silently take the wrong rows. "
+                "Pass cadenceno= (the light curve's cadence numbers) instead. If those are not in "
+                "the file (such as 20-second data), also pass spacecraft times, TIME - TIMECORR, "
+                "as time_btjd."
+            )
         known = np.sort(keys["TIME"][np.isfinite(keys["TIME"])])
         half = 0.5 * typical_step(known, default=0.0)
         return _align_columns(native, keys["TIME"], np.asarray(time_btjd, dtype=np.float64), tol=half)

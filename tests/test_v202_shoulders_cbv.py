@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import types
+import warnings
 
 import lightkurve as lk
 import numpy as np
@@ -354,11 +355,31 @@ def test_load_tess_spoc_cbvs_aligns_by_cadence_and_time(header_type: bool) -> No
     assert out[0, 0] == pytest.approx(vec1[3]) and out[0, 2] == pytest.approx(vec1[10])
     assert np.all(np.isnan(out[:, 1])) and np.all(np.isnan(out[:, 3]))  # GAP and unmatched
     t_tgt = 2000.0 + np.array([10.2, 20.6, 80.0]) * (2.0 / 1440.0)
-    out_t = load_tess_spoc_cbvs(hdul, time_btjd=t_tgt, n_components=5)
+    with pytest.warns(UserWarning, match="time_btjd alone"):
+        out_t = load_tess_spoc_cbvs(hdul, time_btjd=t_tgt, n_components=5)
     assert out_t.shape == (3, 3) and out_t[0, 0] == pytest.approx(vec1[10])
     assert out_t[0, 1] == pytest.approx(vec1[21]) and np.all(np.isnan(out_t[:, 2]))
     with pytest.raises(ValueError, match="CBV_TYPE"):
         load_tess_spoc_cbvs(hdul, cbv_type="MultiScale")
+
+
+def test_load_tess_spoc_cbvs_needs_cadence_numbers_across_the_two_clocks() -> None:
+    """A light curve's barycentric TIME is not the CBV file's spacecraft TIME."""
+    hdul = _cbv_hdul(50, header_type=True)
+    vec1 = np.asarray(hdul[2].data["VECTOR_1"], dtype=np.float64)
+    rows = np.arange(10, 40)
+    cad = 1000 + rows
+    t_barycentric = np.asarray(hdul[2].data["TIME"], dtype=np.float64)[rows] + 272.0 / 86400.0
+    with pytest.warns(UserWarning, match="time_btjd alone") as caught:
+        by_time = load_tess_spoc_cbvs(hdul, time_btjd=t_barycentric, n_components=1)
+    assert caught[0].filename == __file__  # the warning points at the caller's line
+    assert np.array_equal(by_time[0], vec1[rows + 2])  # two 2-minute cadences late
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        by_number = load_tess_spoc_cbvs(
+            hdul, cadenceno=cad, time_btjd=t_barycentric, n_components=1
+        )
+    assert np.array_equal(by_number[0], vec1[rows])
 
 
 def test_cotrend_lightcurve_recovers_systematics_and_preserves_eclipses() -> None:
